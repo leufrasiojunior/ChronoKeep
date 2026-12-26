@@ -36,12 +36,148 @@ pub enum DriveLookup<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveTokenStatus {
+    Valid(String),
+    NotConfigured,
+    AuthExpired,
+    NetworkError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveListStatus<T> {
+    Ok(T),
+    AuthExpired,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveFileItem {
     pub id: String,
     pub name: String,
     pub mime_type: String,
     pub size: u64,
     pub md5_checksum: Option<String>,
+    pub modified_time: Option<String>,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Pure-Rust RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`)
+/// converting civil dates to Unix epoch seconds using Howard Hinnant's algorithm.
+pub fn parse_rfc3339_to_unix_secs(rfc3339: &str) -> Option<u64> {
+    let s = rfc3339.trim();
+    if s.len() < 20 || !s.is_ascii() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let mut idx = 19usize;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let tz = &s[idx..];
+    let offset_secs: i64 = if tz == "Z" || tz == "z" {
+        0
+    } else if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' {
+        let tz_h: i64 = tz[1..3].parse().ok()?;
+        let tz_m: i64 = tz[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        let mag = tz_h * 3600 + tz_m * 60;
+        if tz.starts_with('+') {
+            mag
+        } else {
+            -mag
+        }
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant days_from_civil(year, month, day)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?;
+    let utc_secs = local_secs.checked_sub(offset_secs)?;
+    if utc_secs < 0 {
+        return None;
+    }
+    Some(utc_secs as u64)
+}
+
+pub fn classify_token_http_failure(status: u32, body: &[u8]) -> DriveTokenStatus {
+    if status == 401 {
+        return DriveTokenStatus::AuthExpired;
+    }
+    if status == 400 {
+        let s = String::from_utf8_lossy(body);
+        if s.contains("invalid_grant")
+            || s.contains("unauthorized_client")
+            || s.contains("invalid_client")
+        {
+            return DriveTokenStatus::AuthExpired;
+        }
+    }
+    DriveTokenStatus::NetworkError
 }
 
 pub fn clear_folder_cache() {
@@ -162,11 +298,15 @@ fn drive_request_with_retry(
     None
 }
 
-pub fn refresh_access_token(token_file: &Path) -> Option<String> {
-    let content = fs::read_to_string(token_file).ok()?;
-    let refresh_token = extract_json_str(&content, "refresh_token")?;
+fn refresh_access_token_status(token_file: &Path) -> DriveTokenStatus {
+    let Ok(content) = fs::read_to_string(token_file) else {
+        return DriveTokenStatus::NotConfigured;
+    };
+    let Some(refresh_token) = extract_json_str(&content, "refresh_token") else {
+        return DriveTokenStatus::NotConfigured;
+    };
     if refresh_token.is_empty() {
-        return None;
+        return DriveTokenStatus::NotConfigured;
     }
 
     let body = format!(
@@ -176,35 +316,59 @@ pub fn refresh_access_token(token_file: &Path) -> Option<String> {
         url_encode(&refresh_token)
     );
     let headers = vec!["Content-Type: application/x-www-form-urlencoded".to_string()];
-    let resp = drive_request_with_retry(
+    let Some(resp) = drive_request_with_retry(
         "POST",
         "oauth2.googleapis.com",
         "/token",
         &headers,
         body.as_bytes(),
         20_000,
-    )?;
+    ) else {
+        return DriveTokenStatus::NetworkError;
+    };
     if resp.status != 200 {
-        return None;
+        clear_token_cache();
+        return classify_token_http_failure(resp.status, &resp.body);
     }
     let resp_str = String::from_utf8_lossy(&resp.body);
-    extract_json_str(&resp_str, "access_token")
+    match extract_json_str(&resp_str, "access_token").filter(|t| !t.is_empty()) {
+        Some(token) => DriveTokenStatus::Valid(token),
+        None => DriveTokenStatus::NetworkError,
+    }
 }
 
-pub fn get_valid_access_token(token_file: &Path) -> Option<String> {
+pub fn get_access_token_checked(token_file: &Path) -> DriveTokenStatus {
     if let Ok(guard) = TOKEN_CACHE.lock() {
         if let Some((ref tok, ref inst)) = *guard {
             if inst.elapsed().as_secs() < 3000 {
-                return Some(tok.clone());
+                return DriveTokenStatus::Valid(tok.clone());
             }
         }
     }
 
-    let token = refresh_access_token(token_file)?;
-    if let Ok(mut guard) = TOKEN_CACHE.lock() {
-        *guard = Some((token.clone(), Instant::now()));
+    match refresh_access_token_status(token_file) {
+        DriveTokenStatus::Valid(token) => {
+            if let Ok(mut guard) = TOKEN_CACHE.lock() {
+                *guard = Some((token.clone(), Instant::now()));
+            }
+            DriveTokenStatus::Valid(token)
+        }
+        other => other,
     }
-    Some(token)
+}
+
+pub fn refresh_access_token(token_file: &Path) -> Option<String> {
+    match refresh_access_token_status(token_file) {
+        DriveTokenStatus::Valid(token) => Some(token),
+        _ => None,
+    }
+}
+
+pub fn get_valid_access_token(token_file: &Path) -> Option<String> {
+    match get_access_token_checked(token_file) {
+        DriveTokenStatus::Valid(token) => Some(token),
+        _ => None,
+    }
 }
 
 pub fn exchange_code_for_tokens(code: &str, redirect_uri: &str) -> Option<String> {
@@ -230,18 +394,19 @@ pub fn exchange_code_for_tokens(code: &str, redirect_uri: &str) -> Option<String
     String::from_utf8(resp.body).ok()
 }
 
-/// Deterministic folder lookup: orders by `createdTime` ascending so if two PCs
-/// concurrently created duplicate folders, both converge on the oldest canonical folder.
-pub fn find_drive_folder_checked(
+/// Deterministic folder lookup returning typed status (`Ok(Some(id))`, `Ok(None)`,
+/// `AuthExpired`, or `Error`). Orders by `createdTime` ascending so duplicate folders
+/// converge on the oldest canonical folder.
+pub fn find_drive_folder_status(
     access_token: &str,
     name: &str,
     parent_id: Option<&str>,
-) -> DriveLookup<String> {
+) -> DriveListStatus<Option<String>> {
     let cache_key = format!("{}:{}", parent_id.unwrap_or("root"), name);
     if let Ok(guard) = FOLDER_CACHE.lock() {
         if let Some(ref map) = *guard {
             if let Some(id) = map.get(&cache_key) {
-                return DriveLookup::Found(id.clone());
+                return DriveListStatus::Ok(Some(id.clone()));
             }
         }
     }
@@ -264,14 +429,19 @@ pub fn find_drive_folder_checked(
     let Some(resp) =
         drive_request_with_retry("GET", "www.googleapis.com", &path, &auth_hdr, &[], 20_000)
     else {
-        return DriveLookup::Error;
+        return DriveListStatus::Error;
     };
+
+    if resp.status == 401 {
+        clear_token_cache();
+        return DriveListStatus::AuthExpired;
+    }
 
     if resp.status != 200 {
         if resp.status == 404 || resp.status == 400 {
             clear_folder_cache();
         }
-        return DriveLookup::Error;
+        return DriveListStatus::Error;
     }
 
     let s = String::from_utf8_lossy(&resp.body);
@@ -282,10 +452,24 @@ pub fn find_drive_folder_checked(
                 let map = guard.get_or_insert_with(HashMap::new);
                 map.insert(cache_key, first.id.clone());
             }
-            return DriveLookup::Found(first.id.clone());
+            return DriveListStatus::Ok(Some(first.id.clone()));
         }
     }
-    DriveLookup::Missing
+    DriveListStatus::Ok(None)
+}
+
+/// Deterministic folder lookup: orders by `createdTime` ascending so if two PCs
+/// concurrently created duplicate folders, both converge on the oldest canonical folder.
+pub fn find_drive_folder_checked(
+    access_token: &str,
+    name: &str,
+    parent_id: Option<&str>,
+) -> DriveLookup<String> {
+    match find_drive_folder_status(access_token, name, parent_id) {
+        DriveListStatus::Ok(Some(id)) => DriveLookup::Found(id),
+        DriveListStatus::Ok(None) => DriveLookup::Missing,
+        DriveListStatus::AuthExpired | DriveListStatus::Error => DriveLookup::Error,
+    }
 }
 
 pub fn find_drive_folder(
@@ -418,12 +602,14 @@ pub fn parse_drive_file_list(json: &str) -> Vec<DriveFileItem> {
                                     .and_then(|s| s.parse().ok())
                                     .unwrap_or(0);
                                 let md5_checksum = extract_json_str(obj_str, "md5Checksum");
+                                let modified_time = extract_json_str(obj_str, "modifiedTime");
                                 items.push(DriveFileItem {
                                     id,
                                     name,
                                     mime_type,
                                     size,
                                     md5_checksum,
+                                    modified_time,
                                 });
                             }
                         }
@@ -450,10 +636,13 @@ fn delete_drive_file_by_id_best_effort(access_token: &str, file_id: &str) -> boo
     false
 }
 
-/// Paginated, error-checked listing of all non-trashed items in `parent_id`.
+/// Paginated, error-checked listing of all non-trashed items in `parent_id` with typed status.
 /// Orders by `modifiedTime desc`, populates `FILE_CACHE` & `FOLDER_CACHE`, and
 /// deduplicates same-name files by keeping the most recently modified revision.
-pub fn list_drive_files_checked(access_token: &str, parent_id: &str) -> Option<Vec<DriveFileItem>> {
+pub fn list_drive_files_status(
+    access_token: &str,
+    parent_id: &str,
+) -> DriveListStatus<Vec<DriveFileItem>> {
     let q = format!("'{}' in parents and trashed=false", escape_drive_query(parent_id));
     let auth_hdr = vec![format!("Authorization: Bearer {}", access_token)];
     let mut all_raw = Vec::new();
@@ -461,7 +650,7 @@ pub fn list_drive_files_checked(access_token: &str, parent_id: &str) -> Option<V
 
     for _ in 0..25 {
         let mut path = format!(
-            "/drive/v3/files?q={}&orderBy={}&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum)&pageSize=1000",
+            "/drive/v3/files?q={}&orderBy={}&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)&pageSize=1000",
             url_encode(&q),
             url_encode("modifiedTime desc")
         );
@@ -470,13 +659,20 @@ pub fn list_drive_files_checked(access_token: &str, parent_id: &str) -> Option<V
             path.push_str(&url_encode(pt));
         }
 
-        let resp =
-            drive_request_with_retry("GET", "www.googleapis.com", &path, &auth_hdr, &[], 30_000)?;
+        let Some(resp) =
+            drive_request_with_retry("GET", "www.googleapis.com", &path, &auth_hdr, &[], 30_000)
+        else {
+            return DriveListStatus::Error;
+        };
+        if resp.status == 401 {
+            clear_token_cache();
+            return DriveListStatus::AuthExpired;
+        }
         if resp.status != 200 {
             if resp.status == 404 || resp.status == 400 {
                 clear_folder_cache();
             }
-            return None;
+            return DriveListStatus::Error;
         }
 
         let s = String::from_utf8_lossy(&resp.body);
@@ -510,7 +706,17 @@ pub fn list_drive_files_checked(access_token: &str, parent_id: &str) -> Option<V
         }
     }
 
-    Some(deduped)
+    DriveListStatus::Ok(deduped)
+}
+
+/// Paginated, error-checked listing of all non-trashed items in `parent_id`.
+/// Orders by `modifiedTime desc`, populates `FILE_CACHE` & `FOLDER_CACHE`, and
+/// deduplicates same-name files by keeping the most recently modified revision.
+pub fn list_drive_files_checked(access_token: &str, parent_id: &str) -> Option<Vec<DriveFileItem>> {
+    match list_drive_files_status(access_token, parent_id) {
+        DriveListStatus::Ok(items) => Some(items),
+        DriveListStatus::AuthExpired | DriveListStatus::Error => None,
+    }
 }
 
 pub fn list_drive_files(access_token: &str, parent_id: &str) -> Vec<DriveFileItem> {
@@ -530,7 +736,7 @@ pub fn download_drive_file(access_token: &str, file_id: &str) -> Option<Vec<u8>>
 
 fn verify_cached_file_still_live(access_token: &str, file_id: &str) -> DriveLookup<DriveFileItem> {
     let path = format!(
-        "/drive/v3/files/{}?fields=id,name,mimeType,size,md5Checksum,trashed",
+        "/drive/v3/files/{}?fields=id,name,mimeType,size,md5Checksum,modifiedTime,trashed",
         url_encode(file_id)
     );
     let auth_hdr = vec![format!("Authorization: Bearer {}", access_token)];
@@ -558,12 +764,14 @@ fn verify_cached_file_still_live(access_token: &str, file_id: &str) -> DriveLook
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let md5_checksum = extract_json_str(&s, "md5Checksum");
+    let modified_time = extract_json_str(&s, "modifiedTime");
     DriveLookup::Found(DriveFileItem {
         id,
         name,
         mime_type,
         size,
         md5_checksum,
+        modified_time,
     })
 }
 
@@ -582,7 +790,7 @@ pub fn find_drive_file_meta(
         escape_drive_query(parent_id)
     );
     let search_path = format!(
-        "/drive/v3/files?q={}&orderBy={}&fields=files(id,name,mimeType,size,md5Checksum)&pageSize=10",
+        "/drive/v3/files?q={}&orderBy={}&fields=files(id,name,mimeType,size,md5Checksum,modifiedTime)&pageSize=10",
         url_encode(&q),
         url_encode("modifiedTime desc")
     );
@@ -697,6 +905,7 @@ fn upload_multipart_small(
                     mime_type: "application/octet-stream".to_string(),
                     size: data.len() as u64,
                     md5_checksum: Some(local_md5.to_string()),
+                    modified_time: None,
                 },
             );
         }
@@ -792,6 +1001,7 @@ fn upload_resumable_large(
                     mime_type: "application/octet-stream".to_string(),
                     size: data.len() as u64,
                     md5_checksum: Some(local_md5.to_string()),
+                    modified_time: None,
                 },
             );
         }
@@ -975,5 +1185,92 @@ mod tests {
         );
         assert_eq!(items[1].id, "folder_2");
         assert_eq!(items[1].mime_type, "application/vnd.google-apps.folder");
+        assert_eq!(items[1].modified_time, None);
+    }
+
+    #[test]
+    fn test_parse_drive_file_list_parses_modified_time() {
+        let sample = r#"{
+            "files": [
+                {
+                    "id": "f1",
+                    "name": "save01.bin",
+                    "mimeType": "application/octet-stream",
+                    "size": "4096",
+                    "modifiedTime": "2026-12-25T15:30:45.123Z"
+                },
+                {
+                    "id": "f2",
+                    "name": "legacy.bin",
+                    "mimeType": "application/octet-stream",
+                    "size": "128"
+                }
+            ]
+        }"#;
+
+        let items = parse_drive_file_list(sample);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].modified_time.as_deref(),
+            Some("2026-12-25T15:30:45.123Z")
+        );
+        assert_eq!(items[1].modified_time, None);
+    }
+
+    #[test]
+    fn test_parse_rfc3339_to_unix_secs_valid_and_invalid() {
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2026-12-25T15:30:45.123Z"),
+            Some(1_798_212_645)
+        );
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2024-02-29T00:00:00Z"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2024-02-29T03:00:00+03:00"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2024-02-28T21:00:00-03:00"),
+            Some(1_709_164_800)
+        );
+
+        assert_eq!(parse_rfc3339_to_unix_secs(""), None);
+        assert_eq!(parse_rfc3339_to_unix_secs("2024-02-30T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_unix_secs("2023-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_unix_secs("invalid"), None);
+    }
+
+    #[test]
+    fn test_classify_token_http_failure_and_missing_file() {
+        assert_eq!(
+            classify_token_http_failure(400, br#"{"error":"invalid_grant"}"#),
+            DriveTokenStatus::AuthExpired
+        );
+        assert_eq!(
+            classify_token_http_failure(400, br#"{"error":"unauthorized_client"}"#),
+            DriveTokenStatus::AuthExpired
+        );
+        assert_eq!(
+            classify_token_http_failure(400, br#"{"error":"invalid_client"}"#),
+            DriveTokenStatus::AuthExpired
+        );
+        assert_eq!(
+            classify_token_http_failure(401, b"Unauthorized"),
+            DriveTokenStatus::AuthExpired
+        );
+        assert_eq!(
+            classify_token_http_failure(503, b"Service Unavailable"),
+            DriveTokenStatus::NetworkError
+        );
+
+        clear_token_cache();
+        let missing = std::env::temp_dir().join("chronokeep_nonexistent_token_file_s3.json");
+        let _ = fs::remove_file(&missing);
+        assert_eq!(
+            get_access_token_checked(&missing),
+            DriveTokenStatus::NotConfigured
+        );
     }
 }

@@ -357,6 +357,9 @@
                 </div>
               </div>
 
+              <!-- Banner pós-conexão Google Drive (Descoberta de Jogos/Saves) -->
+              <div id="home-gdrive-discovery-banner" class="dialog-callout info gdrive-discovery-banner" style="display: none;" aria-live="polite"></div>
+
             </div>
           </div>
         </div>
@@ -418,6 +421,9 @@
                 <button class="btn btn-primary" id="btn-provider-gdrive-action" data-i18n="providers.btn_google_login">Fazer Login no Google</button>
               </div>
             </div>
+
+            <!-- Banner pós-conexão Google Drive (Descoberta de Jogos/Saves) -->
+            <div id="provider-gdrive-discovery-banner" class="dialog-callout info gdrive-discovery-banner" style="display: none;" aria-live="polite"></div>
 
             <!-- Card Limite de Upload Manual (movido de Geral) -->
             <div class="settings-card">
@@ -709,6 +715,26 @@
           </div>
         </div>
 
+        <!-- Settings Group: Assistente de Primeiro Uso -->
+        <div class="settings-group" style="margin-top: 24px;">
+          <div class="settings-card" id="card-onboarding-wizard">
+            <div class="card-left">
+              <div class="card-icon-box accent">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"></path>
+                </svg>
+              </div>
+              <div class="card-text">
+                <div class="card-name" data-i18n="settings.onboarding_title">Assistente de Primeiro Uso</div>
+                <div class="card-desc" data-i18n="settings.onboarding_desc">Reabra a configuração guiada para revisar ou concluir a conexão com o Google Drive e as dependências da Steam sem alterar configurações existentes.</div>
+              </div>
+            </div>
+            <div class="card-right">
+              <button class="btn btn-secondary" id="btn-reopen-onboarding-wizard" data-i18n="settings.onboarding_btn_reopen">Reabrir assistente inicial</button>
+            </div>
+          </div>
+        </div>
+
         <!-- Settings Group: Atualizações de Componentes -->
         <div class="settings-group" style="margin-top: 28px;">
           <h2 class="group-title" data-i18n="settings.updates_group">Atualizações de Componentes</h2>
@@ -985,6 +1011,10 @@
             <p class="page-subtitle" data-i18n="games.subtitle">Catálogo unificado de jogos gerenciados por ferramentas (Tools) e oficiais da Steam</p>
           </div>
           <div class="page-actions">
+            <div id="games-refresh-indicator" class="games-refresh-pill" style="display: none;" aria-live="polite">
+              <span class="fluent-spinner-sm"></span>
+              <span id="games-refresh-indicator-text" data-i18n="games.refreshing_status">Atualizando biblioteca...</span>
+            </div>
             <button class="btn btn-secondary" id="btn-refresh-games">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="23 4 23 10 17 10"></polyline>
@@ -1005,6 +1035,10 @@
             <button class="filter-chip" data-filter="official">
               <span data-i18n="games.filter_official">Oficiais</span>
               <span class="chip-count" id="games-count-official">0</span>
+            </button>
+            <button class="filter-chip" data-filter="cloud">
+              <span data-i18n="games.filter_cloud">Na Nuvem</span>
+              <span class="chip-count" id="games-count-cloud">0</span>
             </button>
             <button class="filter-chip" data-filter="all">
               <span data-i18n="games.filter_all">Todos</span>
@@ -1046,6 +1080,9 @@
 
         <!-- Games Container (Grid & List Views) -->
         <div class="games-content-container">
+          <!-- Cloud Discovery / Status Inline Banner -->
+          <div id="games-cloud-status-banner" class="games-cloud-banner" style="display: none;" aria-live="polite"></div>
+
           <!-- Loading state -->
           <div id="games-loading-state" class="state-placeholder" style="display: none;">
             <div class="spinner"></div>
@@ -1161,6 +1198,39 @@
 
   <!-- Notification Toast Container -->
   <div id="toast" class="toast"></div>
+
+  <!-- First-Run Onboarding Wizard Overlay (z-index: 9000, below fluent-dialog-overlay 9999) -->
+  <div id="onboarding-wizard-overlay" class="wizard-overlay" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="wizard-step-heading">
+    <div id="onboarding-wizard-dialog" class="wizard-dialog">
+      <div class="wizard-header">
+        <div class="wizard-header-brand">
+          <img src="app-logo.png" alt="ChronoKeep Logo" class="wizard-brand-logo">
+          <div id="wizard-stepper" class="wizard-stepper">
+            <span id="wizard-progress-text" class="wizard-progress-text"></span>
+            <div class="wizard-step-dots" aria-hidden="true">
+              <span id="wizard-step-dot-1" class="wizard-step-pill"></span>
+              <span id="wizard-step-dot-2" class="wizard-step-pill"></span>
+            </div>
+          </div>
+        </div>
+        <button type="button" id="btn-wizard-close" class="dialog-close-btn wizard-close-btn" data-i18n-title="wizard.close_aria" title="Fechar assistente inicial" aria-label="Fechar assistente inicial">&times;</button>
+      </div>
+
+      <div id="wizard-body" class="wizard-body"></div>
+
+      <div class="wizard-footer">
+        <div id="wizard-footer-left" class="wizard-footer-group">
+          <button type="button" id="btn-wizard-later" class="btn btn-secondary" data-i18n="wizard.btn_configure_later">Configurar depois</button>
+          <button type="button" id="btn-wizard-back" class="btn btn-secondary" style="display: none;" data-i18n="wizard.btn_back">Voltar</button>
+        </div>
+        <div id="wizard-footer-right" class="wizard-footer-group">
+          <button type="button" id="btn-wizard-skip" class="btn btn-secondary" style="display: none;" data-i18n="wizard.btn_skip">Pular por enquanto</button>
+          <button type="button" id="btn-wizard-secondary-action" class="btn btn-secondary" style="display: none;"></button>
+          <button type="button" id="btn-wizard-primary" class="btn btn-primary" data-i18n="wizard.btn_start">Começar</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- ContentDialog: Termo de Isenção e Responsabilidade -->
   <div id="disclaimer-modal" class="fluent-dialog-overlay" style="display: none;">
@@ -1419,6 +1489,7 @@
         <div class="game-detail-hero-content">
           <div class="game-detail-hero-badges">
             <span class="badge-pill badge-origin" id="detail-badge-origin">SteamTools</span>
+            <span class="badge-pill badge-account" id="detail-badge-account" style="display: none;"></span>
             <button class="copy-badge-pill" id="btn-copy-detail-appid" data-i18n-title="common.copy_appid" title="Copiar AppID" aria-label="Copiar AppID">
               <span id="detail-badge-appid">AppID 2868840</span>
               <svg class="copy-pill-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -1491,6 +1562,40 @@
         <!-- Inline sync progress banner inside Game Detail modal -->
         <div id="detail-sync-banner" style="display: none; margin-bottom: 16px;" class="dialog-callout info"></div>
 
+        <!-- Detailed Saves Section (Cloud vs. Local Vault) -->
+        <div id="detail-saves-section" class="detail-saves-section">
+          <div class="detail-saves-header">
+            <div class="detail-saves-title-group">
+              <h3 class="detail-saves-title" data-i18n="games.detail_saves_section_title">Saves na Nuvem e no Cofre Local</h3>
+              <div class="detail-saves-pills">
+                <span class="status-pill" id="detail-saves-cloud-pill"></span>
+                <span class="status-pill" id="detail-saves-local-pill"></span>
+              </div>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btn-detail-refresh-saves" data-i18n-title="games.btn_refresh" title="Atualizar">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span data-i18n="games.btn_refresh">Atualizar</span>
+            </button>
+          </div>
+          <div id="detail-saves-status" class="detail-saves-status" style="display: none;"></div>
+          <div id="detail-saves-list-wrap" class="detail-saves-scroll" style="display: none;">
+            <table class="detail-saves-table">
+              <thead>
+                <tr>
+                  <th data-i18n="games.detail_th_file">Arquivo</th>
+                  <th style="width: 90px;" data-i18n="games.detail_th_size">Tamanho</th>
+                  <th style="width: 145px;" data-i18n="games.detail_th_updated">Atualizado em</th>
+                  <th style="width: 120px; text-align: right;" data-i18n="games.detail_th_location">Localização</th>
+                </tr>
+              </thead>
+              <tbody id="detail-saves-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <!-- Actions / Navigation Links Bar -->
         <div class="detail-actions-row">
           <button class="btn btn-secondary" id="btn-detail-open-steam">
@@ -1513,6 +1618,15 @@
 
       <div class="dialog-footer footer-actions-split">
         <div class="dialog-footer-left">
+          <button class="btn btn-primary" id="btn-detail-download-cloud" style="display: none;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span id="btn-detail-download-cloud-label" data-i18n="games.btn_download_cloud">Baixar Saves para o Cofre Local</span>
+          </button>
+
           <div class="fluent-dropdown-wrapper" id="detail-sync-dropdown-wrapper">
             <button class="btn btn-primary" id="btn-detail-sync-stats">
               <span id="btn-detail-sync-icon">
@@ -1738,6 +1852,8 @@
   </div>
 
   <script src="i18n.js"></script>
+  <script src="games-catalog-store.js"></script>
+  <script src="onboarding-wizard.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
