@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod cloud_discovery;
 mod commands;
 pub mod embedded;
+mod games_catalog;
 mod i18n;
 mod installer;
 mod oauth_flow;
+mod onboarding;
 mod orphans;
 mod service_mgr;
 mod updater;
@@ -17,7 +20,17 @@ use std::path::Path;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+
+fn reveal_main_window(app_handle: &tauri::AppHandle) {
+    crate::onboarding::mark_window_revealed();
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.emit("chronokeep://window-revealed", ());
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -38,6 +51,7 @@ fn main() {
             start_minimized = true;
         }
     }
+    crate::onboarding::set_started_minimized(start_minimized);
 
     // Limpa eventuais binarios temporarios de atualizacoes anteriores (.new.exe)
     if let Ok(cur_exe) = std::env::current_exe() {
@@ -53,9 +67,12 @@ fn main() {
             {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window_vibrancy::apply_mica(&window, None);
-                    if start_minimized {
-                        let _ = window.hide();
-                    }
+                }
+            }
+
+            if start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
                 }
             }
 
@@ -92,11 +109,7 @@ fn main() {
                         .show_menu_on_left_click(false)
                         .on_menu_event(|app_handle, event| match event.id.as_ref() {
                             "open" => {
-                                if let Some(window) = app_handle.get_webview_window("main") {
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                }
+                                reveal_main_window(app_handle);
                             }
                             "heal" => {
                                 let s_dir = load_preferred_steam_dir();
@@ -134,11 +147,7 @@ fn main() {
                             } = event
                             {
                                 let app_handle = tray.app_handle();
-                                if let Some(window) = app_handle.get_webview_window("main") {
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                }
+                                reveal_main_window(app_handle);
                             }
                         });
 
@@ -228,6 +237,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_system_info,
+            set_onboarding_completed,
             get_config,
             save_config,
             set_language,
@@ -255,6 +265,11 @@ fn main() {
             uninstall_chronokeep,
             repair_bridge,
             get_games_catalog,
+            games_catalog::discover_games_fast,
+            games_catalog::enrich_game_item,
+            cloud_discovery::discover_cloud_games,
+            cloud_discovery::get_game_save_details,
+            cloud_discovery::download_cloud_game_saves,
             get_game_achievements,
             get_steam_api_key,
             set_steam_api_key,

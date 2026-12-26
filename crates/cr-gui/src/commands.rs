@@ -32,7 +32,7 @@ pub use crate::embedded::{get_embedded_bridge, get_embedded_daemon};
 pub fn is_system_app_id(app_id: u32) -> bool {
     matches!(
         app_id,
-        7 | 760 | 228980 | 241100 | 241300 | 250820 | 1070560 | 1391110 | 1628350 | 1826330 | 2180100
+        0 | 7 | 760 | 228980 | 241100 | 241300 | 250820 | 1070560 | 1391110 | 1628350 | 1826330 | 2180100
             | 1493710 | 1458870 | 1580130 | 1887720 | 2348520 | 2805730 | 3219800
     )
 }
@@ -174,6 +174,12 @@ pub struct SystemInfoDto {
     pub legacy_bridge_detected: bool,
     #[serde(default)]
     pub bridge_status: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub started_minimized: bool,
+    #[serde(default)]
+    pub window_revealed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -249,6 +255,14 @@ pub struct GameCatalogItemDto {
     pub cover_url: String,
     pub hero_url: String,
     pub header_url: String,
+    #[serde(default)]
+    pub name_resolved: bool,
+    #[serde(default)]
+    pub saves_loaded: bool,
+    #[serde(default)]
+    pub has_save_hint: bool,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -437,7 +451,47 @@ pub fn get_system_info() -> SystemInfoDto {
         os_locale,
         legacy_bridge_detected,
         bridge_status,
+        onboarding_completed: crate::onboarding::load_onboarding_completed(),
+        started_minimized: crate::onboarding::is_started_minimized(),
+        window_revealed: crate::onboarding::is_window_revealed(),
     }
+}
+
+#[tauri::command]
+pub async fn set_onboarding_completed(completed: bool) -> OperationResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_dir = load_preferred_steam_dir();
+        let lang = crate::i18n::current_lang(Some(Path::new(&s_dir)));
+        match crate::onboarding::save_onboarding_completed(completed) {
+            Ok(()) => OperationResult {
+                success: true,
+                message: if lang.is_pt() {
+                    if completed {
+                        "Assistente inicial marcado como concluído.".to_string()
+                    } else {
+                        "Estado do assistente inicial atualizado.".to_string()
+                    }
+                } else if completed {
+                    "Setup wizard marked as completed.".to_string()
+                } else {
+                    "Setup wizard state updated.".to_string()
+                },
+            },
+            Err(e) => OperationResult {
+                success: false,
+                message: if lang.is_pt() {
+                    format!("Falha ao salvar estado do assistente inicial: {}", e)
+                } else {
+                    format!("Failed to save setup wizard state: {}", e)
+                },
+            },
+        }
+    })
+    .await
+    .unwrap_or_else(|e| OperationResult {
+        success: false,
+        message: format!("Task error: {}", e),
+    })
 }
 
 #[tauri::command]
@@ -1359,111 +1413,152 @@ pub async fn repair_bridge(steam_dir: Option<String>) -> OperationResult {
 }
 
 #[tauri::command]
-pub fn start_google_login(steam_dir: Option<String>) -> Result<OperationResult, String> {
-    let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
-    let s_path = Path::new(&s_dir);
-    let lang = crate::i18n::current_lang(Some(s_path));
+pub async fn start_google_login(steam_dir: Option<String>) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
+        let s_path = Path::new(&s_dir);
+        let lang = crate::i18n::current_lang(Some(s_path));
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
-        if lang.is_pt() {
-            format!("Falha ao abrir porta local: {}", e)
-        } else {
-            format!("Failed to bind local port: {}", e)
-        }
-    })?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
             if lang.is_pt() {
-                format!("Falha ao ler porta: {}", e)
+                format!("Falha ao abrir porta local: {}", e)
             } else {
-                format!("Failed to read port: {}", e)
+                format!("Failed to bind local port: {}", e)
             }
-        })?
-        .port();
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| {
+                if lang.is_pt() {
+                    format!("Falha ao ler porta: {}", e)
+                } else {
+                    format!("Failed to read port: {}", e)
+                }
+            })?
+            .port();
 
-    let redirect_uri = format!("http://localhost:{}/callback", port);
-    let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
-        url_encode(GDRIVE_CLIENT_ID),
-        url_encode(&redirect_uri),
-        url_encode(GDRIVE_SCOPE)
-    );
+        let redirect_uri = format!("http://localhost:{}/callback", port);
+        let auth_url = format!(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+            url_encode(GDRIVE_CLIENT_ID),
+            url_encode(&redirect_uri),
+            url_encode(GDRIVE_SCOPE)
+        );
 
-    // Abre URL no navegador padrão do sistema
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = OsStr::new(&auth_url).encode_wide().chain(std::iter::once(0)).collect();
-        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
-        unsafe {
-            crate::win32::ShellExecuteW(0, op.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
-        }
-    }
-
-    // Escuta callback e valida resultado antes de responder ao navegador
-    let mut exchange_result = None;
-    for stream in listener.incoming().flatten() {
-        let mut s = stream;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(45)));
-        let mut buf = [0u8; 4096];
-        let Ok(n) = s.read(&mut buf) else { break };
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_str.lines().next().unwrap_or("");
-        if !first_line.contains("/callback") {
-            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-            continue;
+        // Abre URL no navegador padrão do sistema
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = OsStr::new(&auth_url).encode_wide().chain(std::iter::once(0)).collect();
+            let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+            unsafe {
+                crate::win32::ShellExecuteW(0, op.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+            }
         }
 
-        let mut auth_code = None;
-        if let Some(q_idx) = first_line.find('?') {
-            let query_part = first_line[q_idx + 1..].split_whitespace().next().unwrap_or("");
-            for pair in query_part.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "code" {
-                        auth_code = Some(url_decode(v));
+        // Escuta callback com non-blocking accept() e deadline total de 150s
+        // para não bloquear a thread/porta indefinidamente se o usuário fechar o navegador
+        let _ = listener.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(150);
+        let mut exchange_result = None;
+        while std::time::Instant::now() < deadline {
+            let mut s = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(75));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+            let mut buf = [0u8; 4096];
+            let Ok(n) = s.read(&mut buf) else { continue };
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or("");
+            if !first_line.contains("/callback") {
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+
+            let mut auth_code = None;
+            if let Some(q_idx) = first_line.find('?') {
+                let query_part = first_line[q_idx + 1..].split_whitespace().next().unwrap_or("");
+                for pair in query_part.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "code" {
+                            auth_code = Some(url_decode(v));
+                        }
                     }
                 }
             }
-        }
 
-        if let Some(code) = auth_code {
-            if let Some(json_resp) = exchange_code_for_tokens(&code, &redirect_uri) {
-                let html = if lang.is_pt() {
-                    "<html><head><meta charset='utf-8'><title>ChronoKeep</title></head>\
-                    <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                    <h1 style='color:#60CDFF;'>ChronoKeep Conectado!</h1>\
-                    <p>Sua conta do Google Drive foi vinculada com sucesso. Você já pode fechar esta aba e voltar ao aplicativo.</p>\
-                    </body></html>"
+            if let Some(code) = auth_code {
+                if let Some(json_resp) = exchange_code_for_tokens(&code, &redirect_uri) {
+                    let html = if lang.is_pt() {
+                        "<html><head><meta charset='utf-8'><title>ChronoKeep</title></head>\
+                        <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
+                        <h1 style='color:#60CDFF;'>ChronoKeep Conectado!</h1>\
+                        <p>Sua conta do Google Drive foi vinculada com sucesso. Você já pode fechar esta aba e voltar ao aplicativo.</p>\
+                        </body></html>"
+                    } else {
+                        "<html><head><meta charset='utf-8'><title>ChronoKeep</title></head>\
+                        <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
+                        <h1 style='color:#60CDFF;'>ChronoKeep Connected!</h1>\
+                        <p>Your Google Drive account has been linked successfully. You may now close this tab and return to the application.</p>\
+                        </body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    exchange_result = Some(Ok(json_resp));
+                    break;
                 } else {
-                    "<html><head><meta charset='utf-8'><title>ChronoKeep</title></head>\
-                    <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                    <h1 style='color:#60CDFF;'>ChronoKeep Connected!</h1>\
-                    <p>Your Google Drive account has been linked successfully. You may now close this tab and return to the application.</p>\
-                    </body></html>"
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    html.len(),
-                    html
-                );
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.flush();
-                exchange_result = Some(Ok(json_resp));
-                break;
+                    let html = if lang.is_pt() {
+                        "<html><head><meta charset='utf-8'><title>ChronoKeep - Erro</title></head>\
+                        <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
+                        <h1 style='color:#F87171;'>Falha na Vinculação</h1>\
+                        <p>Não foi possível trocar o código de autorização pelos tokens de acesso do Google. Você já pode fechar esta aba e tentar novamente no aplicativo.</p>\
+                        </body></html>"
+                    } else {
+                        "<html><head><meta charset='utf-8'><title>ChronoKeep - Error</title></head>\
+                        <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
+                        <h1 style='color:#F87171;'>Linking Failed</h1>\
+                        <p>Could not exchange the authorization code for Google access tokens. You may close this tab and try again in the application.</p>\
+                        </body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    exchange_result = Some(Err(if lang.is_pt() {
+                        "Falha ao trocar código de autorização por tokens no Google.".to_string()
+                    } else {
+                        "Failed to exchange authorization code for Google tokens.".to_string()
+                    }));
+                    break;
+                }
             } else {
                 let html = if lang.is_pt() {
-                    "<html><head><meta charset='utf-8'><title>ChronoKeep - Erro</title></head>\
+                    "<html><head><meta charset='utf-8'><title>ChronoKeep - Cancelado</title></head>\
                     <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                    <h1 style='color:#F87171;'>Falha na Vinculação</h1>\
-                    <p>Não foi possível trocar o código de autorização pelos tokens de acesso do Google. Você já pode fechar esta aba e tentar novamente no aplicativo.</p>\
+                    <h1 style='color:#F87171;'>Autorização Cancelada ou Negada</h1>\
+                    <p>Nenhum código de autorização foi fornecido pelo Google. Você já pode fechar esta aba e tentar novamente no aplicativo.</p>\
                     </body></html>"
                 } else {
-                    "<html><head><meta charset='utf-8'><title>ChronoKeep - Error</title></head>\
+                    "<html><head><meta charset='utf-8'><title>ChronoKeep - Cancelled</title></head>\
                     <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                    <h1 style='color:#F87171;'>Linking Failed</h1>\
-                    <p>Could not exchange the authorization code for Google access tokens. You may close this tab and try again in the application.</p>\
+                    <h1 style='color:#F87171;'>Authorization Cancelled or Denied</h1>\
+                    <p>No authorization code was provided by Google. You may close this tab and try again in the application.</p>\
                     </body></html>"
                 };
                 let resp = format!(
@@ -1474,111 +1569,91 @@ pub fn start_google_login(steam_dir: Option<String>) -> Result<OperationResult, 
                 let _ = s.write_all(resp.as_bytes());
                 let _ = s.flush();
                 exchange_result = Some(Err(if lang.is_pt() {
-                    "Falha ao trocar código de autorização por tokens no Google.".to_string()
+                    "Nenhum código de autorização recebido do navegador.".to_string()
                 } else {
-                    "Failed to exchange authorization code for Google tokens.".to_string()
+                    "No authorization code received from browser.".to_string()
                 }));
                 break;
             }
-        } else {
-            let html = if lang.is_pt() {
-                "<html><head><meta charset='utf-8'><title>ChronoKeep - Cancelado</title></head>\
-                <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                <h1 style='color:#F87171;'>Autorização Cancelada ou Negada</h1>\
-                <p>Nenhum código de autorização foi fornecido pelo Google. Você já pode fechar esta aba e tentar novamente no aplicativo.</p>\
-                </body></html>"
-            } else {
-                "<html><head><meta charset='utf-8'><title>ChronoKeep - Cancelled</title></head>\
-                <body style='background:#18181B;color:#F4F4F5;font-family:Segoe UI,sans-serif;text-align:center;padding-top:80px;'>\
-                <h1 style='color:#F87171;'>Authorization Cancelled or Denied</h1>\
-                <p>No authorization code was provided by Google. You may close this tab and try again in the application.</p>\
-                </body></html>"
-            };
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.flush();
-            exchange_result = Some(Err(if lang.is_pt() {
-                "Nenhum código de autorização recebido do navegador.".to_string()
-            } else {
-                "No authorization code received from browser.".to_string()
-            }));
-            break;
         }
-    }
 
-    let json_resp = match exchange_result {
-        Some(Ok(resp)) => resp,
-        Some(Err(err)) => return Err(err),
-        None => {
-            return Err(if lang.is_pt() {
-                "Tempo limite esgotado aguardando autorização no navegador.".to_string()
-            } else {
-                "Timed out waiting for authorization in browser.".to_string()
-            })
-        }
-    };
+        let json_resp = match exchange_result {
+            Some(Ok(resp)) => resp,
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(if lang.is_pt() {
+                    "Tempo limite esgotado aguardando autorização no navegador.".to_string()
+                } else {
+                    "Timed out waiting for authorization in browser.".to_string()
+                })
+            }
+        };
 
-    // 1. Persistir o token JSON completo onde o daemon e is_gdrive_connected buscam
-    let token_json_path = s_path.join("chronokeep_gdrive.json");
-    fs::write(&token_json_path, &json_resp).map_err(|e| {
-        if lang.is_pt() {
-            format!(
-                "Falha de permissão ao gravar token em '{}': {}. Execute o ChronoKeep como Administrador ou conceda permissão de escrita.",
-                token_json_path.display(),
-                e
-            )
-        } else {
-            format!(
-                "Permission error writing token to '{}': {}. Run ChronoKeep as Administrator or grant write permissions.",
-                token_json_path.display(),
-                e
-            )
-        }
-    })?;
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            if parent != s_path && parent.join("chrono-daemon.exe").exists() {
-                let _ = fs::write(parent.join("chronokeep_gdrive.json"), &json_resp);
+        // 1. Persistir o token JSON completo onde o daemon e is_gdrive_connected buscam
+        let token_json_path = s_path.join("chronokeep_gdrive.json");
+        fs::write(&token_json_path, &json_resp).map_err(|e| {
+            if lang.is_pt() {
+                format!(
+                    "Falha de permissão ao gravar token em '{}': {}. Execute o ChronoKeep como Administrador ou conceda permissão de escrita.",
+                    token_json_path.display(),
+                    e
+                )
+            } else {
+                format!(
+                    "Permission error writing token to '{}': {}. Run ChronoKeep as Administrator or grant write permissions.",
+                    token_json_path.display(),
+                    e
+                )
+            }
+        })?;
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(parent) = cur.parent() {
+                if parent != s_path && parent.join("chrono-daemon.exe").exists() {
+                    let _ = fs::write(parent.join("chronokeep_gdrive.json"), &json_resp);
+                }
             }
         }
-    }
 
-    // 2. Extrair e manter refresh_token em chronokeep.ini para retrocompatibilidade
-    let refresh_token = extract_json_str(&json_resp, "refresh_token");
-    let ini_path = s_path.join("chronokeep.ini");
-    let mut lines = Vec::new();
-    if let Ok(content) = fs::read_to_string(&ini_path) {
-        for l in content.lines() {
-            let t = l.trim();
-            if !t.to_ascii_lowercase().starts_with("gdrive_refresh_token") {
-                lines.push(t.to_string());
+        // Invalidar caches em memória para que a descoberta pós-conexão use imediatamente o novo token
+        cr_common::gdrive::clear_token_cache();
+        cr_common::gdrive::clear_folder_cache();
+        crate::cloud_discovery::clear_cloud_discovery_cache();
+
+        // 2. Extrair e manter refresh_token em chronokeep.ini para retrocompatibilidade
+        let refresh_token = extract_json_str(&json_resp, "refresh_token");
+        let ini_path = s_path.join("chronokeep.ini");
+        let mut lines = Vec::new();
+        if let Ok(content) = fs::read_to_string(&ini_path) {
+            for l in content.lines() {
+                let t = l.trim();
+                if !t.to_ascii_lowercase().starts_with("gdrive_refresh_token") {
+                    lines.push(t.to_string());
+                }
             }
         }
-    }
-    if let Some(rt) = refresh_token {
-        lines.push(format!("gdrive_refresh_token={}", rt));
-    }
-    let _ = fs::write(&ini_path, lines.join("\r\n") + "\r\n");
+        if let Some(rt) = refresh_token {
+            lines.push(format!("gdrive_refresh_token={}", rt));
+        }
+        let _ = fs::write(&ini_path, lines.join("\r\n") + "\r\n");
 
-    // 3. Reiniciar daemon se ativo para reconhecer o novo token imediatamente
-    let port = resolve_service_port(&s_dir);
-    if check_daemon_health(port) {
-        stop_service_from_gui(port);
-        start_service_from_gui(s_path, port);
-    }
+        // 3. Reiniciar daemon se ativo para reconhecer o novo token imediatamente
+        let port = resolve_service_port(&s_dir);
+        if check_daemon_health(port) {
+            stop_service_from_gui(port);
+            start_service_from_gui(s_path, port);
+        }
 
-    Ok(OperationResult {
-        success: true,
-        message: if lang.is_pt() {
-            "Google Drive vinculado com sucesso!".to_string()
-        } else {
-            "Google Drive linked successfully!".to_string()
-        },
+        Ok(OperationResult {
+            success: true,
+            message: if lang.is_pt() {
+                "Google Drive vinculado com sucesso!".to_string()
+            } else {
+                "Google Drive linked successfully!".to_string()
+            },
+        })
     })
+    .await
+    .map_err(|e| format!("OAuth task error: {}", e))?
 }
 
 #[tauri::command]
@@ -1618,9 +1693,10 @@ pub async fn disconnect_google(steam_dir: Option<String>) -> OperationResult {
             }
         }
 
-        // 4. Limpar cache em memória de pastas e token do Google Drive
+        // 4. Limpar cache em memória de pastas, token e descoberta em nuvem do Google Drive
         cr_common::gdrive::clear_folder_cache();
         cr_common::gdrive::clear_token_cache();
+        crate::cloud_discovery::clear_cloud_discovery_cache();
 
         // 5. Reiniciar o daemon se ativo para invalidar qualquer TOKEN_CACHE de processo em memória
         let port = resolve_service_port(&s_dir);
@@ -1796,7 +1872,7 @@ pub async fn sync_game_stats(
     })
 }
 
-fn get_app_names_cache_path() -> PathBuf {
+pub(crate) fn get_app_names_cache_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let p = PathBuf::from(appdata).join("ChronoKeep");
         let _ = fs::create_dir_all(&p);
@@ -1810,7 +1886,7 @@ fn get_app_names_cache_path() -> PathBuf {
     PathBuf::from("app_names_cache.json")
 }
 
-fn load_app_names_cache() -> HashMap<u32, String> {
+pub(crate) fn load_app_names_cache() -> HashMap<u32, String> {
     let p = get_app_names_cache_path();
     if let Ok(content) = fs::read_to_string(&p) {
         if let Ok(map) = serde_json::from_str::<HashMap<u32, String>>(&content) {
@@ -1820,16 +1896,11 @@ fn load_app_names_cache() -> HashMap<u32, String> {
     HashMap::new()
 }
 
-// TODO: Filtrar placeholders temporarios ("AppID <id>") antes de persistir o cache em disco,
-// permitindo tentar buscar novamente o nome real na Steam Store em varreduras futuras.
-fn save_app_names_cache(cache: &HashMap<u32, String>) {
-    let p = get_app_names_cache_path();
-    if let Ok(content) = serde_json::to_string_pretty(cache) {
-        let _ = fs::write(p, content);
-    }
+pub(crate) fn save_app_names_cache(cache: &HashMap<u32, String>) {
+    crate::games_catalog::save_app_names_cache_safe(cache);
 }
 
-fn read_game_name_from_manifest(acf_path: &Path) -> Option<String> {
+pub(crate) fn read_game_name_from_manifest(acf_path: &Path) -> Option<String> {
     if let Ok(content) = fs::read_to_string(acf_path) {
         for line in content.lines() {
             let line = line.trim();
@@ -1847,7 +1918,7 @@ fn read_game_name_from_manifest(acf_path: &Path) -> Option<String> {
     None
 }
 
-fn get_steam_library_folders(steam_path: &Path) -> Vec<PathBuf> {
+pub(crate) fn get_steam_library_folders(steam_path: &Path) -> Vec<PathBuf> {
     let mut folders = vec![steam_path.to_path_buf()];
     let vdf = steam_path.join("steamapps").join("libraryfolders.vdf");
     if let Ok(content) = fs::read_to_string(&vdf) {
@@ -1941,7 +2012,7 @@ fn resolve_game_names_batch(
     }
 }
 
-fn scan_local_tool_apps(steam_path: &Path) -> HashMap<u32, &'static str> {
+pub(crate) fn scan_local_tool_apps(steam_path: &Path) -> HashMap<u32, &'static str> {
     let mut tool_apps = HashMap::new();
 
     // 1. Scan config/stplug-in
@@ -2585,6 +2656,77 @@ pub fn open_steam_store(app_id: u32) -> OperationResult {
     open_url(url)
 }
 
+pub(crate) fn resolve_target_steam_account(
+    steam_path: &Path,
+    vault_path: &Path,
+    account_id: Option<u32>,
+) -> u32 {
+    if let Some(acct) = account_id {
+        if acct > 0 {
+            return acct;
+        }
+    }
+
+    let mut target_account = 0u32;
+    let userdata_dir = steam_path.join("userdata");
+    if userdata_dir.exists() {
+        if let Ok(entries) = fs::read_dir(&userdata_dir) {
+            let mut best_mtime = std::time::SystemTime::UNIX_EPOCH;
+            let mut found_localconfig = false;
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(acct) = acct_str.parse::<u32>() else {
+                    continue;
+                };
+                if acct == 0 {
+                    continue;
+                }
+                let cfg = p.join("config").join("localconfig.vdf");
+                if let Ok(meta) = fs::metadata(&cfg) {
+                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    if !found_localconfig || mtime > best_mtime {
+                        target_account = acct;
+                        best_mtime = mtime;
+                        found_localconfig = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if target_account == 0 {
+        target_account = get_active_steam_account(steam_path);
+    }
+
+    if target_account == 0 && vault_path.exists() {
+        if let Ok(entries) = fs::read_dir(vault_path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Ok(acct) = acct_str.parse::<u32>() {
+                    if acct > 0 {
+                        target_account = acct;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    target_account
+}
+
 #[tauri::command]
 pub async fn get_games_catalog(
     steam_dir: Option<String>,
@@ -2599,41 +2741,8 @@ pub async fn get_games_catalog(
         let lang = crate::i18n::current_lang(Some(steam_path));
 
         // 1. Identify primary account
-        let mut target_account = account_id.unwrap_or(0);
+        let target_account = resolve_target_steam_account(steam_path, vault_path, account_id);
         let userdata_dir = steam_path.join("userdata");
-        if target_account == 0 && userdata_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&userdata_dir) {
-                let mut best_mtime = std::time::SystemTime::UNIX_EPOCH;
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() { continue; }
-                    let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    let Ok(acct) = acct_str.parse::<u32>() else { continue };
-                    if acct == 0 { continue; }
-                    let cfg = p.join("config").join("localconfig.vdf");
-                    let mtime = fs::metadata(&cfg).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    if target_account == 0 || mtime > best_mtime {
-                        target_account = acct;
-                        best_mtime = mtime;
-                    }
-                }
-            }
-        }
-        if target_account == 0 && vault_path.exists() {
-            if let Ok(entries) = fs::read_dir(vault_path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() { continue; }
-                    let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    if let Ok(acct) = acct_str.parse::<u32>() {
-                        if acct > 0 {
-                            target_account = acct;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
 
         // 2. Discover tool apps
         let tool_apps = scan_local_tool_apps(steam_path);
@@ -2650,7 +2759,7 @@ pub async fn get_games_catalog(
                     if name_str.starts_with("appmanifest_") && name_str.ends_with(".acf") {
                         if let Some(id_str) = name_str.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) {
                             if let Ok(app_id) = id_str.parse::<u32>() {
-                                if app_id != 7 && app_id != 760 && app_id != 241100 && app_id != 241300 {
+                                if !is_system_app_id(app_id) {
                                     official_installed.insert(app_id);
                                 }
                             }
@@ -2672,7 +2781,7 @@ pub async fn get_games_catalog(
                         if !app_path.is_dir() { continue; }
                         let Some(app_str) = app_path.file_name().and_then(|n| n.to_str()) else { continue };
                         let Ok(app_id) = app_str.parse::<u32>() else { continue };
-                        if app_id == 7 || app_id == 760 || app_id == 241100 || app_id == 241300 { continue; }
+                        if is_system_app_id(app_id) { continue; }
 
                         let remote_dir = app_path.join("remote");
                         let mut files: Vec<(String, PathBuf)> = Vec::new();
@@ -2695,7 +2804,7 @@ pub async fn get_games_catalog(
                         if !app_path.is_dir() { continue; }
                         let Some(app_str) = app_path.file_name().and_then(|n| n.to_str()) else { continue };
                         let Ok(app_id) = app_str.parse::<u32>() else { continue };
-                        if app_id == 7 || app_id == 760 || app_id == 241100 || app_id == 241300 { continue; }
+                        if is_system_app_id(app_id) { continue; }
 
                         let manifest_p = app_path.join("manifest.tsv");
                         let (in_cloud, last_sync_ts) = if manifest_p.exists() {
@@ -2819,6 +2928,8 @@ pub async fn get_games_catalog(
                 format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg", app_id)
             });
 
+            let name_resolved = !crate::games_catalog::is_placeholder_app_name(app_id, &name);
+
             catalog.push(GameCatalogItemDto {
                 account_id: target_account,
                 app_id,
@@ -2836,6 +2947,10 @@ pub async fn get_games_catalog(
                 cover_url,
                 hero_url,
                 header_url,
+                name_resolved,
+                saves_loaded: true,
+                has_save_hint: file_count > 0 || in_cloud,
+                sources: vec!["local".to_string()],
             });
         }
 
@@ -3227,17 +3342,27 @@ pub async fn resolve_game_cover_url(app_id: u32, steam_dir: Option<String>) -> O
             return Some(img);
         }
 
+        if crate::games_catalog::is_store_api_in_backoff() {
+            return None;
+        }
+
         let url = format!("https://store.steampowered.com/api/appdetails?appids={}", app_id);
-        if let Some((200, bytes)) = cr_common::http::https_download_url(&url, 5_000) {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(app_obj) = val.get(&app_id.to_string()) {
-                    if let Some(data) = app_obj.get("data") {
-                        if let Some(hdr) = data.get("header_image").and_then(|v| v.as_str()) {
-                            return Some(hdr.to_string());
+        match cr_common::http::https_download_url(&url, 3_500) {
+            Some((200, bytes)) => {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(app_obj) = val.get(&app_id.to_string()) {
+                        if let Some(data) = app_obj.get("data") {
+                            if let Some(hdr) = data.get("header_image").and_then(|v| v.as_str()) {
+                                return Some(hdr.to_string());
+                            }
                         }
                     }
                 }
             }
+            Some((429, _)) | None => {
+                crate::games_catalog::trip_store_api_backoff();
+            }
+            Some(_) => {}
         }
         None
     })
