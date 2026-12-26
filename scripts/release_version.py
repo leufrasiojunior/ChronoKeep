@@ -385,7 +385,18 @@ def _load_manifest(manifest_path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(
         description="ChronoKeep release version validator and channel resolver."
     )
@@ -457,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.notes_banner_file).write_text(resolution.notes_banner, encoding="utf-8")
 
         if args.as_json:
-            print(json.dumps(asdict(resolution), ensure_ascii=False))
+            print(json.dumps(asdict(resolution), ensure_ascii=True))
 
         return 0
 

@@ -60,6 +60,7 @@ jobs:
       - name: Determine Target Component, Version and Release Notes
         shell: pwsh
         env:
+          PYTHONUTF8: "1"
           INPUT_COMPONENT: ${{ inputs.component }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
           INPUT_CUSTOM_NOTES: ${{ inputs.custom_notes }}
@@ -105,7 +106,7 @@ jobs:
 
           $bannerText = ""
           if (Test-Path "release_notes_banner.md") {
-            $bannerText = (Get-Content -Raw "release_notes_banner.md").Trim()
+            $bannerText = (Get-Content -Raw -Encoding UTF8 "release_notes_banner.md").Trim()
           }
 
           $customNotesInput = "$env:INPUT_CUSTOM_NOTES".Trim()

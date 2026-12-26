@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Unit tests for ChronoKeep/scripts/release_version.py (scenarios S-1 through S-13)."""
+"""Unit tests for ChronoKeep/scripts/release_version.py (scenarios S-1 through S-15)."""
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -370,6 +374,97 @@ class TestReleaseVersion(unittest.TestCase):
                         manifest=make_manifest("v1.0.5"),
                         cargo_versions=DEFAULT_CARGO_VERSIONS,
                     )
+
+    def test_s14_cli_beta_json_and_files_under_cp1252(self) -> None:
+        """S-14: CLI resolve --json and file outputs succeed under cp1252 with ASCII-safe JSON."""
+        script_path = Path(__file__).resolve().parent / "release_version.py"
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env["PYTHONUTF8"] = "0"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            manifest_path = tmpdir / "versions.json"
+            env_path = tmpdir / "github.env"
+            banner_path = tmpdir / "banner.md"
+            manifest_path.write_text(json.dumps(make_manifest("v1.0.5")), encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "resolve",
+                    "--event-name",
+                    "workflow_dispatch",
+                    "--ref",
+                    "refs/heads/beta",
+                    "--ref-name",
+                    "beta",
+                    "--input-component",
+                    "all",
+                    "--input-tag",
+                    "v1.1.0-beta.1",
+                    "--manifest",
+                    str(manifest_path),
+                    "--repo-root",
+                    str(tmpdir),
+                    "--github-env",
+                    str(env_path),
+                    "--notes-banner-file",
+                    str(banner_path),
+                    "--json",
+                ],
+                capture_output=True,
+                env=env,
+            )
+
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(proc.stderr, b"")
+
+            stdout_ascii = proc.stdout.decode("ascii")
+            payload = json.loads(stdout_ascii)
+            self.assertEqual(payload["channel"], "beta")
+            self.assertIs(payload["is_prerelease"], True)
+            self.assertEqual(payload["release_tag"], "v1.1.0-beta.1")
+            self.assertEqual(payload["notes_banner"], rv.BETA_NOTES_BANNER)
+
+            self.assertEqual(banner_path.read_text(encoding="utf-8"), rv.BETA_NOTES_BANNER)
+            env_text = env_path.read_text(encoding="utf-8")
+            self.assertIn("RELEASE_CHANNEL=beta", env_text)
+            self.assertIn("TARGET_BRANCH=beta", env_text)
+            self.assertIn("IS_PRERELEASE=true", env_text)
+            self.assertIn("RELEASE_TAG=v1.1.0-beta.1", env_text)
+
+    def test_s15_cli_validation_error_unicode_under_cp1252(self) -> None:
+        """S-15: CLI validation errors containing non-cp1252 Unicode exit cleanly without UnicodeEncodeError."""
+        script_path = Path(__file__).resolve().parent / "release_version.py"
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env["PYTHONUTF8"] = "0"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "resolve",
+                "--event-name",
+                "workflow_dispatch",
+                "--ref",
+                "refs/heads/beta",
+                "--ref-name",
+                "beta",
+                "--input-tag",
+                "v1.1.0-beta.1\u26a0\ufe0f\u2192",
+            ],
+            capture_output=True,
+            env=env,
+        )
+
+        self.assertEqual(proc.returncode, 1)
+        stderr_text = proc.stderr.decode("utf-8", errors="strict")
+        self.assertIn("ERROR:", stderr_text)
+        self.assertNotIn("UnicodeEncodeError", stderr_text)
+        self.assertNotIn("Traceback", stderr_text)
 
 
 if __name__ == "__main__":
