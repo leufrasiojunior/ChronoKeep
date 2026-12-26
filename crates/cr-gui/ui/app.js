@@ -27,6 +27,7 @@ let appConfig = {
   notifications: true,
   guardian: true,
   autostart: false,
+  update_channel: "stable",
 };
 let defaultVaultDir = "";
 let osLocale = "";
@@ -34,6 +35,78 @@ let sysInfoCache = null;
 
 let daemonOnline = false;
 let toastTimeout = null;
+let updateCheckRequestId = 0;
+
+function isBetaVersionString(ver) {
+  return typeof ver === "string" && /-beta\.[1-9]\d*/i.test(ver);
+}
+
+function isAnyInstalledBeta() {
+  if (sysInfoCache && sysInfoCache.installed_is_beta) return true;
+  if (lastUpdateCheckResult && lastUpdateCheckResult.installed_is_beta) return true;
+  if (sysInfoCache) {
+    const versions = [
+      sysInfoCache.version,
+      sysInfoCache.gui_version,
+      sysInfoCache.daemon_version,
+      sysInfoCache.dll_version,
+    ];
+    if (versions.some((v) => isBetaVersionString(v))) return true;
+  }
+  return false;
+}
+
+function refreshBetaIndicators() {
+  const normalizedChannel = appConfig.update_channel === "beta" ? "beta" : "stable";
+  const channelIsBeta = normalizedChannel === "beta";
+  const installedIsBeta = isAnyInstalledBeta();
+  const showBadge = channelIsBeta || installedIsBeta;
+  const tooltipKey = channelIsBeta
+    ? "home.beta_badge_tooltip_channel"
+    : "home.beta_badge_tooltip_installed";
+  const tooltipText = t(tooltipKey);
+
+  const headerBadge = document.getElementById("header-beta-badge");
+  if (headerBadge) {
+    headerBadge.style.display = showBadge ? "inline-flex" : "none";
+    headerBadge.textContent = t("common.beta_badge");
+    headerBadge.title = tooltipText;
+  }
+
+  const heroBadge = document.getElementById("hero-beta-badge");
+  if (heroBadge) {
+    heroBadge.style.display = showBadge ? "inline-flex" : "none";
+    heroBadge.textContent = t("common.beta_badge");
+    heroBadge.title = tooltipText;
+  }
+
+  const channelSelect = document.getElementById("select-update-channel");
+  if (channelSelect && channelSelect.value !== normalizedChannel) {
+    channelSelect.value = normalizedChannel;
+  }
+
+  const channelNote = document.getElementById("update-channel-beta-note");
+  if (channelNote) {
+    channelNote.style.display = channelIsBeta ? "block" : "none";
+    channelNote.textContent = t("settings.update_channel_beta_notice");
+  }
+
+  const waitingBanner = document.getElementById("update-beta-waiting-banner");
+  if (waitingBanner) {
+    const shouldShowWaiting =
+      !channelIsBeta &&
+      installedIsBeta &&
+      (lastUpdateCheckResult
+        ? !!lastUpdateCheckResult.beta_on_stable_waiting
+        : true);
+    if (shouldShowWaiting) {
+      waitingBanner.style.display = "flex";
+      waitingBanner.innerHTML = `<span>ℹ️</span><span>${escapeHtml(t("settings.banner_beta_waiting_stable"))}</span>`;
+    } else {
+      waitingBanner.style.display = "none";
+    }
+  }
+}
 
 function formatVersionLabel(val) {
   if (!val) return "-";
@@ -133,6 +206,8 @@ function refreshSystemInfoUI() {
       legacyBanner.style.display = "none";
     }
   }
+
+  refreshBetaIndicators();
 }
 
 async function reloadSystemState() {
@@ -162,6 +237,8 @@ function refreshDynamicUI() {
   renderSavesTable();
   if (lastUpdateCheckResult) {
     renderUpdateCheckResultUI(lastUpdateCheckResult);
+  } else {
+    refreshBetaIndicators();
   }
   const logsPage = document.getElementById("page-logs");
   if (logsPage && logsPage.classList.contains("active")) {
@@ -720,11 +797,15 @@ async function loadInitialData() {
       appConfig.steam_dir = sysInfo.steam_dir;
       defaultVaultDir = sysInfo.vault_dir;
       appConfig.vault_dir = sysInfo.vault_dir;
+      if (sysInfo.update_channel) {
+        appConfig.update_channel = sysInfo.update_channel === "beta" ? "beta" : "stable";
+      }
     }
 
     const cfg = await invokeBackend("get_config");
     if (cfg) {
       appConfig = { ...appConfig, ...cfg };
+      appConfig.update_channel = appConfig.update_channel === "beta" ? "beta" : "stable";
       if (!appConfig.vault_dir) {
         appConfig.vault_dir = defaultVaultDir;
       }
@@ -787,6 +868,8 @@ async function loadInitialData() {
     } else {
       applyLanguage(appConfig.language || "system", true);
     }
+
+    refreshBetaIndicators();
 
     await checkDaemon();
 
@@ -1074,6 +1157,7 @@ function setupActionHandlers() {
     const vaultDirEl = document.getElementById("input-vault-dir");
     const themeEl = document.getElementById("select-theme");
     const langEl = document.getElementById("select-language");
+    const channelEl = document.getElementById("select-update-channel");
 
     const newCfg = {
       steam_dir: steamDirEl ? steamDirEl.value.trim() : appConfig.steam_dir,
@@ -1088,6 +1172,7 @@ function setupActionHandlers() {
       notifications: document.getElementById("check-notifications") ? document.getElementById("check-notifications").checked : (appConfig.notifications !== false),
       guardian: document.getElementById("check-guardian") ? document.getElementById("check-guardian").checked : (appConfig.guardian !== false),
       autostart: document.getElementById("check-autostart") ? document.getElementById("check-autostart").checked : !!appConfig.autostart,
+      update_channel: channelEl ? channelEl.value : (appConfig.update_channel || "stable"),
     };
 
     const res = await invokeBackend("save_config", { cfg: newCfg });
@@ -1107,6 +1192,7 @@ function setupActionHandlers() {
       appConfig = { ...appConfig, ...newCfg };
       applyTheme(newCfg.theme);
       applyLanguage(newCfg.language, true);
+      refreshBetaIndicators();
       showToast(res.message || t("toast.settings_saved"));
       const fb = document.getElementById(feedbackElId);
       if (fb) {
@@ -1149,6 +1235,11 @@ function setupActionHandlers() {
     } catch (err) {
       console.warn("Failed to persist language preference:", err);
     }
+  });
+
+  // Update channel selector: immediate cache invalidation, persistence, and re-check
+  document.getElementById("select-update-channel")?.addEventListener("change", async (e) => {
+    await handleUpdateChannelChange(e.target.value);
   });
 
   // Theme selector live preview
@@ -2975,16 +3066,120 @@ function setupGamesToolbarAndModals() {
 // --------------------------------------------------------------------------
 let lastUpdateCheckResult = null;
 let isUpdatingComponent = false;
+let isBatchUpdatingComponents = false;
+let isChangingUpdateChannel = false;
+let channelChangeGeneration = 0;
 
-function renderUpdateBadge(badgeEl, status) {
+function syncUpdateChannelSelectDisabled() {
+  const channelSelect = document.getElementById("select-update-channel");
+  if (channelSelect) {
+    channelSelect.disabled = isUpdatingComponent || isBatchUpdatingComponents || isChangingUpdateChannel;
+  }
+}
+
+function resetUpdateCheckUIForChannelSwitch() {
+  ++updateCheckRequestId;
+  lastUpdateCheckResult = null;
+
+  const btnCheck = document.getElementById("btn-check-updates");
+  const iconCheck = document.getElementById("icon-check-updates");
+  const textCheck = document.getElementById("text-check-updates");
+  if (btnCheck) btnCheck.disabled = false;
+  if (iconCheck) iconCheck.classList.remove("spin-icon");
+  if (textCheck) textCheck.textContent = t("settings.updates_btn_check");
+
+  const btnUpdateAll = document.getElementById("btn-update-all");
+  if (btnUpdateAll) btnUpdateAll.style.display = "none";
+
+  const homeBanner = document.getElementById("home-update-banner");
+  if (homeBanner) homeBanner.style.display = "none";
+
+  const statusBanner = document.getElementById("update-status-banner");
+  if (statusBanner) statusBanner.style.display = "none";
+
+  const waitingBanner = document.getElementById("update-beta-waiting-banner");
+  if (waitingBanner) waitingBanner.style.display = "none";
+
+  for (const id of ["gui", "daemon", "bridge"]) {
+    const latestEl = document.getElementById(`meta-${id}-latest`);
+    if (latestEl) latestEl.textContent = "-";
+
+    const badgeEl = document.getElementById(`badge-${id}`);
+    if (badgeEl) {
+      badgeEl.className = "badge-tag neutral";
+      badgeEl.textContent = t("settings.badge_not_checked");
+    }
+
+    const updateBtn = document.getElementById(`btn-update-${id}`);
+    if (updateBtn) updateBtn.style.display = "none";
+  }
+}
+
+async function handleUpdateChannelChange(newChannel) {
+  if (isUpdatingComponent || isBatchUpdatingComponents) {
+    refreshBetaIndicators();
+    syncUpdateChannelSelectDisabled();
+    return;
+  }
+
+  const gen = ++channelChangeGeneration;
+  isChangingUpdateChannel = true;
+  syncUpdateChannelSelectDisabled();
+
+  const normalized = newChannel === "beta" ? "beta" : "stable";
+  appConfig.update_channel = normalized;
+  resetUpdateCheckUIForChannelSwitch();
+  refreshBetaIndicators();
+
+  const inputSteam = document.getElementById("input-steam-dir")?.value?.trim();
+  const steamDir = inputSteam || appConfig.steam_dir;
+
+  try {
+    const res = await invokeBackend("set_update_channel", {
+      channel: normalized,
+      steamDir: steamDir || null,
+    });
+    if (gen !== channelChangeGeneration) {
+      return;
+    }
+    if (res && res.success === false) {
+      showToast(t("toast.update_channel_error", { error: res.message || t("common.unknown_error") }));
+      return;
+    }
+    showToast(
+      normalized === "beta"
+        ? t("toast.update_channel_changed_beta")
+        : t("toast.update_channel_changed_stable")
+    );
+    await checkForUpdates(false);
+  } catch (err) {
+    if (gen !== channelChangeGeneration) {
+      return;
+    }
+    console.warn("Failed to persist update channel:", err);
+    showToast(t("toast.update_channel_error", { error: err }));
+  } finally {
+    if (gen === channelChangeGeneration) {
+      isChangingUpdateChannel = false;
+      syncUpdateChannelSelectDisabled();
+    }
+  }
+}
+
+function renderUpdateBadge(badgeEl, status, latestIsBeta = false) {
   if (!badgeEl) return;
   badgeEl.className = "badge-tag";
   if (status === "up_to_date") {
     badgeEl.classList.add("up-to-date");
     badgeEl.textContent = t("settings.badge_up_to_date");
   } else if (status === "update_available") {
-    badgeEl.classList.add("update-available");
-    badgeEl.textContent = t("settings.badge_available");
+    if (latestIsBeta) {
+      badgeEl.classList.add("update-available-beta");
+      badgeEl.textContent = t("settings.badge_available_beta");
+    } else {
+      badgeEl.classList.add("update-available");
+      badgeEl.textContent = t("settings.badge_available");
+    }
   } else if (status === "not_installed") {
     badgeEl.classList.add("not-installed");
     badgeEl.textContent = t("settings.badge_not_installed");
@@ -3007,6 +3202,7 @@ function renderUpdateCheckResultUI(res) {
       banner.style.display = "flex";
       banner.innerHTML = `<span>⚠️</span><span>${escapeHtml((res && res.message) ? res.message : t("settings.banner_check_failed"))}</span>`;
     }
+    refreshBetaIndicators();
     return;
   }
 
@@ -3020,8 +3216,15 @@ function renderUpdateCheckResultUI(res) {
       const displayCurVer = formatVersionLabel(comp.current_version);
 
       if (curEl) curEl.textContent = displayCurVer;
-      if (latestEl) latestEl.textContent = comp.latest_version || "-";
-      if (badgeEl) renderUpdateBadge(badgeEl, comp.status);
+      if (latestEl) {
+        const latestStr = comp.latest_version || "-";
+        if (comp.latest_is_beta) {
+          latestEl.innerHTML = `${escapeHtml(latestStr)} <span class="beta-chip">${escapeHtml(t("common.beta_badge"))}</span>`;
+        } else {
+          latestEl.textContent = latestStr;
+        }
+      }
+      if (badgeEl) renderUpdateBadge(badgeEl, comp.status, !!comp.latest_is_beta);
 
       if (id === "gui") {
         const el = document.getElementById("sidebar-ver-gui");
@@ -3047,7 +3250,13 @@ function renderUpdateCheckResultUI(res) {
   }
 
   if (banner) {
-    if (res.has_updates) {
+    const tag = res.release_tag || t("settings.banner_latest_fallback");
+    if (res.has_updates && res.has_beta_updates) {
+      banner.className = "update-banner info";
+      banner.style.display = "flex";
+      banner.innerHTML = `<span>🧪</span><span>${escapeHtml(t("settings.banner_updates_available_beta", { tag }))}</span><span class="beta-chip">${escapeHtml(t("common.beta_badge"))}</span>`;
+      if (btnUpdateAll) btnUpdateAll.style.display = "inline-flex";
+    } else if (res.has_updates) {
       banner.className = "update-banner info";
       banner.style.display = "flex";
       banner.innerHTML = `<span>🚀</span><span>${escapeHtml(t("settings.banner_updates_available"))}</span>`;
@@ -3055,29 +3264,46 @@ function renderUpdateCheckResultUI(res) {
     } else {
       banner.className = "update-banner success";
       banner.style.display = "flex";
-      const tag = res.release_tag || t("settings.banner_latest_fallback");
       banner.innerHTML = `<span>✓</span><span>${escapeHtml(t("settings.banner_all_up_to_date", { tag }))}</span>`;
       if (btnUpdateAll) btnUpdateAll.style.display = "none";
     }
   }
 
   const homeBanner = document.getElementById("home-update-banner");
+  const homeTitle = document.getElementById("home-update-title");
+  const homeBetaChip = document.getElementById("home-update-beta-chip");
   const homeDesc = document.getElementById("home-update-desc");
   if (homeBanner) {
     if (res.has_updates) {
       homeBanner.style.display = "flex";
+      const compCount = res.components?.filter((c) => c.status === "update_available").length || 1;
+      const tag = res.release_tag || t("settings.banner_latest_fallback");
+      const isBetaUpdate = res.has_beta_updates === true;
+      if (homeTitle) {
+        homeTitle.textContent = isBetaUpdate
+          ? t("home.update_banner_title_beta")
+          : t("home.update_banner_title");
+      }
+      if (homeBetaChip) {
+        homeBetaChip.style.display = isBetaUpdate ? "inline-flex" : "none";
+        homeBetaChip.textContent = t("common.beta_badge");
+      }
       if (homeDesc) {
-        const compCount = res.components?.filter((c) => c.status === "update_available").length || 1;
-        const tag = res.release_tag || t("settings.banner_latest_fallback");
-        homeDesc.textContent = t("home.update_banner_desc_count", { count: compCount, tag });
+        homeDesc.textContent = isBetaUpdate
+          ? t("home.update_banner_desc_count_beta", { count: compCount, tag })
+          : t("home.update_banner_desc_count", { count: compCount, tag });
       }
     } else {
       homeBanner.style.display = "none";
+      if (homeBetaChip) homeBetaChip.style.display = "none";
     }
   }
+
+  refreshBetaIndicators();
 }
 
 async function checkForUpdates(showUserToast = false) {
+  const reqId = ++updateCheckRequestId;
   const btn = document.getElementById("btn-check-updates");
   const icon = document.getElementById("icon-check-updates");
   const text = document.getElementById("text-check-updates");
@@ -3089,6 +3315,9 @@ async function checkForUpdates(showUserToast = false) {
 
   try {
     const res = await invokeBackend("check_for_updates");
+    if (reqId !== updateCheckRequestId) {
+      return;
+    }
     lastUpdateCheckResult = res;
     renderUpdateCheckResultUI(res);
 
@@ -3096,6 +3325,9 @@ async function checkForUpdates(showUserToast = false) {
       showToast((res && res.message) ? res.message : t("settings.banner_check_failed"));
     }
   } catch (err) {
+    if (reqId !== updateCheckRequestId) {
+      return;
+    }
     if (banner) {
       banner.className = "update-banner error";
       banner.style.display = "flex";
@@ -3105,9 +3337,11 @@ async function checkForUpdates(showUserToast = false) {
       showToast(t("settings.banner_check_error", { error: err }));
     }
   } finally {
-    if (btn) btn.disabled = false;
-    if (icon) icon.classList.remove("spin-icon");
-    if (text) text.textContent = t("settings.updates_btn_check");
+    if (reqId === updateCheckRequestId) {
+      if (btn) btn.disabled = false;
+      if (icon) icon.classList.remove("spin-icon");
+      if (text) text.textContent = t("settings.updates_btn_check");
+    }
   }
 }
 
@@ -3225,6 +3459,7 @@ async function updateComponent(componentId, reopenSteam = true, steamWasRunning 
   }
 
   isUpdatingComponent = true;
+  syncUpdateChannelSelectDisabled();
   if (btn) {
     btn.disabled = true;
     btn.textContent = t("settings.updates_btn_updating");
@@ -3266,11 +3501,12 @@ async function updateComponent(componentId, reopenSteam = true, steamWasRunning 
     }
   } finally {
     isUpdatingComponent = false;
+    syncUpdateChannelSelectDisabled();
   }
 }
 
 async function updateAllComponents() {
-  if (isUpdatingComponent || !lastUpdateCheckResult) return;
+  if (isUpdatingComponent || isBatchUpdatingComponents || !lastUpdateCheckResult) return;
   const available = (lastUpdateCheckResult.components || []).filter((c) => c.status === "update_available");
   if (available.length === 0) {
     showToast(t("toast.no_pending_updates"));
@@ -3294,6 +3530,9 @@ async function updateAllComponents() {
       }
     } catch (_) {}
   }
+
+  isBatchUpdatingComponents = true;
+  syncUpdateChannelSelectDisabled();
 
   const btnAll = document.getElementById("btn-update-all");
   const btnAllSpan = btnAll ? btnAll.querySelector("span") : null;
@@ -3321,6 +3560,8 @@ async function updateAllComponents() {
       } catch (_) {}
     }
   } finally {
+    isBatchUpdatingComponents = false;
+    syncUpdateChannelSelectDisabled();
     if (btnAll) {
       btnAll.disabled = false;
       if (btnAllSpan) btnAllSpan.textContent = t("settings.updates_btn_all");

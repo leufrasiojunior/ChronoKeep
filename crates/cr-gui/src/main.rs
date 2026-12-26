@@ -231,6 +231,7 @@ fn main() {
             get_config,
             save_config,
             set_language,
+            set_update_channel,
             get_service_status,
             start_service,
             stop_service,

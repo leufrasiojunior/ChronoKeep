@@ -15,6 +15,7 @@
         <img src="app-logo.png" alt="ChronoKeep Logo" class="app-logo-img">
       </div>
       <span class="app-title" data-i18n="app.title">Configurações do ChronoKeep</span>
+      <span class="beta-badge" id="header-beta-badge" style="display: none;" data-i18n="common.beta_badge">BETA</span>
     </div>
 
     <div class="header-center">
@@ -152,7 +153,10 @@
               </svg>
             </div>
             <div class="hero-info">
-              <h3 class="hero-title" data-i18n="home.hero_title">ChronoKeep Cloud Save</h3>
+              <div class="hero-title-row">
+                <h3 class="hero-title" data-i18n="home.hero_title">ChronoKeep Cloud Save</h3>
+                <span class="beta-badge" id="hero-beta-badge" style="display: none;" data-i18n="common.beta_badge">BETA</span>
+              </div>
               <p class="hero-version" id="hero-version">v1.0.5 — Sincronização Steam Cloud Clean-Room</p>
             </div>
           </div>
@@ -198,7 +202,10 @@
               </svg>
             </div>
             <div class="home-update-texts">
-              <span class="home-update-title" data-i18n="home.update_banner_title">Atualizações disponíveis</span>
+              <div class="home-update-title-row">
+                <span class="home-update-title" id="home-update-title" data-i18n="home.update_banner_title">Atualizações disponíveis</span>
+                <span class="beta-chip" id="home-update-beta-chip" style="display: none;" data-i18n="common.beta_badge">BETA</span>
+              </div>
               <span class="home-update-desc" id="home-update-desc" data-i18n="home.update_banner_desc_default">Novas versões de componentes do ChronoKeep estão prontas para download.</span>
             </div>
           </div>
@@ -706,6 +713,33 @@
         <div class="settings-group" style="margin-top: 28px;">
           <h2 class="group-title" data-i18n="settings.updates_group">Atualizações de Componentes</h2>
 
+          <!-- Seletor de Canal de Atualizações (Estável / Beta) -->
+          <div class="settings-card" id="card-update-channel">
+            <div class="card-left">
+              <div class="card-icon-box amber">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M9 3h6"></path>
+                  <path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"></path>
+                  <path d="M8.5 14h7"></path>
+                </svg>
+              </div>
+              <div class="card-text">
+                <div class="card-name" data-i18n="settings.update_channel_title">Canal de Atualizações</div>
+                <div class="card-desc" data-i18n="settings.update_channel_desc">Escolha entre versões finais estáveis ou pré-lançamentos Beta para testes antecipados</div>
+              </div>
+            </div>
+            <div class="card-right">
+              <select id="select-update-channel" class="select-input">
+                <option value="stable" selected data-i18n="settings.update_channel_stable">Estável (Recomendado)</option>
+                <option value="beta" data-i18n="settings.update_channel_beta">Beta (Pré-lançamentos)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="update-channel-beta-note" class="update-channel-note" style="display: none;" data-i18n="settings.update_channel_beta_notice">
+            Canal Beta ativo: você receberá pré-lançamentos públicos (-beta.N) e também versões Estáveis mais recentes quando disponíveis.
+          </div>
+
           <div class="update-card" id="card-updates">
             <div class="update-card-header">
               <div>
@@ -729,6 +763,8 @@
               <span id="update-banner-icon"></span>
               <span id="update-banner-text"></span>
             </div>
+
+            <div id="update-beta-waiting-banner" class="update-banner warning" style="display: none;"></div>
 
             <div class="update-components-list">
               <!-- Item 1: ChronoKeep (GUI) -->

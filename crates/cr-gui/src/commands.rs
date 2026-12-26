@@ -174,6 +174,10 @@ pub struct SystemInfoDto {
     pub legacy_bridge_detected: bool,
     #[serde(default)]
     pub bridge_status: String,
+    #[serde(default)]
+    pub update_channel: String,
+    #[serde(default)]
+    pub installed_is_beta: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -196,6 +200,8 @@ pub struct ConfigDto {
     pub guardian: bool,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
 }
 
 fn default_true() -> bool {
@@ -208,6 +214,10 @@ fn default_language() -> String {
 
 fn default_backup_provider() -> String {
     "gdrive".to_string()
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -425,6 +435,13 @@ pub fn get_system_info() -> SystemInfoDto {
         "missing".to_string()
     };
 
+    let update_channel = crate::updater::load_update_channel_pref(Some(s_path))
+        .as_str()
+        .to_string();
+    let installed_is_beta = crate::updater::is_beta_version(&gui_ver)
+        || crate::updater::is_beta_version(&daemon_version)
+        || crate::updater::is_beta_version(&dll_version);
+
     SystemInfoDto {
         steam_dir,
         vault_dir,
@@ -437,6 +454,8 @@ pub fn get_system_info() -> SystemInfoDto {
         os_locale,
         legacy_bridge_detected,
         bridge_status,
+        update_channel,
+        installed_is_beta,
     }
 }
 
@@ -481,6 +500,9 @@ pub fn get_config() -> ConfigDto {
     }
 
     let language = crate::i18n::load_saved_language_pref(Some(s_path));
+    let update_channel = crate::updater::load_update_channel_pref(Some(s_path))
+        .as_str()
+        .to_string();
     let gdrive_connected = is_gdrive_connected(s_path);
 
     ConfigDto {
@@ -496,6 +518,7 @@ pub fn get_config() -> ConfigDto {
         notifications,
         guardian,
         autostart,
+        update_channel,
     }
 }
 
@@ -517,14 +540,55 @@ pub fn set_language(language: String, steam_dir: Option<String>) -> OperationRes
 }
 
 #[tauri::command]
+pub async fn set_update_channel(channel: String, steam_dir: Option<String>) -> OperationResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_dir = steam_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(load_preferred_steam_dir);
+        let s_path = Path::new(&s_dir);
+        let s_opt = if s_path.exists() { Some(s_path) } else { None };
+        let lang = crate::i18n::current_lang(s_opt);
+        let parsed = crate::updater::UpdateChannel::from_str_lossy(&channel);
+        crate::updater::save_update_channel_pref(parsed, s_opt);
+
+        let message = match (parsed, lang.is_pt()) {
+            (crate::updater::UpdateChannel::Beta, true) => {
+                "Canal de atualizações alterado para Beta (Pré-lançamentos).".to_string()
+            }
+            (crate::updater::UpdateChannel::Beta, false) => {
+                "Update channel changed to Beta (Pre-releases).".to_string()
+            }
+            (crate::updater::UpdateChannel::Stable, true) => {
+                "Canal de atualizações alterado para Estável.".to_string()
+            }
+            (crate::updater::UpdateChannel::Stable, false) => {
+                "Update channel changed to Stable.".to_string()
+            }
+        };
+
+        OperationResult {
+            success: true,
+            message,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| OperationResult {
+        success: false,
+        message: format!("Error saving update channel: {}", e),
+    })
+}
+
+#[tauri::command]
 pub async fn save_config(cfg: ConfigDto) -> OperationResult {
     tauri::async_runtime::spawn_blocking(move || {
         let s_path = Path::new(&cfg.steam_dir);
         let normalized_lang = crate::i18n::Lang::normalize_pref(&cfg.language);
         let lang = crate::i18n::Lang::resolve_preference(&normalized_lang);
+        let channel = crate::updater::UpdateChannel::from_str_lossy(&cfg.update_channel);
 
         if !s_path.exists() {
             crate::i18n::save_language_pref(&normalized_lang, None);
+            crate::updater::save_update_channel_pref(channel, None);
             return OperationResult {
                 success: false,
                 message: if lang.is_pt() {
@@ -569,6 +633,7 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         lines.push(format!("notifications={}", cfg.notifications));
         lines.push(format!("guardian={}", cfg.guardian));
         lines.push(format!("autostart={}", cfg.autostart));
+        lines.push(format!("update_channel={}", channel.as_str()));
 
         if !refresh_token.is_empty() {
             lines.push(format!("gdrive_refresh_token={}", refresh_token));
@@ -582,6 +647,7 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         if fs::write(&ini_path, content).is_ok() {
             save_preferred_steam_dir(&cfg.steam_dir);
             crate::i18n::save_language_pref(&normalized_lang, Some(s_path));
+            crate::updater::save_update_channel_pref(channel, Some(s_path));
             apply_windows_autostart(cfg.autostart);
             if cfg.guardian {
                 let _ = cr_common::config::auto_heal_steam_dir(s_path);
@@ -2381,7 +2447,8 @@ pub async fn check_for_updates() -> crate::updater::UpdateCheckResult {
     let steam_dir = load_preferred_steam_dir();
     let s_path = PathBuf::from(&steam_dir);
     let lang = crate::i18n::current_lang(Some(&s_path));
-    tauri::async_runtime::spawn_blocking(move || crate::updater::check_updates(&s_path, lang))
+    let channel = crate::updater::load_update_channel_pref(Some(&s_path));
+    tauri::async_runtime::spawn_blocking(move || crate::updater::check_updates(&s_path, channel, lang))
         .await
         .unwrap_or_else(|e| crate::updater::UpdateCheckResult {
             success: false,
@@ -2393,6 +2460,10 @@ pub async fn check_for_updates() -> crate::updater::UpdateCheckResult {
             release_tag: String::new(),
             has_updates: false,
             components: Vec::new(),
+            channel: channel.as_str().to_string(),
+            has_beta_updates: false,
+            installed_is_beta: false,
+            beta_on_stable_waiting: false,
         })
 }
 
@@ -2405,9 +2476,10 @@ pub async fn update_component(
     let steam_dir = load_preferred_steam_dir();
     let s_path = PathBuf::from(&steam_dir);
     let lang = crate::i18n::current_lang(Some(&s_path));
+    let channel = crate::updater::load_update_channel_pref(Some(&s_path));
     let should_reopen = reopen_steam.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::updater::apply_update(&component, &s_path, steam_was_running, should_reopen, lang)
+        crate::updater::apply_update(&component, &s_path, channel, steam_was_running, should_reopen, lang)
     })
     .await
     .map_err(|e| {
