@@ -106,7 +106,10 @@ jobs:
 
           $bannerText = ""
           if (Test-Path "release_notes_banner.md") {
-            $bannerText = (Get-Content -Raw -Encoding UTF8 "release_notes_banner.md").Trim()
+            $rawBanner = Get-Content -Raw -Encoding UTF8 "release_notes_banner.md"
+            if ($null -ne $rawBanner) {
+              $bannerText = "$rawBanner".Trim()
+            }
           }
 
           $customNotesInput = "$env:INPUT_CUSTOM_NOTES".Trim()
