@@ -243,6 +243,9 @@ function refreshDynamicUI() {
   if (typeof updateGamesCounts === "function") {
     updateGamesCounts();
   }
+  if (typeof renderCloudAccountFilterSelect === "function") {
+    renderCloudAccountFilterSelect();
+  }
   if (typeof renderGamesCloudBanner === "function") {
     renderGamesCloudBanner();
   }
@@ -793,10 +796,10 @@ function navigateToPage(pageId, targetElementId = null) {
   } else if (pageId === "games") {
     if (gameCatalogStore.hasLoadedOnce()) {
       updateGamesCounts();
+      renderGamesCloudBanner();
       renderGamesCatalog();
-      loadGamesCatalog({ silent: true });
     } else {
-      loadGamesCatalog({ silent: false });
+      loadGamesCatalog({ force: false, silent: false });
     }
   } else if (pageId === "about") {
     if (!lastUpdateCheckResult) {
@@ -2190,30 +2193,127 @@ let isDiscoveryInFlight = false;
 let currentEnrichGenId = 0;
 const inFlightEnrichKeys = new Set();
 
-// Cloud Discovery & On-Demand Restore state
+// Cloud Discovery (2-phase progressive), Persistent Cache & Anti-Rate-Limit state
 const CLOUD_DISCOVERY_TTL_MS = 45_000;
+const CLOUD_INSPECT_PACING_MS = 200;
+const CLOUD_RATE_LIMIT_BASE_MS = 2_000;
+const CLOUD_RATE_LIMIT_MAX_MS = 30_000;
+const MAX_CLOUD_INSPECT_RETRIES = 3;
+
+let cloudCatalogHydrated = false;
 let cloudDiscoveryGenId = 0;
 let isCloudDiscoveryInFlight = false;
+let activeCloudDiscoveryPromise = null;
+let activeCloudDiscoveryContextKey = "";
 let cloudDiscoveryLastSuccessAt = 0;
 let cloudDiscoveryLastContextKey = "";
 let isGDriveConnectInFlight = false;
 let activeGDriveConnectPromise = null;
+
+let cloudInspectGenId = 0;
+let isCloudInspectWorkerRunning = false;
+let isForceCloudInspectCycle = false;
+const forcedCloudInspectKeys = new Set();
+let cloudRateLimitStreak = 0;
+let cloudRateLimitUntilMs = 0;
+let cloudRateLimitTimerId = null;
+let cloudRateLimitCountdownInterval = null;
+const cloudInspectRetryCounts = new Map();
+
+let detailHeroLoadGenId = 0;
+let lastLoadedDetailHeroKey = "";
+
+let activeLocalSteamAccount = 0;
+let selectedCloudAccountFilter = "all"; // "all" | String(accountId)
+let cloudAccountFilterUserSelected = false;
+let isMetadataRefreshInFlight = false;
+
 let cloudDiscoveryState = {
   status: "idle",
   gamesCount: 0,
+  readyCount: 0,
+  pendingCount: 0,
   savesCount: 0,
   totalBytes: 0,
   totalSizeFormatted: "0 B",
   accountMode: "none",
+  activeLocalAccount: 0,
   accountsFound: [],
   multipleAccounts: false,
+  fromCache: false,
+  rateLimited: false,
   games: [],
   message: "",
   error: null,
 };
+
+function clearCloudRateLimitTimers() {
+  if (cloudRateLimitTimerId != null) {
+    clearTimeout(cloudRateLimitTimerId);
+    cloudRateLimitTimerId = null;
+  }
+  if (cloudRateLimitCountdownInterval != null) {
+    clearInterval(cloudRateLimitCountdownInterval);
+    cloudRateLimitCountdownInterval = null;
+  }
+}
+
+function scheduleCloudRateLimitCooldown(retryAfterMs, onResume) {
+  clearCloudRateLimitTimers();
+  cloudRateLimitStreak += 1;
+  const expDelay = Math.min(
+    CLOUD_RATE_LIMIT_BASE_MS * Math.pow(2, cloudRateLimitStreak - 1),
+    CLOUD_RATE_LIMIT_MAX_MS
+  );
+  const delay = Math.max(Number(retryAfterMs) || 0, expDelay);
+  cloudRateLimitUntilMs = Date.now() + delay;
+  cloudDiscoveryState = {
+    ...cloudDiscoveryState,
+    rateLimited: true,
+  };
+  renderGamesCloudBanner();
+  updateGamesRefreshIndicator();
+
+  if (typeof setInterval === "function") {
+    cloudRateLimitCountdownInterval = setInterval(() => {
+      if (cloudRateLimitUntilMs <= Date.now()) {
+        if (cloudRateLimitCountdownInterval != null) {
+          clearInterval(cloudRateLimitCountdownInterval);
+          cloudRateLimitCountdownInterval = null;
+        }
+      }
+      renderGamesCloudBanner();
+      updateGamesRefreshIndicator();
+    }, 500);
+  }
+
+  cloudRateLimitTimerId = setTimeout(() => {
+    clearCloudRateLimitTimers();
+    cloudRateLimitUntilMs = 0;
+    cloudDiscoveryState = {
+      ...cloudDiscoveryState,
+      rateLimited: false,
+    };
+    renderGamesCloudBanner();
+    updateGamesRefreshIndicator();
+    if (typeof onResume === "function") {
+      onResume();
+    }
+  }, delay);
+}
+
 function invalidateCloudDiscoveryCache() {
   cloudDiscoveryLastSuccessAt = 0;
   cloudDiscoveryLastContextKey = "";
+  clearCloudRateLimitTimers();
+  cloudRateLimitStreak = 0;
+  cloudRateLimitUntilMs = 0;
+  cloudInspectRetryCounts.clear();
+  forcedCloudInspectKeys.clear();
+  cloudInspectGenId += 1;
+  isCloudInspectWorkerRunning = false;
+  isForceCloudInspectCycle = false;
+  gameCatalogStore.clearCloudInspectQueue();
 }
 const inFlightCloudDownloads = new Set();
 let detailSavesFetchGenId = 0;
@@ -2256,35 +2356,82 @@ window.handleCoverLoad = handleCoverLoad;
 async function handleCoverError(img, appId) {
   if (!img) return;
   const numericAppId = Number(appId);
-  // Stage 1: Try horizontal header.jpg
-  if (!img.dataset.triedHeader) {
-    img.dataset.triedHeader = "1";
-    img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/header.jpg`;
-    img.classList.add("fallback-header");
-    return;
-  }
-  // Stage 2: Try capsule_616x353.jpg
-  if (!img.dataset.triedCapsule) {
-    img.dataset.triedCapsule = "1";
-    img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/capsule_616x353.jpg`;
-    return;
-  }
+  const isListThumb =
+    img.classList.contains("game-list-thumb") ||
+    Boolean(img.parentElement?.classList?.contains("game-list-thumb-wrap"));
 
-  // Stage 3: Try resolving via backend (local librarycache or Steam store appdetails)
-  if (!img.dataset.triedResolved) {
-    img.dataset.triedResolved = "1";
-    try {
-      const resolved = await invokeBackend("resolve_game_cover_url", { appId: numericAppId });
-      if (resolved) {
-        img.src = resolved;
-        return;
+  if (!isListThumb) {
+    // Strictly 2:3 vertical chain for grid cards (AC-10) — NEVER header.jpg / capsule_616x353.jpg
+    if (!img.dataset.triedVertical2x) {
+      img.dataset.triedVertical2x = "1";
+      img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/library_600x900_2x.jpg`;
+      return;
+    }
+    if (!img.dataset.triedVerticalCapsule) {
+      img.dataset.triedVerticalCapsule = "1";
+      img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/library_capsule.jpg`;
+      return;
+    }
+    if (!img.dataset.triedResolved) {
+      img.dataset.triedResolved = "1";
+      try {
+        const resolved = await invokeBackend("resolve_game_cover_url", {
+          appId: numericAppId,
+          kind: "vertical",
+        });
+        if (resolved) {
+          img.classList.remove("fallback-header");
+          img.style.display = "block";
+          const art = img.parentElement?.querySelector(".fluent-art-cover");
+          if (art) art.style.display = "none";
+          if (img.dataset) {
+            img.dataset.appliedCoverUrl = resolved;
+          }
+          img.src = resolved;
+          gameCatalogStore.patchGameMedia(numericAppId, { cover_url: resolved });
+          return;
+        }
+      } catch (e) {
+        console.debug("[ChronoKeep Cover] resolve_game_cover_url(vertical) error:", e);
       }
-    } catch (e) {
-      console.debug("[ChronoKeep Cover] resolve_game_cover_url error:", e);
+    }
+  } else {
+    // Horizontal chain for list-view thumbnails
+    if (!img.dataset.triedHeader) {
+      img.dataset.triedHeader = "1";
+      img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/header.jpg`;
+      return;
+    }
+    if (!img.dataset.triedCapsule) {
+      img.dataset.triedCapsule = "1";
+      img.src = `https://cdn.cloudflare.steamstatic.com/steam/apps/${numericAppId}/capsule_616x353.jpg`;
+      return;
+    }
+    if (!img.dataset.triedResolved) {
+      img.dataset.triedResolved = "1";
+      try {
+        const resolved = await invokeBackend("resolve_game_cover_url", {
+          appId: numericAppId,
+          kind: "horizontal",
+        });
+        if (resolved) {
+          img.style.display = "block";
+          const artThumb = img.parentElement?.querySelector(".fluent-art-thumb");
+          if (artThumb) artThumb.style.display = "none";
+          if (img.dataset) {
+            img.dataset.appliedHeaderUrl = resolved;
+          }
+          img.src = resolved;
+          gameCatalogStore.patchGameMedia(numericAppId, { header_url: resolved });
+          return;
+        }
+      } catch (e) {
+        console.debug("[ChronoKeep Cover] resolve_game_cover_url(horizontal) error:", e);
+      }
     }
   }
 
-  // Stage 4: All CDN images failed (unreleased / private / test app)
+  // Stage 4: All CDN/local images failed -> Fluent fallback
   const resolvedTitle = gameCatalogStore.getGame(numericAppId)?.name || `AppID ${numericAppId}`;
   console.debug(`[ChronoKeep Cover] AppID ${numericAppId} (${resolvedTitle}) has no store CDN images.`);
   const wrap = img.parentElement;
@@ -2296,7 +2443,7 @@ async function handleCoverError(img, appId) {
     skeleton.classList.add("is-hidden");
   }
 
-  if (wrap.classList.contains("game-list-thumb-wrap")) {
+  if (isListThumb) {
     let thumb = wrap.querySelector(".fluent-art-thumb");
     if (!thumb) {
       thumb = document.createElement("div");
@@ -2335,7 +2482,19 @@ function updateGamesRefreshIndicator() {
   const indicatorEl = document.getElementById("games-refresh-indicator");
   const textEl = document.getElementById("games-refresh-indicator-text");
   const refreshBtn = document.getElementById("btn-refresh-games");
+  const metadataBtn = document.getElementById("btn-refresh-games-metadata");
   const progress = gameCatalogStore.getEnrichmentProgress();
+  const cloudProgress = gameCatalogStore.getCloudInspectProgress();
+
+  if (isMetadataRefreshInFlight) {
+    if (indicatorEl) indicatorEl.style.display = "inline-flex";
+    if (textEl) textEl.textContent = t("games.refreshing_metadata_status");
+    if (metadataBtn) metadataBtn.classList.add("btn-refresh-spinning");
+    if (refreshBtn) refreshBtn.classList.remove("btn-refresh-spinning");
+    return;
+  }
+
+  if (metadataBtn) metadataBtn.classList.remove("btn-refresh-spinning");
 
   if (isDiscoveryInFlight) {
     if (indicatorEl) indicatorEl.style.display = "inline-flex";
@@ -2346,7 +2505,27 @@ function updateGamesRefreshIndicator() {
 
   if (isCloudDiscoveryInFlight) {
     if (indicatorEl) indicatorEl.style.display = "inline-flex";
-    if (textEl) textEl.textContent = t("games.cloud_discovering");
+    if (textEl) textEl.textContent = t("games.cloud_discovering_folders");
+    if (refreshBtn) refreshBtn.classList.add("btn-refresh-spinning");
+    return;
+  }
+
+  if (cloudRateLimitUntilMs > Date.now()) {
+    const seconds = Math.max(1, Math.ceil((cloudRateLimitUntilMs - Date.now()) / 1000));
+    if (indicatorEl) indicatorEl.style.display = "inline-flex";
+    if (textEl) textEl.textContent = t("games.cloud_rate_limit_wait", { seconds });
+    if (refreshBtn) refreshBtn.classList.remove("btn-refresh-spinning");
+    return;
+  }
+
+  if (cloudProgress.pending > 0 || cloudProgress.inFlight > 0) {
+    if (indicatorEl) indicatorEl.style.display = "inline-flex";
+    if (textEl) {
+      textEl.textContent = t("games.cloud_inspecting_progress", {
+        done: cloudProgress.done,
+        total: cloudProgress.total,
+      });
+    }
     if (refreshBtn) refreshBtn.classList.add("btn-refresh-spinning");
     return;
   }
@@ -2367,6 +2546,102 @@ function updateGamesRefreshIndicator() {
   if (refreshBtn) refreshBtn.classList.remove("btn-refresh-spinning");
 }
 
+function syncCloudAccountFilterDefault(accountsFound, activeLocalAccount) {
+  const accounts = Array.isArray(accountsFound)
+    ? accountsFound.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  const incomingLocal = Number(activeLocalAccount) || 0;
+  if (incomingLocal > 0) {
+    activeLocalSteamAccount = incomingLocal;
+  }
+  const effLocal =
+    incomingLocal ||
+    activeLocalSteamAccount ||
+    Number(cloudDiscoveryState.activeLocalAccount) ||
+    0;
+
+  if (accounts.length <= 1) {
+    selectedCloudAccountFilter = "all";
+    cloudAccountFilterUserSelected = false;
+    return selectedCloudAccountFilter;
+  }
+
+  const isCurrentValid =
+    selectedCloudAccountFilter === "all" ||
+    accounts.includes(Number(selectedCloudAccountFilter));
+
+  if (!cloudAccountFilterUserSelected || !isCurrentValid) {
+    selectedCloudAccountFilter =
+      effLocal > 0 && accounts.includes(effLocal) ? String(effLocal) : "all";
+  }
+
+  return selectedCloudAccountFilter;
+}
+
+function renderCloudAccountFilterSelect() {
+  const wrap = document.getElementById("games-cloud-account-filter-wrap");
+  const select = document.getElementById("games-cloud-account-select");
+  if (!wrap || !select) return;
+
+  const accounts = Array.isArray(cloudDiscoveryState.accountsFound)
+    ? cloudDiscoveryState.accountsFound.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+
+  if (accounts.length > 1 && activeGameFilter === "cloud") {
+    const effLocal =
+      activeLocalSteamAccount || Number(cloudDiscoveryState.activeLocalAccount) || 0;
+    const optionsHtml = [
+      `<option value="all">${escapeHtml(t("games.cloud_account_all"))}</option>`,
+      ...accounts.map((acct) => {
+        const label =
+          effLocal > 0 && acct === effLocal
+            ? t("games.cloud_account_current", { account: acct })
+            : t("games.account_badge", { account: acct });
+        return `<option value="${acct}">${escapeHtml(label)}</option>`;
+      }),
+    ].join("");
+    select.innerHTML = optionsHtml;
+    select.value = selectedCloudAccountFilter;
+    wrap.style.display = "inline-flex";
+  } else {
+    wrap.style.display = "none";
+  }
+}
+
+function enqueuePendingCloudInspectForActiveAccount() {
+  const pendingKeys = gameCatalogStore.getPendingCloudInspectKeys({
+    cloudAccountFilter: selectedCloudAccountFilter,
+  });
+  if (pendingKeys.length > 0) {
+    gameCatalogStore.enqueueCloudInspect(pendingKeys, { priority: "normal" });
+    if (
+      isGameDetailModalOpen() &&
+      selectedGame &&
+      pendingKeys.includes(selectedGame.catalog_key)
+    ) {
+      gameCatalogStore.enqueueCloudInspect([selectedGame.catalog_key], { priority: "high" });
+    }
+    updateGamesRefreshIndicator();
+    pumpCloudInspectQueue(cloudInspectGenId);
+  }
+}
+
+function setCloudAccountFilter(value, { userInitiated = true } = {}) {
+  const raw = value != null ? String(value) : "all";
+  const nextVal = raw === "all" ? "all" : (Number(raw) > 0 ? String(Number(raw)) : "all");
+  selectedCloudAccountFilter = nextVal;
+  if (userInitiated) {
+    cloudAccountFilterUserSelected = true;
+  }
+  updateGamesCounts();
+  renderGamesCloudBanner();
+  renderCloudAccountFilterSelect();
+  renderGamesCatalog();
+  enqueuePendingCloudInspectForActiveAccount();
+  return selectedCloudAccountFilter;
+}
+window.setCloudAccountFilter = setCloudAccountFilter;
+
 function getEffectiveSteamAndVaultDirs() {
   const inputSteam = document.getElementById("input-steam-dir")?.value?.trim();
   const inputVault = document.getElementById("input-vault-dir")?.value?.trim();
@@ -2378,9 +2653,23 @@ function getEffectiveSteamAndVaultDirs() {
 
 function matchesActiveGameFilters(game) {
   if (!game) return false;
+  const hasCloudSource = Boolean(game.sources && game.sources.has("gdrive_cloud"));
+  const hasLocalSource = Boolean(
+    game.sources && (game.sources.has("local") || game.sources.has("local_vault"))
+  );
+  const matchesSelectedAccount =
+    selectedCloudAccountFilter === "all" ||
+    (Number(game.cloud_account_id || game.account_id) || 0) === Number(selectedCloudAccountFilter);
+
   if (activeGameFilter === "tools" && game.origin !== "tools") return false;
   if (activeGameFilter === "official" && game.origin !== "official") return false;
-  if (activeGameFilter === "cloud" && !(game.sources && game.sources.has("gdrive_cloud"))) return false;
+  if (activeGameFilter === "cloud") {
+    if (!hasCloudSource) return false;
+    if (!matchesSelectedAccount) return false;
+  }
+  if (activeGameFilter === "all" && !hasLocalSource && hasCloudSource) {
+    if (!matchesSelectedAccount) return false;
+  }
   if (gamesSearchQuery) {
     const q = gamesSearchQuery.toLowerCase();
     const matchName = Boolean(game.name && game.name.toLowerCase().includes(q));
@@ -2398,6 +2687,7 @@ function openGamesCloudTab() {
   });
   navigateToPage("games");
   updateGamesCounts();
+  renderCloudAccountFilterSelect();
   renderGamesCloudBanner();
   renderGamesCatalog();
 }
@@ -2466,11 +2756,16 @@ function renderPostConnectDiscoveryBanners(summary) {
     `;
   } else if (summary.status === "found") {
     variantClass = "safe";
-    const text = t("gdrive.discovered_found", {
-      count: summary.gamesCount,
-      saves: summary.savesCount,
-      size: summary.totalSizeFormatted,
-    });
+    const text =
+      Number(summary.pendingCount) > 0 && Number(summary.savesCount) === 0
+        ? t("gdrive.discovered_folders_found", {
+            count: summary.gamesCount,
+          })
+        : t("gdrive.discovered_found", {
+            count: summary.gamesCount,
+            saves: summary.savesCount,
+            size: summary.totalSizeFormatted,
+          });
     leftHtml = `
       <span class="callout-icon">☁️</span>
       <span>${escapeHtml(text)}</span>
@@ -2584,6 +2879,22 @@ function renderGamesCloudBanner() {
     return;
   }
 
+  if (cloudRateLimitUntilMs > Date.now()) {
+    const seconds = Math.max(1, Math.ceil((cloudRateLimitUntilMs - Date.now()) / 1000));
+    banner.className = "games-cloud-banner is-rate-limited";
+    banner.style.display = "flex";
+    banner.innerHTML = `
+      <div class="games-cloud-banner-left">
+        <span class="fluent-spinner-sm"></span>
+        <div class="games-cloud-banner-texts">
+          <span class="games-cloud-banner-title">${escapeHtml(t("games.cloud_rate_limit_title"))}</span>
+          <span class="games-cloud-banner-desc">${escapeHtml(t("games.cloud_rate_limit_wait", { seconds }))}</span>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (isCloudDiscoveryInFlight || cloudDiscoveryState.status === "loading") {
     banner.className = "games-cloud-banner is-info";
     banner.style.display = "flex";
@@ -2591,7 +2902,7 @@ function renderGamesCloudBanner() {
       <div class="games-cloud-banner-left">
         <span class="fluent-spinner-sm"></span>
         <div class="games-cloud-banner-texts">
-          <span class="games-cloud-banner-title">${escapeHtml(t("games.cloud_discovering"))}</span>
+          <span class="games-cloud-banner-title">${escapeHtml(t("games.cloud_discovering_folders"))}</span>
         </div>
       </div>
     `;
@@ -2640,7 +2951,12 @@ function renderGamesCloudBanner() {
     return;
   }
 
-  if (cloudDiscoveryState.status === "found" && cloudDiscoveryState.accountMode === "all_accounts_fallback" && cloudDiscoveryState.multipleAccounts) {
+  if (
+    cloudDiscoveryState.status === "found" &&
+    cloudDiscoveryState.accountMode === "all_accounts_fallback" &&
+    cloudDiscoveryState.multipleAccounts &&
+    selectedCloudAccountFilter === "all"
+  ) {
     banner.className = "games-cloud-banner is-info";
     banner.style.display = "flex";
     banner.innerHTML = `
@@ -2661,16 +2977,26 @@ function renderGamesCloudBanner() {
 function clearCloudGamesFromCatalog({ keepStatus = "not_connected" } = {}) {
   cloudDiscoveryGenId += 1;
   isCloudDiscoveryInFlight = false;
+  activeCloudDiscoveryPromise = null;
+  activeCloudDiscoveryContextKey = "";
+  cloudCatalogHydrated = false;
+  selectedCloudAccountFilter = "all";
+  cloudAccountFilterUserSelected = false;
   invalidateCloudDiscoveryCache();
   cloudDiscoveryState = {
     status: keepStatus,
     gamesCount: 0,
+    readyCount: 0,
+    pendingCount: 0,
     savesCount: 0,
     totalBytes: 0,
     totalSizeFormatted: "0 B",
     accountMode: "none",
+    activeLocalAccount: activeLocalSteamAccount,
     accountsFound: [],
     multipleAccounts: false,
+    fromCache: false,
+    rateLimited: false,
     games: [],
     message: "",
     error: null,
@@ -2678,6 +3004,7 @@ function clearCloudGamesFromCatalog({ keepStatus = "not_connected" } = {}) {
 
   const res = gameCatalogStore.clearCloudSource();
   gamesCatalog = gameCatalogStore.getAllGames();
+  renderCloudAccountFilterSelect();
   reconcileGamesCatalogAfterUpsert(res);
   renderPostConnectDiscoveryBanners(cloudDiscoveryState);
   updateGamesRefreshIndicator();
@@ -2697,6 +3024,420 @@ function clearCloudGamesFromCatalog({ keepStatus = "not_connected" } = {}) {
 }
 window.clearCloudGamesFromCatalog = clearCloudGamesFromCatalog;
 
+function mapCloudFolderDtosToCatalogItems(rawGames) {
+  return rawGames.map((g) => ({
+    account_id: g.account_id,
+    app_id: g.app_id,
+    folder_id: g.folder_id || "",
+    details_state: g.details_state || "ready",
+    name: g.name,
+    name_resolved: Boolean(g.name_resolved),
+    origin: "cloud",
+    origin_label: t("games.origin_cloud"),
+    file_count: Number(g.file_count) || 0,
+    total_bytes: Number(g.total_bytes) || 0,
+    total_size_formatted: g.total_size_formatted || formatBytes(Number(g.total_bytes) || 0),
+    last_sync_ts: g.last_sync_ts != null ? Number(g.last_sync_ts) : null,
+    change_number: Number(g.change_number) || 0,
+    in_cloud: true,
+    saves_loaded: true,
+    cover_url: g.cover_url,
+    hero_url: g.hero_url,
+    header_url: g.header_url,
+    sources: ["gdrive_cloud"],
+  }));
+}
+
+function recomputeCloudDiscoveryTotalsFromStore() {
+  const all = gameCatalogStore.getAllGames();
+  let gamesCount = 0;
+  let readyCount = 0;
+  let pendingCount = 0;
+  let savesCount = 0;
+  let totalBytes = 0;
+  for (const g of all) {
+    if (!(g.sources && g.sources.has("gdrive_cloud"))) continue;
+    gamesCount += 1;
+    if (g.cloud_details_state === "ready" || g.cloud_has_cached_details) {
+      readyCount += 1;
+      savesCount += Number(g.cloud_file_count) || 0;
+      totalBytes += Number(g.cloud_total_bytes) || 0;
+    } else if (g.cloud_details_state === "pending" || g.cloud_details_state === "loading") {
+      pendingCount += 1;
+    }
+  }
+  cloudDiscoveryState = {
+    ...cloudDiscoveryState,
+    gamesCount,
+    readyCount,
+    pendingCount,
+    savesCount,
+    totalBytes,
+    totalSizeFormatted: formatBytes(totalBytes),
+  };
+}
+
+function renderModalCloudInspectErrorState(game, errText, { isRateLimited = false, isAuthExpired = false } = {}) {
+  const statusEl = document.getElementById("detail-saves-status");
+  const listWrap = document.getElementById("detail-saves-list-wrap");
+  if (listWrap) listWrap.style.display = "none";
+  if (!statusEl) return;
+
+  statusEl.className = "detail-saves-status is-error";
+  statusEl.style.display = "flex";
+
+  if (isAuthExpired) {
+    statusEl.innerHTML = `
+      <div class="detail-saves-status-left">
+        <span>🔑</span>
+        <span>${escapeHtml(t("games.cloud_auth_expired_desc"))}</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" data-detail-saves-action="reconnect">
+        ${escapeHtml(t("games.btn_reconnect_gdrive"))}
+      </button>
+    `;
+    const btnRec = statusEl.querySelector('[data-detail-saves-action="reconnect"]');
+    if (btnRec) {
+      btnRec.onclick = async () => {
+        showToast(t("toast.gdrive_opening_browser"));
+        await connectGDriveAndDiscover({ silent: false });
+      };
+    }
+    return;
+  }
+
+  const msg = isRateLimited
+    ? t("games.detail_saves_rate_limited")
+    : `${t("games.detail_saves_error_title")}${errText ? ` (${errText})` : ""}`;
+
+  statusEl.innerHTML = `
+    <div class="detail-saves-status-left">
+      <span>⚠️</span>
+      <span>${escapeHtml(msg)}</span>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" data-detail-saves-action="retry">
+      ${escapeHtml(t("games.btn_retry_item"))}
+    </button>
+  `;
+  const btnRetry = statusEl.querySelector('[data-detail-saves-action="retry"]');
+  if (btnRetry) {
+    btnRetry.onclick = () => retryCloudGameItem(game.catalog_key);
+  }
+}
+
+async function pumpCloudInspectQueue(genId) {
+  if (isCloudInspectWorkerRunning) return;
+  if (genId !== cloudInspectGenId) return;
+  if (cloudRateLimitUntilMs > Date.now()) return;
+
+  isCloudInspectWorkerRunning = true;
+  updateGamesRefreshIndicator();
+
+  try {
+    while (genId === cloudInspectGenId) {
+      if (cloudRateLimitUntilMs > Date.now()) {
+        break;
+      }
+
+      const catalogKey = gameCatalogStore.dequeueNextCloudInspect({
+        activeFilter: activeGameFilter,
+        priorityKey: isGameDetailModalOpen() ? selectedGame?.catalog_key : null,
+        cloudAccountFilter: selectedCloudAccountFilter,
+      });
+
+      if (!catalogKey) {
+        break;
+      }
+
+      const game = gameCatalogStore.getGame(catalogKey);
+      if (!game) {
+        gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+        continue;
+      }
+
+      const effAcct = game.cloud_account_id || game.account_id || 0;
+      const shouldForceItem = isForceCloudInspectCycle || forcedCloudInspectKeys.has(catalogKey);
+      forcedCloudInspectKeys.delete(catalogKey);
+
+      gameCatalogStore.patchCloudGameDetails(catalogKey, effAcct, { status: "loading" });
+      patchGameDomInPlace(game);
+      if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+        refreshOpenGameDetailModal(game);
+      }
+      updateGamesRefreshIndicator();
+
+      const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+      let res = null;
+      let thrownErr = null;
+      try {
+        res = await invokeBackend("inspect_cloud_game_item", {
+          appId: game.app_id,
+          accountId: effAcct,
+          folderId: game.cloud_folder_id || null,
+          steamDir,
+          vaultDir,
+          forceRefresh: Boolean(shouldForceItem),
+        });
+      } catch (err) {
+        thrownErr = String(err || t("common.unknown_error"));
+      }
+
+      if (genId !== cloudInspectGenId) {
+        break;
+      }
+
+      const status = res?.status || "error";
+
+      if (status === "ready") {
+        cloudRateLimitStreak = 0;
+        cloudInspectRetryCounts.delete(catalogKey);
+        const patched = gameCatalogStore.patchCloudGameDetails(catalogKey, effAcct, res);
+        gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+        gamesCatalog = gameCatalogStore.getAllGames();
+        recomputeCloudDiscoveryTotalsFromStore();
+
+        const updatedGame = patched.game || gameCatalogStore.getGame(catalogKey);
+        if (updatedGame) {
+          patchGameDomInPlace(updatedGame);
+          if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+            refreshOpenGameDetailModal(updatedGame);
+            loadGameSaveDetailsInModal(updatedGame, { forceRefresh: false });
+          }
+        }
+      } else if (status === "no_cloud_backup") {
+        cloudRateLimitStreak = 0;
+        cloudInspectRetryCounts.delete(catalogKey);
+        const patched = gameCatalogStore.patchCloudGameDetails(catalogKey, effAcct, {
+          status: "ready",
+          file_count: 0,
+          total_bytes: 0,
+          total_size_formatted: "0 B",
+          last_sync_ts: null,
+          change_number: 0,
+        });
+        gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+        gamesCatalog = gameCatalogStore.getAllGames();
+        recomputeCloudDiscoveryTotalsFromStore();
+
+        const updatedGame = patched.game || gameCatalogStore.getGame(catalogKey);
+        if (updatedGame) {
+          patchGameDomInPlace(updatedGame);
+          if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+            refreshOpenGameDetailModal(updatedGame);
+            loadGameSaveDetailsInModal(updatedGame, { forceRefresh: false });
+          }
+        }
+      } else if (status === "auth_expired") {
+        gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+        gameCatalogStore.clearCloudInspectQueue();
+        cloudDiscoveryState = {
+          ...cloudDiscoveryState,
+          status: "auth_expired",
+          error: "auth_expired",
+        };
+        renderGamesCloudBanner();
+        if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+          renderModalCloudInspectErrorState(game, "auth_expired", { isAuthExpired: true });
+        }
+        break;
+      } else {
+        const isRateLimited = Boolean(res?.rate_limited);
+        const errDetail = thrownErr || res?.error || t("common.unknown_error");
+
+        if (isRateLimited) {
+          const retries = (cloudInspectRetryCounts.get(catalogKey) || 0) + 1;
+          cloudInspectRetryCounts.set(catalogKey, retries);
+          if (retries <= MAX_CLOUD_INSPECT_RETRIES) {
+            gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+            gameCatalogStore.patchCloudGameDetails(catalogKey, effAcct, { status: "pending" });
+            if (shouldForceItem) {
+              forcedCloudInspectKeys.add(catalogKey);
+            }
+            gameCatalogStore.enqueueCloudInspect([catalogKey], { priority: "high" });
+            const requeuedGame = gameCatalogStore.getGame(catalogKey);
+            if (requeuedGame) {
+              patchGameDomInPlace(requeuedGame);
+              if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+                renderModalCloudInspectErrorState(requeuedGame, errDetail, { isRateLimited: true });
+              }
+            }
+            scheduleCloudRateLimitCooldown(res?.retry_after_ms, () => {
+              pumpCloudInspectQueue(genId);
+            });
+            break;
+          }
+        }
+
+        const patched = gameCatalogStore.patchCloudGameDetails(catalogKey, effAcct, {
+          status: "error",
+          error: errDetail,
+        });
+        gameCatalogStore.markCloudInspectInFlight(catalogKey, false);
+        gamesCatalog = gameCatalogStore.getAllGames();
+        recomputeCloudDiscoveryTotalsFromStore();
+
+        const updatedErrGame = patched.game || gameCatalogStore.getGame(catalogKey);
+        if (updatedErrGame) {
+          patchGameDomInPlace(updatedErrGame);
+          if (isGameDetailModalOpen() && selectedGame?.catalog_key === catalogKey) {
+            refreshOpenGameDetailModal(updatedErrGame);
+            renderModalCloudInspectErrorState(updatedErrGame, errDetail, {
+              isRateLimited,
+            });
+          }
+        }
+      }
+
+      updateGamesRefreshIndicator();
+      renderGamesCloudBanner();
+
+      const remaining = gameCatalogStore.getCloudInspectProgress();
+      if (
+        remaining.pending > 0 &&
+        genId === cloudInspectGenId &&
+        cloudRateLimitUntilMs <= Date.now()
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, CLOUD_INSPECT_PACING_MS));
+      }
+    }
+  } finally {
+    isCloudInspectWorkerRunning = false;
+    updateGamesRefreshIndicator();
+    renderGamesCloudBanner();
+  }
+}
+
+function prioritizeCloudGameInspection(catalogKey) {
+  if (!catalogKey) return;
+  const game = gameCatalogStore.getGame(catalogKey);
+  if (!game || !(game.sources && game.sources.has("gdrive_cloud"))) return;
+  if (game.cloud_details_state !== "pending" && game.cloud_details_state !== "error") return;
+  gameCatalogStore.enqueueCloudInspect([game.catalog_key], { priority: "high" });
+  updateGamesRefreshIndicator();
+  pumpCloudInspectQueue(cloudInspectGenId);
+}
+window.prioritizeCloudGameInspection = prioritizeCloudGameInspection;
+
+function retryCloudGameItem(catalogKey) {
+  if (!catalogKey) return;
+  const game = gameCatalogStore.getGame(catalogKey);
+  if (!game) return;
+  const key = game.catalog_key;
+  const effAcct = game.cloud_account_id || game.account_id || 0;
+
+  clearCloudRateLimitTimers();
+  cloudRateLimitUntilMs = 0;
+  cloudRateLimitStreak = 0;
+  cloudInspectRetryCounts.delete(key);
+  forcedCloudInspectKeys.add(key);
+
+  gameCatalogStore.patchCloudGameDetails(key, effAcct, { status: "pending" });
+  patchGameDomInPlace(game);
+
+  if (isGameDetailModalOpen() && selectedGame?.catalog_key === key) {
+    refreshOpenGameDetailModal(game);
+    const statusEl = document.getElementById("detail-saves-status");
+    const listWrap = document.getElementById("detail-saves-list-wrap");
+    if (listWrap) listWrap.style.display = "none";
+    if (statusEl) {
+      statusEl.className = "detail-saves-status is-loading";
+      statusEl.style.display = "flex";
+      statusEl.innerHTML = `<span class="fluent-spinner-sm"></span> <span>${escapeHtml(t("games.cloud_details_pending"))}</span>`;
+    }
+  }
+
+  gameCatalogStore.enqueueCloudInspect([key], { priority: "high" });
+  updateGamesRefreshIndicator();
+  renderGamesCloudBanner();
+  pumpCloudInspectQueue(cloudInspectGenId);
+}
+window.retryCloudGameItem = retryCloudGameItem;
+
+async function loadCloudCatalogFromCache({ silent = true } = {}) {
+  const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+  try {
+    const res = await invokeBackend("load_cached_cloud_catalog", {
+      steamDir,
+      vaultDir,
+      accountId: null,
+    });
+
+    if (!res || res.status === "not_connected") {
+      cloudCatalogHydrated = false;
+      return { hit: false, status: "not_connected" };
+    }
+
+    if (res.status !== "cached") {
+      return { hit: false, status: "miss" };
+    }
+
+    const rawGames = Array.isArray(res.games) ? res.games : [];
+    const activeLocalFromRes = Number(res.active_local_account) || activeLocalSteamAccount || 0;
+    const summary = {
+      status: rawGames.length > 0 ? "found" : "empty",
+      gamesCount: Number(res.games_count) || rawGames.length,
+      readyCount: Number(res.ready_count) || 0,
+      pendingCount: Number(res.pending_count) || 0,
+      savesCount: Number(res.saves_count) || 0,
+      totalBytes: Number(res.total_bytes) || 0,
+      totalSizeFormatted: res.total_size_formatted || formatBytes(Number(res.total_bytes) || 0),
+      accountMode: res.account_mode || "none",
+      activeLocalAccount: activeLocalFromRes,
+      accountsFound: Array.isArray(res.accounts_found) ? res.accounts_found : [],
+      multipleAccounts: Boolean(res.multiple_accounts),
+      fromCache: true,
+      rateLimited: false,
+      games: rawGames,
+      message: res.message || "",
+      error: null,
+    };
+
+    cloudDiscoveryState = summary;
+    cloudCatalogHydrated = true;
+    syncCloudAccountFilterDefault(summary.accountsFound, summary.activeLocalAccount);
+    renderCloudAccountFilterSelect();
+
+    const cloudItems = mapCloudFolderDtosToCatalogItems(rawGames);
+    upsertExternalGamesToCatalog(cloudItems, {
+      source: "gdrive_cloud",
+      replaceSource: true,
+      enrichNew: true,
+      multipleAccounts: summary.multipleAccounts,
+    });
+
+    const pendingKeys = gameCatalogStore.getPendingCloudInspectKeys({
+      cloudAccountFilter: selectedCloudAccountFilter,
+    });
+    if (pendingKeys.length > 0) {
+      isForceCloudInspectCycle = false;
+      gameCatalogStore.enqueueCloudInspect(pendingKeys, { priority: "normal" });
+      if (isGameDetailModalOpen() && selectedGame && pendingKeys.includes(selectedGame.catalog_key)) {
+        gameCatalogStore.enqueueCloudInspect([selectedGame.catalog_key], { priority: "high" });
+      }
+      pumpCloudInspectQueue(cloudInspectGenId);
+    }
+
+    const cloudAppIds = cloudItems.map((item) => item.app_id);
+    if (cloudAppIds.length > 0) {
+      resolveSteamMediaForCatalog({ appIds: cloudAppIds, forceRefresh: false }).catch((err) => {
+        console.debug("[ChronoKeep Media] cloud cache media resolve error:", err);
+      });
+    }
+
+    if (!silent) {
+      renderPostConnectDiscoveryBanners(summary);
+    }
+    updateGamesRefreshIndicator();
+    renderGamesCloudBanner();
+
+    return { hit: true, status: summary.status, summary };
+  } catch (err) {
+    console.debug("[ChronoKeep Cloud] load_cached_cloud_catalog error:", err);
+    return { hit: false, status: "miss" };
+  }
+}
+window.loadCloudCatalogFromCache = loadCloudCatalogFromCache;
+
 async function discoverCloudGamesAfterConnect({
   force = false,
   silent = false,
@@ -2705,6 +3446,33 @@ async function discoverCloudGamesAfterConnect({
 } = {}) {
   const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
   const contextKey = `${steamDir || ""}|${vaultDir || ""}|${accountId != null ? Number(accountId) : ""}`;
+
+  // Coalesce concurrent Phase 1 calls (including repeated Refresh clicks while Phase 1 is active)
+  if (
+    isCloudDiscoveryInFlight &&
+    activeCloudDiscoveryPromise &&
+    activeCloudDiscoveryContextKey === contextKey
+  ) {
+    if (typeof onProgress === "function") {
+      try {
+        onProgress({ status: "loading" });
+      } catch (_) {}
+    }
+    renderGamesCloudBanner();
+    if (!silent) {
+      renderPostConnectDiscoveryBanners(cloudDiscoveryState);
+    }
+    const shared = await activeCloudDiscoveryPromise;
+    if (!silent && shared && shared.status !== "stale") {
+      renderPostConnectDiscoveryBanners(shared);
+    }
+    if (typeof onProgress === "function") {
+      try {
+        onProgress(shared);
+      } catch (_) {}
+    }
+    return shared;
+  }
 
   if (force) {
     invalidateCloudDiscoveryCache();
@@ -2730,6 +3498,7 @@ async function discoverCloudGamesAfterConnect({
 
   const genId = ++cloudDiscoveryGenId;
   isCloudDiscoveryInFlight = true;
+  activeCloudDiscoveryContextKey = contextKey;
   cloudDiscoveryState = {
     ...cloudDiscoveryState,
     status: "loading",
@@ -2748,121 +3517,170 @@ async function discoverCloudGamesAfterConnect({
     renderPostConnectDiscoveryBanners(cloudDiscoveryState);
   }
 
-  try {
-    const res = await invokeBackend("discover_cloud_games", {
-      steamDir,
-      vaultDir,
-      accountId: accountId != null ? Number(accountId) : null,
-      forceRefresh: Boolean(force),
-    });
-
-    if (genId !== cloudDiscoveryGenId) {
-      return { ...getCloudDiscoveryState(), status: "stale" };
-    }
-
-    const rawGames = Array.isArray(res?.games) ? res.games : [];
-    const status = res?.status || "error";
-    const summary = {
-      status,
-      gamesCount: Number(res?.games_count) || rawGames.length,
-      savesCount: Number(res?.saves_count) || 0,
-      totalBytes: Number(res?.total_bytes) || 0,
-      totalSizeFormatted: res?.total_size_formatted || formatBytes(Number(res?.total_bytes) || 0),
-      accountMode: res?.account_mode || "none",
-      accountsFound: Array.isArray(res?.accounts_found) ? res.accounts_found : [],
-      multipleAccounts: Boolean(res?.multiple_accounts),
-      games: rawGames,
-      message: res?.message || "",
-      error: res?.error || null,
-    };
-
-    cloudDiscoveryState = summary;
-
-    if (status === "found" || status === "empty") {
-      cloudDiscoveryLastSuccessAt = Date.now();
-      cloudDiscoveryLastContextKey = contextKey;
-      const cloudItems = rawGames.map((g) => ({
-        account_id: g.account_id,
-        app_id: g.app_id,
-        name: g.name,
-        name_resolved: Boolean(g.name_resolved),
-        origin: "cloud",
-        origin_label: t("games.origin_cloud"),
-        file_count: Number(g.file_count) || 0,
-        total_bytes: Number(g.total_bytes) || 0,
-        total_size_formatted: g.total_size_formatted || formatBytes(Number(g.total_bytes) || 0),
-        last_sync_ts: g.last_sync_ts != null ? Number(g.last_sync_ts) : null,
-        change_number: Number(g.change_number) || 0,
-        in_cloud: true,
-        saves_loaded: true,
-        cover_url: g.cover_url,
-        hero_url: g.hero_url,
-        header_url: g.header_url,
-        sources: ["gdrive_cloud"],
-      }));
-
-      upsertExternalGamesToCatalog(cloudItems, {
-        source: "gdrive_cloud",
-        replaceSource: true,
-        enrichNew: true,
-        multipleAccounts: summary.multipleAccounts,
+  const runPromise = (async () => {
+    try {
+      const res = await invokeBackend("discover_cloud_game_folders", {
+        steamDir,
+        vaultDir,
+        accountId: accountId != null ? Number(accountId) : null,
+        forceRefresh: Boolean(force),
       });
-    } else if (status === "not_connected") {
-      clearCloudGamesFromCatalog({ keepStatus: "not_connected" });
-    } else if (status === "auth_expired" || status === "error") {
-      invalidateCloudDiscoveryCache();
-      // Preserve local games intact while reporting cloud error/auth state
+
+      if (genId !== cloudDiscoveryGenId) {
+        return { ...getCloudDiscoveryState(), status: "stale" };
+      }
+
+      const rawGames = Array.isArray(res?.games) ? res.games : [];
+      const status = res?.status || "error";
+      const activeLocalFromRes = Number(res?.active_local_account) || activeLocalSteamAccount || 0;
+      const summary = {
+        status,
+        gamesCount: Number(res?.games_count) || rawGames.length,
+        readyCount: Number(res?.ready_count) || 0,
+        pendingCount: Number(res?.pending_count) || 0,
+        savesCount: Number(res?.saves_count) || 0,
+        totalBytes: Number(res?.total_bytes) || 0,
+        totalSizeFormatted: res?.total_size_formatted || formatBytes(Number(res?.total_bytes) || 0),
+        accountMode: res?.account_mode || "none",
+        activeLocalAccount: activeLocalFromRes,
+        accountsFound: Array.isArray(res?.accounts_found) ? res.accounts_found : [],
+        multipleAccounts: Boolean(res?.multiple_accounts),
+        fromCache: Boolean(res?.from_cache),
+        rateLimited: Boolean(res?.rate_limited),
+        games: rawGames,
+        message: res?.message || "",
+        error: res?.error || null,
+      };
+
+      cloudDiscoveryState = summary;
+
+      if (status === "found" || status === "empty") {
+        cloudDiscoveryLastSuccessAt = Date.now();
+        cloudDiscoveryLastContextKey = contextKey;
+        cloudCatalogHydrated = true;
+        cloudRateLimitStreak = 0;
+
+        syncCloudAccountFilterDefault(summary.accountsFound, summary.activeLocalAccount);
+        renderCloudAccountFilterSelect();
+
+        const cloudItems = mapCloudFolderDtosToCatalogItems(rawGames);
+        upsertExternalGamesToCatalog(cloudItems, {
+          source: "gdrive_cloud",
+          replaceSource: true,
+          enrichNew: true,
+          multipleAccounts: summary.multipleAccounts,
+        });
+
+        // Start Phase 2 progressive inspection only for pending games of the selected account
+        cloudInspectGenId += 1;
+        const inspectGen = cloudInspectGenId;
+        gameCatalogStore.clearCloudInspectQueue();
+        cloudInspectRetryCounts.clear();
+        forcedCloudInspectKeys.clear();
+        isForceCloudInspectCycle = Boolean(force);
+
+        const pendingKeys = gameCatalogStore.getPendingCloudInspectKeys({
+          cloudAccountFilter: selectedCloudAccountFilter,
+        });
+        if (pendingKeys.length > 0) {
+          gameCatalogStore.enqueueCloudInspect(pendingKeys, { priority: "normal" });
+          if (
+            isGameDetailModalOpen() &&
+            selectedGame &&
+            pendingKeys.includes(selectedGame.catalog_key)
+          ) {
+            gameCatalogStore.enqueueCloudInspect([selectedGame.catalog_key], { priority: "high" });
+          }
+          pumpCloudInspectQueue(inspectGen);
+        }
+
+        const cloudAppIds = cloudItems.map((item) => item.app_id);
+        if (cloudAppIds.length > 0) {
+          resolveSteamMediaForCatalog({ appIds: cloudAppIds, forceRefresh: false }).catch((err) => {
+            console.debug("[ChronoKeep Media] cloud discovery media resolve error:", err);
+          });
+        }
+      } else if (status === "not_connected") {
+        clearCloudGamesFromCatalog({ keepStatus: "not_connected" });
+      } else if (status === "auth_expired" || status === "error") {
+        cloudDiscoveryLastSuccessAt = 0;
+        cloudDiscoveryLastContextKey = "";
+        console.warn("[ChronoKeep Cloud] discovery failed:", {
+          status: summary.status,
+          error: summary.error,
+          accountMode: summary.accountMode,
+        });
+        if (status === "error" && res?.rate_limited) {
+          scheduleCloudRateLimitCooldown(res.retry_after_ms);
+        }
+        // Preserve already cached/visible games while reporting cloud error/auth state
+        renderGamesCloudBanner();
+      }
+
+      if (!silent) {
+        renderPostConnectDiscoveryBanners(summary);
+      }
+
+      if (typeof onProgress === "function") {
+        try {
+          onProgress(summary);
+        } catch (_) {}
+      }
+
+      return summary;
+    } catch (err) {
+      if (genId !== cloudDiscoveryGenId) {
+        return { ...getCloudDiscoveryState(), status: "stale" };
+      }
+      const errText = String(err || t("common.unknown_error"));
+      const summary = {
+        status: "error",
+        gamesCount: 0,
+        readyCount: 0,
+        pendingCount: 0,
+        savesCount: 0,
+        totalBytes: 0,
+        totalSizeFormatted: "0 B",
+        accountMode: "none",
+        accountsFound: [],
+        multipleAccounts: false,
+        fromCache: false,
+        rateLimited: false,
+        games: [],
+        message: t("gdrive.discovered_error", { error: errText }),
+        error: errText,
+      };
+      cloudDiscoveryLastSuccessAt = 0;
+      cloudDiscoveryLastContextKey = "";
+      cloudDiscoveryState = summary;
+      console.warn("[ChronoKeep Cloud] discovery failed:", {
+        status: summary.status,
+        error: summary.error,
+        accountMode: summary.accountMode,
+      });
       renderGamesCloudBanner();
+      if (!silent) {
+        renderPostConnectDiscoveryBanners(summary);
+      }
+      if (typeof onProgress === "function") {
+        try {
+          onProgress(summary);
+        } catch (_) {}
+      }
+      return summary;
+    } finally {
+      if (genId === cloudDiscoveryGenId) {
+        isCloudDiscoveryInFlight = false;
+        activeCloudDiscoveryPromise = null;
+        activeCloudDiscoveryContextKey = "";
+        updateGamesRefreshIndicator();
+        renderGamesCloudBanner();
+      }
     }
+  })();
 
-    if (!silent) {
-      renderPostConnectDiscoveryBanners(summary);
-    }
-
-    if (typeof onProgress === "function") {
-      try {
-        onProgress(summary);
-      } catch (_) {}
-    }
-
-    return summary;
-  } catch (err) {
-    if (genId !== cloudDiscoveryGenId) {
-      return { ...getCloudDiscoveryState(), status: "stale" };
-    }
-    const errText = String(err || t("common.unknown_error"));
-    const summary = {
-      status: "error",
-      gamesCount: 0,
-      savesCount: 0,
-      totalBytes: 0,
-      totalSizeFormatted: "0 B",
-      accountMode: "none",
-      accountsFound: [],
-      multipleAccounts: false,
-      games: [],
-      message: t("gdrive.discovered_error", { error: errText }),
-      error: errText,
-    };
-    invalidateCloudDiscoveryCache();
-    cloudDiscoveryState = summary;
-    renderGamesCloudBanner();
-    if (!silent) {
-      renderPostConnectDiscoveryBanners(summary);
-    }
-    if (typeof onProgress === "function") {
-      try {
-        onProgress(summary);
-      } catch (_) {}
-    }
-    return summary;
-  } finally {
-    if (genId === cloudDiscoveryGenId) {
-      isCloudDiscoveryInFlight = false;
-      updateGamesRefreshIndicator();
-      renderGamesCloudBanner();
-    }
-  }
+  activeCloudDiscoveryPromise = runPromise;
+  return runPromise;
 }
 window.discoverCloudGamesAfterConnect = discoverCloudGamesAfterConnect;
 
@@ -2940,7 +3758,87 @@ async function connectGDriveAndDiscover({ silent = false, onStateChange = null }
 }
 window.connectGDriveAndDiscover = connectGDriveAndDiscover;
 
-async function loadGamesCatalog({ force = false, silent = false } = {}) {
+async function resolveSteamMediaForCatalog({ appIds = null, forceRefresh = false } = {}) {
+  const idSet = new Set();
+  if (Array.isArray(appIds)) {
+    for (const raw of appIds) {
+      const id = Number(raw);
+      if (Number.isFinite(id) && id > 0 && !(typeof isSystemAppId === "function" && isSystemAppId(id))) {
+        idSet.add(id);
+      }
+    }
+  } else {
+    const all = gameCatalogStore.getAllGames();
+    for (const g of all) {
+      if (!g || !g.app_id) continue;
+      if (typeof isSystemAppId === "function" && isSystemAppId(g.app_id)) continue;
+      if (forceRefresh) {
+        idSet.add(g.app_id);
+      } else {
+        const hasResolvedArt =
+          typeof g.cover_url === "string" &&
+          (g.cover_url.startsWith("data:image/") || g.cover_url.includes("store_item_assets"));
+        if (!hasResolvedArt || !g.name_resolved) {
+          idSet.add(g.app_id);
+        }
+      }
+    }
+  }
+
+  const targetIds = Array.from(idSet);
+  if (targetIds.length === 0) return {};
+
+  try {
+    const resolvedMap = await invokeBackend("resolve_steam_media_batch", {
+      appIds: targetIds,
+      forceRefresh: Boolean(forceRefresh),
+    });
+    if (!resolvedMap || typeof resolvedMap !== "object") {
+      return {};
+    }
+
+    for (const [rawId, entry] of Object.entries(resolvedMap)) {
+      const id = Number(rawId);
+      if (!Number.isFinite(id) || id <= 0 || !entry || typeof entry !== "object") continue;
+      const patched = gameCatalogStore.patchGameMedia(id, entry);
+      if (patched && Array.isArray(patched.games) && patched.games.length > 0) {
+        for (const g of patched.games) {
+          patchGameDomInPlace(g);
+          if (isGameDetailModalOpen() && selectedGame?.catalog_key === g.catalog_key) {
+            refreshOpenGameDetailModal(g);
+          }
+        }
+      }
+    }
+
+    gamesCatalog = gameCatalogStore.getAllGames();
+    return resolvedMap;
+  } catch (err) {
+    console.debug("[ChronoKeep Media] resolve_steam_media_batch error:", err);
+    return {};
+  }
+}
+window.resolveSteamMediaForCatalog = resolveSteamMediaForCatalog;
+
+async function refreshGamesMetadataOnly() {
+  if (isMetadataRefreshInFlight) return;
+  isMetadataRefreshInFlight = true;
+  updateGamesRefreshIndicator();
+  try {
+    await loadGamesCatalog({
+      force: true,
+      silent: gameCatalogStore.getAllGames().length > 0,
+      includeCloud: false,
+      forceMedia: true,
+    });
+  } finally {
+    isMetadataRefreshInFlight = false;
+    updateGamesRefreshIndicator();
+  }
+}
+window.refreshGamesMetadataOnly = refreshGamesMetadataOnly;
+
+async function loadGamesCatalog({ force = false, silent = false, includeCloud = true, forceMedia = false } = {}) {
   const loadingEl = document.getElementById("games-loading-state");
   const emptyEl = document.getElementById("games-empty-state");
   const gridEl = document.getElementById("games-grid");
@@ -2959,18 +3857,32 @@ async function loadGamesCatalog({ force = false, silent = false } = {}) {
 
   updateGamesRefreshIndicator();
 
-  // Trigger cloud discovery in parallel without blocking local games render (AC-02)
-  if (appConfig.gdrive_connected) {
-    discoverCloudGamesAfterConnect({ force, silent: true }).catch((err) => {
-      console.debug("[ChronoKeep Cloud] background discovery error:", err);
-    });
-  } else {
-    cloudDiscoveryState = {
-      ...cloudDiscoveryState,
-      status: "not_connected",
-      error: null,
-    };
-    renderGamesCloudBanner();
+  // Trigger cache-first cloud hydration (0 HTTP) or on-demand Phase 1+2 refresh (AC-01, AC-04)
+  if (includeCloud) {
+    if (appConfig.gdrive_connected) {
+      if (force) {
+        discoverCloudGamesAfterConnect({ force: true, silent: true }).catch((err) => {
+          console.debug("[ChronoKeep Cloud] background force discovery error:", err);
+        });
+      } else if (!cloudCatalogHydrated) {
+        loadCloudCatalogFromCache({ silent: true })
+          .then((cacheRes) => {
+            if (!cacheRes?.hit && cacheRes?.status !== "not_connected") {
+              return discoverCloudGamesAfterConnect({ force: false, silent: true });
+            }
+          })
+          .catch((err) => {
+            console.debug("[ChronoKeep Cloud] cache hydration error:", err);
+          });
+      }
+    } else {
+      cloudDiscoveryState = {
+        ...cloudDiscoveryState,
+        status: "not_connected",
+        error: null,
+      };
+      renderGamesCloudBanner();
+    }
   }
 
   try {
@@ -2984,6 +3896,14 @@ async function loadGamesCatalog({ force = false, silent = false } = {}) {
       return;
     }
 
+    if (Number(res?.account_id) > 0) {
+      activeLocalSteamAccount = Number(res.account_id);
+      if (cloudDiscoveryState.accountsFound.length > 1 && !cloudAccountFilterUserSelected) {
+        syncCloudAccountFilterDefault(cloudDiscoveryState.accountsFound, activeLocalSteamAccount);
+        renderCloudAccountFilterSelect();
+      }
+    }
+
     const discovered = Array.isArray(res?.games) ? res.games : [];
     gameCatalogStore.upsertGames(discovered, {
       source: "local",
@@ -2995,8 +3915,17 @@ async function loadGamesCatalog({ force = false, silent = false } = {}) {
 
     if (loadingEl) loadingEl.style.display = "none";
     updateGamesCounts();
+    renderCloudAccountFilterSelect();
     renderGamesCloudBanner();
     renderGamesCatalog();
+
+    if (forceMedia) {
+      await resolveSteamMediaForCatalog({ forceRefresh: true });
+    } else {
+      resolveSteamMediaForCatalog({ forceRefresh: false }).catch((err) => {
+        console.debug("[ChronoKeep Media] background resolve error:", err);
+      });
+    }
 
     const idsToEnrich = gamesCatalog
       .filter((game) => force || !game.saves_loaded || !game.name_resolved)
@@ -3274,7 +4203,9 @@ function requestGamesEnrichment(appIds, { priority = "normal" } = {}) {
 window.requestGamesEnrichment = requestGamesEnrichment;
 
 function updateGamesCounts() {
-  const counts = gameCatalogStore.getCounts();
+  const counts = gameCatalogStore.getCounts({
+    cloudAccountFilter: selectedCloudAccountFilter,
+  });
 
   const countToolsEl = document.getElementById("games-count-tools");
   const countOfficialEl = document.getElementById("games-count-official");
@@ -3285,6 +4216,18 @@ function updateGamesCounts() {
   if (countOfficialEl) countOfficialEl.textContent = counts.official;
   if (countCloudEl) countCloudEl.textContent = counts.cloud;
   if (countAllEl) countAllEl.textContent = counts.all;
+}
+
+function buildGridOriginBadgeHtml(game) {
+  if (game.origin === "cloud" && game.cloud_status === "cloud_only") {
+    return "";
+  }
+  const originClass =
+    game.origin === "tools"
+      ? "origin-tools"
+      : (game.origin === "cloud" ? "origin-cloud" : "origin-official");
+  const originText = game.origin === "cloud" ? t("games.origin_cloud") : game.origin_label;
+  return `<span class="game-badge ${originClass}">${escapeHtml(originText)}</span>`;
 }
 
 function buildGridCloudBadgeHtml(game) {
@@ -3345,6 +4288,28 @@ function buildGridCloudMetaHtml(game) {
   if (!(game.sources && game.sources.has("gdrive_cloud"))) {
     return "";
   }
+  const catalogKey = game.catalog_key || String(game.app_id);
+  const safeJsKey = catalogKey.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const acctHtml =
+    selectedCloudAccountFilter === "all" &&
+    game.multiple_accounts_entry &&
+    (game.cloud_account_id || game.account_id)
+      ? `<span class="game-account-pill">${escapeHtml(t("games.account_badge", { account: game.cloud_account_id || game.account_id }))}</span>`
+      : "";
+
+  const detailsState = game.cloud_details_state || "ready";
+
+  if ((detailsState === "pending" || detailsState === "loading") && !game.cloud_has_cached_details) {
+    return `<div class="game-card-cloud-meta is-pending"><span><span class="fluent-spinner-sm" style="width: 10px; height: 10px; border-width: 1.5px; margin-right: 4px;"></span>${escapeHtml(t("games.cloud_details_pending"))}</span>${acctHtml}</div>`;
+  }
+
+  if (detailsState === "error") {
+    const errLabel = game.cloud_has_cached_details && (Number(game.cloud_file_count) || 0) > 0
+      ? `${t("games.cloud_saves_summary", { count: game.cloud_file_count, size: game.cloud_total_size_formatted || formatBytes(game.cloud_total_bytes || 0) })} • ${t("games.cloud_details_error_short")}`
+      : t("games.cloud_details_error_short");
+    return `<div class="game-card-cloud-meta is-error"><span>⚠️ ${escapeHtml(errLabel)}</span><button type="button" class="btn-card-retry" onclick="event.stopPropagation(); retryCloudGameItem('${safeJsKey}')">${escapeHtml(t("games.btn_retry_item"))}</button>${acctHtml}</div>`;
+  }
+
   const parts = [];
   if ((Number(game.cloud_file_count) || 0) > 0) {
     const sizeStr = game.cloud_total_size_formatted || formatBytes(game.cloud_total_bytes || 0);
@@ -3356,9 +4321,6 @@ function buildGridCloudMetaHtml(game) {
   if (syncStr) {
     parts.push(escapeHtml(syncStr));
   }
-  const acctHtml = game.multiple_accounts_entry && (game.cloud_account_id || game.account_id)
-    ? `<span class="game-account-pill">${escapeHtml(t("games.account_badge", { account: game.cloud_account_id || game.account_id }))}</span>`
-    : "";
   return `<div class="game-card-cloud-meta"><span>☁️ ${parts.join(" • ")}</span>${acctHtml}</div>`;
 }
 
@@ -3368,6 +4330,17 @@ function buildListSavesCellHtml(game) {
     return `<span class="game-skeleton-inline" aria-hidden="true"></span><span class="game-saves-loading-text">${escapeHtml(t("games.saves_loading"))}</span>`;
   }
   if (hasCloud) {
+    const detailsState = game.cloud_details_state || "ready";
+    const catalogKey = game.catalog_key || String(game.app_id);
+    const safeJsKey = catalogKey.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+
+    if ((detailsState === "pending" || detailsState === "loading") && !game.cloud_has_cached_details) {
+      return `<span class="fluent-spinner-sm" style="width: 10px; height: 10px; border-width: 1.5px; margin-right: 5px;"></span><span class="game-saves-loading-text">${escapeHtml(t("games.cloud_details_pending"))}</span>`;
+    }
+    if (detailsState === "error") {
+      return `<div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;"><span style="color: var(--error-color, #f87171); font-size: 11.5px;">⚠️ ${escapeHtml(t("games.cloud_details_error_short"))}</span><button type="button" class="btn-card-retry" onclick="event.stopPropagation(); retryCloudGameItem('${safeJsKey}')">${escapeHtml(t("games.btn_retry_item"))}</button></div>`;
+    }
+
     const count = Number(game.cloud_file_count) || 0;
     const sizeStr = game.cloud_total_size_formatted || formatBytes(game.cloud_total_bytes || 0);
     const syncStr = formatUnixTimestampShort(game.cloud_last_sync_ts || game.last_sync_ts);
@@ -3406,6 +4379,11 @@ function patchGameDomInPlace(game) {
       artTitle.textContent = game.name;
     }
 
+    const originSlot = card.querySelector(".game-origin-badge-slot");
+    if (originSlot) {
+      originSlot.innerHTML = buildGridOriginBadgeHtml(game);
+    }
+
     const cloudSlot = card.querySelector(".game-cloud-badge-slot");
     if (cloudSlot) {
       cloudSlot.innerHTML = buildGridCloudBadgeHtml(game);
@@ -3419,16 +4397,23 @@ function patchGameDomInPlace(game) {
     const imgEl = card.querySelector("img.game-card-cover");
     if (imgEl) {
       imgEl.alt = game.name;
-      if (
-        typeof game.cover_url === "string" &&
-        game.cover_url.startsWith("data:image/") &&
-        imgEl.src !== game.cover_url
-      ) {
+      const nextCoverUrl = typeof game.cover_url === "string" ? game.cover_url.trim() : "";
+      const appliedCoverUrl =
+        imgEl.dataset && "appliedCoverUrl" in imgEl.dataset
+          ? imgEl.dataset.appliedCoverUrl
+          : (imgEl.src || "");
+      if (nextCoverUrl && appliedCoverUrl !== nextCoverUrl) {
         imgEl.style.display = "block";
         imgEl.classList.remove("fallback-header");
+        if (imgEl.dataset) {
+          delete imgEl.dataset.triedVertical2x;
+          delete imgEl.dataset.triedVerticalCapsule;
+          delete imgEl.dataset.triedResolved;
+          imgEl.dataset.appliedCoverUrl = nextCoverUrl;
+        }
         const artCover = card.querySelector(".fluent-art-cover");
         if (artCover) artCover.style.display = "none";
-        imgEl.src = game.cover_url;
+        imgEl.src = nextCoverUrl;
       }
     }
   }
@@ -3454,15 +4439,22 @@ function patchGameDomInPlace(game) {
     const thumbEl = row.querySelector("img.game-list-thumb");
     if (thumbEl) {
       thumbEl.alt = game.name;
-      if (
-        typeof game.header_url === "string" &&
-        game.header_url.startsWith("data:image/") &&
-        thumbEl.src !== game.header_url
-      ) {
+      const nextHeaderUrl = typeof game.header_url === "string" ? game.header_url.trim() : "";
+      const appliedHeaderUrl =
+        thumbEl.dataset && "appliedHeaderUrl" in thumbEl.dataset
+          ? thumbEl.dataset.appliedHeaderUrl
+          : (thumbEl.src || "");
+      if (nextHeaderUrl && appliedHeaderUrl !== nextHeaderUrl) {
         thumbEl.style.display = "block";
+        if (thumbEl.dataset) {
+          delete thumbEl.dataset.triedHeader;
+          delete thumbEl.dataset.triedCapsule;
+          delete thumbEl.dataset.triedResolved;
+          thumbEl.dataset.appliedHeaderUrl = nextHeaderUrl;
+        }
         const artThumb = row.querySelector(".fluent-art-thumb");
         if (artThumb) artThumb.style.display = "none";
-        thumbEl.src = game.header_url;
+        thumbEl.src = nextHeaderUrl;
       }
     }
   }
@@ -3552,12 +4544,7 @@ function renderGamesGridView(filtered, gridEl) {
         : t("games.playtime_minutes_only", { minutes: m });
     }
 
-    const originClass =
-      game.origin === "tools"
-        ? "origin-tools"
-        : (game.origin === "cloud" ? "origin-cloud" : "origin-official");
-    const originText = game.origin === "cloud" ? t("games.origin_cloud") : game.origin_label;
-    const originBadgeHtml = `<span class="game-badge ${originClass}">${escapeHtml(originText)}</span>`;
+    const originBadgeHtml = buildGridOriginBadgeHtml(game);
     const cloudBadgeHtml = buildGridCloudBadgeHtml(game);
     const cloudMetaHtml = buildGridCloudMetaHtml(game);
 
@@ -3572,10 +4559,10 @@ function renderGamesGridView(filtered, gridEl) {
       <div class="game-card-cover-wrap">
         <div class="game-cover-skeleton"></div>
         <div class="game-card-badges">
-          ${originBadgeHtml}
+          <span class="game-origin-badge-slot">${originBadgeHtml}</span>
           <span class="game-cloud-badge-slot">${cloudBadgeHtml}</span>
         </div>
-        <img class="game-card-cover" src="${escapeHtml(game.cover_url)}" alt="${escapedName}" loading="lazy"
+        <img class="game-card-cover" src="${escapeHtml(game.cover_url)}" data-applied-cover-url="${escapeHtml(game.cover_url || "")}" alt="${escapedName}" loading="lazy"
              onload="handleCoverLoad(this)"
              onerror="handleCoverError(this, ${Number(game.app_id)})" />
       </div>
@@ -3625,9 +4612,12 @@ function renderGamesListView(filtered, tableBody) {
     const originBadgeHtml = `<span class="badge ${originClass}">${escapeHtml(originText)}</span>`;
     const cloudBadgeHtml = buildListCloudBadgeHtml(game);
     const savesCellHtml = buildListSavesCellHtml(game);
-    const acctBadgeHtml = game.multiple_accounts_entry && (game.cloud_account_id || game.account_id)
-      ? `<span class="game-account-pill">${escapeHtml(t("games.account_badge", { account: game.cloud_account_id || game.account_id }))}</span>`
-      : "";
+    const acctBadgeHtml =
+      selectedCloudAccountFilter === "all" &&
+      game.multiple_accounts_entry &&
+      (game.cloud_account_id || game.account_id)
+        ? `<span class="game-account-pill">${escapeHtml(t("games.account_badge", { account: game.cloud_account_id || game.account_id }))}</span>`
+        : "";
 
     const escapedName = escapeHtml(game.name);
     const catalogKey = game.catalog_key || String(game.app_id);
@@ -3641,7 +4631,7 @@ function renderGamesListView(filtered, tableBody) {
       <td>
         <div class="game-list-thumb-wrap">
           <div class="game-cover-skeleton"></div>
-          <img class="game-list-thumb" src="${escapeHtml(game.header_url)}" alt="${escapedName}" loading="lazy"
+          <img class="game-list-thumb" src="${escapeHtml(game.header_url)}" data-applied-header-url="${escapeHtml(game.header_url || "")}" alt="${escapedName}" loading="lazy"
                onload="handleCoverLoad(this)"
                onerror="handleCoverError(this, ${Number(game.app_id)})" />
         </div>
@@ -3782,14 +4772,123 @@ async function executeGameSync(game, mode, btnEl, origBtnHtml, bannerEl, onSucce
   }
 }
 
+function loadDetailHeroImage(game) {
+  const heroBanner = document.getElementById("detail-hero-banner");
+  const heroImg = document.getElementById("detail-hero-img");
+  if (!heroBanner || !game) return;
+
+  const genId = ++detailHeroLoadGenId;
+  const numericAppId = Number(game.app_id) || 0;
+  const hue = (numericAppId * 137) % 360;
+  if (heroBanner.style && typeof heroBanner.style.setProperty === "function") {
+    heroBanner.style.setProperty("--hero-hue", String(hue));
+  } else if (heroBanner.style) {
+    heroBanner.style["--hero-hue"] = String(hue);
+  }
+  heroBanner.style.backgroundImage = "";
+
+  const applyFallback = () => {
+    if (genId !== detailHeroLoadGenId) return;
+    if (heroImg) {
+      heroImg.onload = null;
+      heroImg.onerror = null;
+      heroImg.style.display = "none";
+    }
+    heroBanner.classList.add("is-fallback");
+  };
+
+  if (!heroImg) {
+    applyFallback();
+    return;
+  }
+
+  heroBanner.classList.remove("is-fallback");
+  heroImg.style.display = "block";
+  heroImg.alt = game.name || `AppID ${numericAppId}`;
+
+  const candidates = [];
+  if (typeof game.hero_url === "string" && game.hero_url.trim()) {
+    candidates.push(game.hero_url.trim());
+  }
+  if (
+    typeof game.header_url === "string" &&
+    game.header_url.trim() &&
+    !candidates.includes(game.header_url.trim())
+  ) {
+    candidates.push(game.header_url.trim());
+  }
+
+  let triedBackend = false;
+
+  const tryCandidateAt = (idx) => {
+    if (genId !== detailHeroLoadGenId) return;
+
+    if (idx < candidates.length) {
+      const url = candidates[idx];
+      heroImg.onload = () => {
+        if (genId !== detailHeroLoadGenId) return;
+        if (heroImg.naturalWidth === 0) {
+          tryCandidateAt(idx + 1);
+          return;
+        }
+        heroBanner.classList.remove("is-fallback");
+        heroImg.style.display = "block";
+      };
+      heroImg.onerror = () => {
+        if (genId !== detailHeroLoadGenId) return;
+        tryCandidateAt(idx + 1);
+      };
+      heroImg.src = url;
+      return;
+    }
+
+    if (!triedBackend && numericAppId > 0) {
+      triedBackend = true;
+      invokeBackend("resolve_game_cover_url", { appId: numericAppId, kind: "hero" })
+        .then((resolved) => {
+          if (genId !== detailHeroLoadGenId) return;
+          if (resolved && typeof resolved === "string" && resolved.trim()) {
+            const cleanHero = resolved.trim();
+            gameCatalogStore.patchGameMedia(numericAppId, { hero_url: cleanHero });
+            heroImg.onload = () => {
+              if (genId !== detailHeroLoadGenId) return;
+              if (heroImg.naturalWidth === 0) {
+                applyFallback();
+                return;
+              }
+              heroBanner.classList.remove("is-fallback");
+              heroImg.style.display = "block";
+            };
+            heroImg.onerror = () => {
+              applyFallback();
+            };
+            heroImg.src = cleanHero;
+          } else {
+            applyFallback();
+          }
+        })
+        .catch(() => {
+          applyFallback();
+        });
+      return;
+    }
+
+    applyFallback();
+  };
+
+  tryCandidateAt(0);
+}
+window.loadDetailHeroImage = loadDetailHeroImage;
+
 function refreshOpenGameDetailModal(game) {
   if (!game) return;
   selectedGame = game;
 
-  // Hero background
-  const heroBanner = document.getElementById("detail-hero-banner");
-  if (heroBanner) {
-    heroBanner.style.backgroundImage = `url('${game.hero_url}'), url('${game.header_url}')`;
+  // Real Hero Image with stylized fallback (AC-11)
+  const heroKey = `${game.catalog_key || game.app_id}|${game.hero_url || ""}|${game.header_url || ""}`;
+  if (lastLoadedDetailHeroKey !== heroKey) {
+    lastLoadedDetailHeroKey = heroKey;
+    loadDetailHeroImage(game);
   }
 
   // Titles & Badges
@@ -3876,29 +4975,49 @@ function refreshOpenGameDetailModal(game) {
       if (cloudIconBox) cloudIconBox.className = "detail-stat-icon-box";
     }
 
-    const effectiveSyncTs = game.cloud_last_sync_ts || game.last_sync_ts;
-    if (effectiveSyncTs && effectiveSyncTs > 0) {
-      const dateStr = formatUnixTimestampMedium(effectiveSyncTs);
-      if (cloudSyncEl) cloudSyncEl.textContent = t("games.detail_last_sync", { date: dateStr });
+    const cloudDetailsState = game.cloud_details_state || "ready";
+    const isCloudPending =
+      hasCloudSource &&
+      (cloudDetailsState === "pending" || cloudDetailsState === "loading") &&
+      !game.cloud_has_cached_details;
+    const isCloudError =
+      hasCloudSource &&
+      cloudDetailsState === "error" &&
+      !game.cloud_has_cached_details;
+
+    if (isCloudPending) {
+      if (cloudSyncEl) cloudSyncEl.textContent = t("games.cloud_details_pending");
+      if (savesCountEl) savesCountEl.textContent = t("games.saves_loading");
+      if (savesSizeEl) savesSizeEl.textContent = "...";
+    } else if (isCloudError) {
+      if (cloudSyncEl) cloudSyncEl.textContent = t("games.cloud_details_error_short");
+      if (savesCountEl) savesCountEl.textContent = t("games.cloud_details_error_short");
+      if (savesSizeEl) savesSizeEl.textContent = "-";
     } else {
-      if (cloudSyncEl) cloudSyncEl.textContent = t("games.detail_never_synced");
-    }
+      const effectiveSyncTs = game.cloud_last_sync_ts || game.last_sync_ts;
+      if (effectiveSyncTs && effectiveSyncTs > 0) {
+        const dateStr = formatUnixTimestampMedium(effectiveSyncTs);
+        if (cloudSyncEl) cloudSyncEl.textContent = t("games.detail_last_sync", { date: dateStr });
+      } else {
+        if (cloudSyncEl) cloudSyncEl.textContent = t("games.detail_never_synced");
+      }
 
-    const displayCount = hasCloudSource
-      ? Math.max(Number(game.cloud_file_count) || 0, Number(game.local_file_count) || 0)
-      : (Number(game.file_count) || 0);
-    const displayBytes = hasCloudSource
-      ? Math.max(Number(game.cloud_total_bytes) || 0, Number(game.local_total_bytes) || 0)
-      : (Number(game.total_bytes) || 0);
+      const displayCount = hasCloudSource
+        ? Math.max(Number(game.cloud_file_count) || 0, Number(game.local_file_count) || 0)
+        : (Number(game.file_count) || 0);
+      const displayBytes = hasCloudSource
+        ? Math.max(Number(game.cloud_total_bytes) || 0, Number(game.local_total_bytes) || 0)
+        : (Number(game.total_bytes) || 0);
 
-    if (savesCountEl) {
-      savesCountEl.textContent = t("games.detail_files_fmt", {
-        count: displayCount,
-        size: formatBytes(displayBytes),
-      });
-    }
-    if (savesSizeEl) {
-      savesSizeEl.textContent = displayBytes > 0 ? formatBytes(displayBytes) : "-";
+      if (savesCountEl) {
+        savesCountEl.textContent = t("games.detail_files_fmt", {
+          count: displayCount,
+          size: formatBytes(displayBytes),
+        });
+      }
+      if (savesSizeEl) {
+        savesSizeEl.textContent = displayBytes > 0 ? formatBytes(displayBytes) : "-";
+      }
     }
 
     if (btnSyncDetail && btnSyncDetail.dataset.waitingEnrich === "1") {
@@ -3973,9 +5092,37 @@ function updateDownloadCloudButtonState(game, details) {
     return;
   }
 
+  const detailsState = game?.cloud_details_state || "ready";
+  const detailsReadyWithFiles =
+    details && details.cloud_fetch_status === "ready" && Number(details.cloud_file_count) > 0;
+
+  if (!detailsReadyWithFiles && (detailsState === "pending" || detailsState === "loading")) {
+    btn.disabled = true;
+    btn.title = t("games.cloud_details_pending");
+    if (label) label.textContent = t("games.btn_download_cloud");
+    return;
+  }
+
+  if (
+    !detailsReadyWithFiles &&
+    (detailsState === "error" ||
+      (details && (details.cloud_fetch_status === "error" || details.cloud_fetch_status === "auth_expired")))
+  ) {
+    btn.disabled = true;
+    btn.title = t("games.detail_saves_error_title");
+    if (label) label.textContent = t("games.btn_download_cloud");
+    return;
+  }
+
   const cloudFilesZero =
-    (details && details.cloud_fetch_status === "ready" && Number(details.cloud_file_count) === 0) ||
-    (!details && game && game.sources?.has("gdrive_cloud") && Number(game.cloud_file_count) === 0);
+    (details &&
+      (details.cloud_fetch_status === "ready" || details.cloud_fetch_status === "no_cloud_backup") &&
+      Number(details.cloud_file_count) === 0) ||
+    (!details &&
+      game &&
+      game.sources?.has("gdrive_cloud") &&
+      detailsState === "ready" &&
+      Number(game.cloud_file_count) === 0);
 
   if (cloudFilesZero) {
     btn.disabled = true;
@@ -4003,9 +5150,17 @@ function renderGameSaveDetailsSection(game, details) {
   const localCount = Number(details.local_file_count) || 0;
   const localSize = details.local_total_size_formatted || formatBytes(Number(details.local_total_bytes) || 0);
 
+  const isCloudError = details.cloud_fetch_status === "error";
+  const isCloudAuthExpired = details.cloud_fetch_status === "auth_expired";
+
   if (cloudPill) {
-    cloudPill.className = cloudCount > 0 ? "status-pill cloud-only" : "status-pill offline";
-    cloudPill.textContent = t("games.detail_cloud_saves_pill", { count: cloudCount, size: cloudSize });
+    if (isCloudError || isCloudAuthExpired) {
+      cloudPill.className = "status-pill warning";
+      cloudPill.textContent = t("games.cloud_details_error_short");
+    } else {
+      cloudPill.className = cloudCount > 0 ? "status-pill cloud-only" : "status-pill offline";
+      cloudPill.textContent = t("games.detail_cloud_saves_pill", { count: cloudCount, size: cloudSize });
+    }
   }
   if (localPill) {
     localPill.className = localCount > 0 ? "status-pill active" : "status-pill offline";
@@ -4055,32 +5210,70 @@ function renderGameSaveDetailsSection(game, details) {
 
   const rows = Array.from(merged.values()).sort((a, b) => a.filename.localeCompare(b.filename));
 
+  const renderStatusErrorOrAuth = () => {
+    if (!statusEl) return;
+    statusEl.className = "detail-saves-status is-error";
+    statusEl.style.display = "flex";
+    if (isCloudAuthExpired) {
+      statusEl.innerHTML = `
+        <div class="detail-saves-status-left">
+          <span>🔑</span>
+          <span>${escapeHtml(t("games.cloud_auth_expired_desc"))}</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-detail-saves-action="reconnect">
+          ${escapeHtml(t("games.btn_reconnect_gdrive"))}
+        </button>
+      `;
+      const btnRec = statusEl.querySelector('[data-detail-saves-action="reconnect"]');
+      if (btnRec) {
+        btnRec.onclick = async () => {
+          showToast(t("toast.gdrive_opening_browser"));
+          await connectGDriveAndDiscover({ silent: false });
+        };
+      }
+    } else {
+      const errDetail = details.cloud_error || t("common.unknown_error");
+      statusEl.innerHTML = `
+        <div class="detail-saves-status-left">
+          <span>⚠️</span>
+          <span>${escapeHtml(t("games.detail_saves_error_title"))} (${escapeHtml(errDetail)})</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-detail-saves-action="retry">
+          ${escapeHtml(t("games.btn_retry_item"))}
+        </button>
+      `;
+      const btnRetry = statusEl.querySelector('[data-detail-saves-action="retry"]');
+      if (btnRetry) {
+        btnRetry.onclick = () => loadGameSaveDetailsInModal(selectedGame || game, { forceRefresh: true });
+      }
+    }
+  };
+
   if (rows.length === 0) {
     if (listWrap) listWrap.style.display = "none";
     if (tbody) tbody.innerHTML = "";
-    if (statusEl) {
-      let msg = t("games.detail_saves_empty_both");
-      if (details.cloud_fetch_status === "auth_expired") {
-        msg = t("games.cloud_auth_expired_desc");
-      } else if (details.cloud_fetch_status === "error") {
-        msg = t("games.cloud_error_desc", { error: details.cloud_error || t("common.unknown_error") });
-      } else if (details.cloud_fetch_status === "ready" && cloudCount === 0 && localCount === 0) {
-        msg = t("games.detail_saves_empty_cloud");
-      }
+    if (isCloudError || isCloudAuthExpired) {
+      // State 4: Recoverable error / auth expired (NEVER display "0 saves"!)
+      renderStatusErrorOrAuth();
+    } else if (statusEl) {
+      // State 3: Confirmed empty without error
+      const msg =
+        (details.cloud_fetch_status === "ready" || details.cloud_fetch_status === "no_cloud_backup") &&
+        cloudCount === 0 &&
+        localCount === 0
+          ? t("games.detail_saves_empty_cloud")
+          : t("games.detail_saves_empty_both");
+      statusEl.className = "detail-saves-status";
       statusEl.style.display = "flex";
       statusEl.innerHTML = `<span>${escapeHtml(msg)}</span>`;
     }
   } else {
-    if (statusEl) {
-      if (details.cloud_fetch_status === "auth_expired") {
-        statusEl.style.display = "flex";
-        statusEl.innerHTML = `<span>⚠️ ${escapeHtml(t("games.cloud_auth_expired_desc"))}</span>`;
-      } else if (details.cloud_fetch_status === "error") {
-        statusEl.style.display = "flex";
-        statusEl.innerHTML = `<span>⚠️ ${escapeHtml(t("games.cloud_error_desc", { error: details.cloud_error || t("common.unknown_error") }))}</span>`;
-      } else {
-        statusEl.style.display = "none";
-      }
+    // State 2: Ready with files (and optional warning if cloud fetch errored while local files exist)
+    if (isCloudError || isCloudAuthExpired) {
+      renderStatusErrorOrAuth();
+    } else if (statusEl) {
+      statusEl.className = "detail-saves-status";
+      statusEl.style.display = "none";
     }
     if (listWrap) listWrap.style.display = "block";
     if (tbody) {
@@ -4148,6 +5341,7 @@ async function loadGameSaveDetailsInModal(game, { forceRefresh = false } = {}) {
   const localPill = document.getElementById("detail-saves-local-pill");
 
   if (statusEl) {
+    statusEl.className = "detail-saves-status is-loading";
     statusEl.style.display = "flex";
     statusEl.innerHTML = `<span class="fluent-spinner-sm"></span> <span>${escapeHtml(t("games.detail_saves_loading"))}</span>`;
   }
@@ -4180,6 +5374,26 @@ async function loadGameSaveDetailsInModal(game, { forceRefresh = false } = {}) {
       return;
     }
 
+    if (details && details.cloud_fetch_status === "ready" && game.sources?.has("gdrive_cloud")) {
+      const patched = gameCatalogStore.patchCloudGameDetails(
+        game.catalog_key,
+        details.account_id || game.cloud_account_id || game.account_id || 0,
+        {
+          status: "ready",
+          file_count: details.cloud_file_count,
+          total_bytes: details.cloud_total_bytes,
+          total_size_formatted: details.cloud_total_size_formatted,
+          last_sync_ts: details.cloud_last_sync_ts,
+          change_number: details.cloud_change_number,
+        }
+      );
+      if (patched.applied && patched.game) {
+        selectedGame = patched.game;
+        patchGameDomInPlace(patched.game);
+        refreshOpenGameDetailModal(patched.game);
+      }
+    }
+
     currentDetailSaveDetails = details;
     renderGameSaveDetailsSection(selectedGame, details);
   } catch (err) {
@@ -4187,8 +5401,21 @@ async function loadGameSaveDetailsInModal(game, { forceRefresh = false } = {}) {
       return;
     }
     if (statusEl) {
+      statusEl.className = "detail-saves-status is-error";
       statusEl.style.display = "flex";
-      statusEl.innerHTML = `<span>⚠️ ${escapeHtml(t("games.cloud_error_desc", { error: String(err) }))}</span>`;
+      statusEl.innerHTML = `
+        <div class="detail-saves-status-left">
+          <span>⚠️</span>
+          <span>${escapeHtml(t("games.detail_saves_error_title"))} (${escapeHtml(String(err))})</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-detail-saves-action="retry">
+          ${escapeHtml(t("games.btn_retry_item"))}
+        </button>
+      `;
+      const btnRetry = statusEl.querySelector('[data-detail-saves-action="retry"]');
+      if (btnRetry) {
+        btnRetry.onclick = () => loadGameSaveDetailsInModal(selectedGame || game, { forceRefresh: true });
+      }
     }
   }
 }
@@ -4370,6 +5597,7 @@ function openGameDetailModal(gameOrKey) {
 
   selectedGame = game;
   currentDetailSaveDetails = null;
+  lastLoadedDetailHeroKey = "";
   const modal = document.getElementById("modal-game-detail");
   if (!modal) return;
 
@@ -4477,7 +5705,47 @@ function openGameDetailModal(gameOrKey) {
 
   modal.style.display = "flex";
 
-  loadGameSaveDetailsInModal(game, { forceRefresh: false });
+  const hasCloudSource = Boolean(game.sources && game.sources.has("gdrive_cloud"));
+  const cloudDetailsState = game.cloud_details_state || "ready";
+
+  if (
+    hasCloudSource &&
+    (cloudDetailsState === "pending" || cloudDetailsState === "loading")
+  ) {
+    // State 1: Loading via Phase 2 — prioritize immediately without redundant get_game_save_details
+    const statusEl = document.getElementById("detail-saves-status");
+    const listWrap = document.getElementById("detail-saves-list-wrap");
+    const cloudPill = document.getElementById("detail-saves-cloud-pill");
+    const localPill = document.getElementById("detail-saves-local-pill");
+    if (listWrap) listWrap.style.display = "none";
+    if (statusEl) {
+      statusEl.className = "detail-saves-status is-loading";
+      statusEl.style.display = "flex";
+      statusEl.innerHTML = `<span class="fluent-spinner-sm"></span> <span>${escapeHtml(t("games.cloud_details_pending"))}</span>`;
+    }
+    if (cloudPill) {
+      cloudPill.className = "status-pill loading";
+      cloudPill.textContent = t("games.status_loading");
+    }
+    if (localPill) {
+      localPill.className = "status-pill offline";
+      localPill.textContent = t("games.detail_local_saves_pill", {
+        count: Number(game.local_file_count) || 0,
+        size: game.local_total_size_formatted || "0 B",
+      });
+    }
+    prioritizeCloudGameInspection(game.catalog_key);
+  } else if (hasCloudSource && cloudDetailsState === "error") {
+    // State 4: Recoverable error with explicit Try Again button
+    const cloudPill = document.getElementById("detail-saves-cloud-pill");
+    if (cloudPill) {
+      cloudPill.className = "status-pill warning";
+      cloudPill.textContent = t("games.cloud_details_error_short");
+    }
+    renderModalCloudInspectErrorState(game, game.cloud_details_error || "");
+  } else {
+    loadGameSaveDetailsInModal(game, { forceRefresh: false });
+  }
 
   if (!game.saves_loaded || !game.hero_loaded || !game.name_resolved) {
     prioritizeGameEnrichment(game.app_id, { includeHero: true });
@@ -4778,10 +6046,19 @@ function setupGamesToolbarAndModals() {
       chips.forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       activeGameFilter = chip.getAttribute("data-filter") || "tools";
+      renderCloudAccountFilterSelect();
       renderGamesCloudBanner();
       renderGamesCatalog();
     });
   });
+
+  // Cloud Steam account selector
+  const cloudAccountSelect = document.getElementById("games-cloud-account-select");
+  if (cloudAccountSelect) {
+    cloudAccountSelect.addEventListener("change", (e) => {
+      setCloudAccountFilter(e.target.value, { userInitiated: true });
+    });
+  }
 
   // View mode switcher (Grid vs List)
   const btnGrid = document.getElementById("btn-view-grid");
@@ -4826,7 +6103,12 @@ function setupGamesToolbarAndModals() {
     });
   }
 
-  // Refresh button
+  // Refresh metadata only (zero Google Drive calls)
+  document.getElementById("btn-refresh-games-metadata")?.addEventListener("click", () => {
+    refreshGamesMetadataOnly();
+  });
+
+  // Refresh button (full local + Google Drive cloud refresh)
   document.getElementById("btn-refresh-games")?.addEventListener("click", () => {
     loadGamesCatalog({
       force: true,
@@ -6431,6 +7713,12 @@ function registerWindowRevealListeners() {
     window.__TAURI__.event
       .listen("chronokeep://window-revealed", () => {
         onWindowRevealed();
+      })
+      .catch(() => {});
+
+    window.__TAURI__.event
+      .listen("chronokeep://already-running", () => {
+        showToast(t("toast.already_running"), 3500);
       })
       .catch(() => {});
   }

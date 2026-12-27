@@ -19,9 +19,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[allow(dead_code)]
 const STORE_API_TIMEOUT_MS: u32 = 4_000;
 const STORE_API_BACKOFF_SECS: u64 = 30;
+const STEAM_STORE_ITEM_ASSETS_CDN: &str = "https://shared.fastly.steamstatic.com/store_item_assets/";
+const STORE_BROWSE_BATCH_SIZE: usize = 30;
+#[allow(dead_code)]
+const STORE_BROWSE_TIMEOUT_MS: u32 = 6_000;
 
 static STORE_API_BACKOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
 static APP_NAMES_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static APP_MEDIA_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppMediaCacheEntry {
+    pub app_id: u32,
+    pub name: Option<String>,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub header_url: Option<String>,
+    pub updated_at_ts: u64,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GamesDiscoveryResultDto {
@@ -77,9 +92,8 @@ pub fn filter_cache_for_persistence(cache: &HashMap<u32, String>) -> HashMap<u32
         .collect()
 }
 
-fn write_app_names_cache_unlocked(cache: &HashMap<u32, String>) {
+fn write_app_names_cache_to_path_unlocked(cache_path: &Path, cache: &HashMap<u32, String>) {
     let filtered = filter_cache_for_persistence(cache);
-    let cache_path = get_app_names_cache_path();
     if let Some(parent) = cache_path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -90,14 +104,19 @@ fn write_app_names_cache_unlocked(cache: &HashMap<u32, String>) {
         tmp_name.push(".tmp");
         let tmp_path = PathBuf::from(tmp_name);
         if fs::write(&tmp_path, &content).is_ok() {
-            if fs::rename(&tmp_path, &cache_path).is_err() {
+            if fs::rename(&tmp_path, cache_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                let _ = fs::write(&cache_path, &content);
+                let _ = fs::write(cache_path, &content);
             }
         } else {
-            let _ = fs::write(&cache_path, &content);
+            let _ = fs::write(cache_path, &content);
         }
     }
+}
+
+fn write_app_names_cache_unlocked(cache: &HashMap<u32, String>) {
+    let cache_path = get_app_names_cache_path();
+    write_app_names_cache_to_path_unlocked(&cache_path, cache);
 }
 
 pub fn save_app_names_cache_safe(cache: &HashMap<u32, String>) {
@@ -122,6 +141,444 @@ fn persist_single_resolved_name(app_id: u32, name: &str) {
     }
     cache.insert(app_id, name.trim().to_string());
     write_app_names_cache_unlocked(&cache);
+}
+
+pub(crate) fn get_app_media_cache_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata).join("ChronoKeep");
+        let _ = fs::create_dir_all(&p);
+        return p.join("app_media_cache.json");
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            return parent.join("app_media_cache.json");
+        }
+    }
+    PathBuf::from("app_media_cache.json")
+}
+
+pub(crate) fn load_app_media_cache_from_path(path: &Path) -> HashMap<u32, AppMediaCacheEntry> {
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<u32, AppMediaCacheEntry>>(&content) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+pub(crate) fn load_app_media_cache() -> HashMap<u32, AppMediaCacheEntry> {
+    let path = get_app_media_cache_path();
+    load_app_media_cache_from_path(&path)
+}
+
+fn clean_opt_url(url: Option<&String>) -> Option<String> {
+    url.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+pub(crate) fn save_app_media_cache_to_path(
+    path: &Path,
+    cache: &HashMap<u32, AppMediaCacheEntry>,
+) {
+    let mut filtered: HashMap<u32, AppMediaCacheEntry> = HashMap::new();
+    for (&id, entry) in cache {
+        if is_system_app_id(id) {
+            continue;
+        }
+        let clean_name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !is_placeholder_app_name(id, n))
+            .map(String::from);
+        let cover_url = clean_opt_url(entry.cover_url.as_ref());
+        let hero_url = clean_opt_url(entry.hero_url.as_ref());
+        let header_url = clean_opt_url(entry.header_url.as_ref());
+
+        if clean_name.is_none() && cover_url.is_none() && hero_url.is_none() && header_url.is_none()
+        {
+            continue;
+        }
+
+        filtered.insert(
+            id,
+            AppMediaCacheEntry {
+                app_id: id,
+                name: clean_name,
+                cover_url,
+                hero_url,
+                header_url,
+                updated_at_ts: entry.updated_at_ts,
+            },
+        );
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    if let Ok(content) = serde_json::to_string_pretty(&filtered) {
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
+        if fs::write(&tmp_path, &content).is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(path, &content);
+            }
+        } else {
+            let _ = fs::write(path, &content);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_app_media_cache_safe(cache: &HashMap<u32, AppMediaCacheEntry>) {
+    let lock = APP_MEDIA_CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = get_app_media_cache_path();
+    save_app_media_cache_to_path(&path, cache);
+}
+
+fn persist_resolved_names_batch(
+    names_path: Option<&Path>,
+    resolved: &HashMap<u32, AppMediaCacheEntry>,
+) {
+    let mut valid_names: Vec<(u32, String)> = Vec::new();
+    for (&id, entry) in resolved {
+        if is_system_app_id(id) {
+            continue;
+        }
+        if let Some(name) = entry.name.as_deref().map(str::trim) {
+            if !is_placeholder_app_name(id, name) {
+                valid_names.push((id, name.to_string()));
+            }
+        }
+    }
+    if valid_names.is_empty() {
+        return;
+    }
+
+    let lock = APP_NAMES_CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let target_path = names_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(get_app_names_cache_path);
+
+    let mut cache: HashMap<u32, String> = fs::read_to_string(&target_path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<HashMap<u32, String>>(&c).ok())
+        .unwrap_or_default();
+
+    let mut changed = false;
+    for (id, name) in valid_names {
+        let same = cache
+            .get(&id)
+            .map(|existing| existing == &name)
+            .unwrap_or(false);
+        if !same {
+            cache.insert(id, name);
+            changed = true;
+        }
+    }
+    if changed {
+        write_app_names_cache_to_path_unlocked(&target_path, &cache);
+    }
+}
+
+pub(crate) fn build_steam_asset_url(asset_url_format: &str, filename: &str) -> Option<String> {
+    let file = filename.trim();
+    if file.is_empty() {
+        return None;
+    }
+    if file.starts_with("http://") || file.starts_with("https://") {
+        return Some(file.to_string());
+    }
+    let fmt = asset_url_format.trim();
+    let combined = if fmt.contains("${FILENAME}") {
+        fmt.replace("${FILENAME}", file)
+    } else if !fmt.is_empty() {
+        format!("{}/{}", fmt.trim_end_matches('/'), file.trim_start_matches('/'))
+    } else {
+        file.to_string()
+    };
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    let rel = trimmed.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    Some(format!("{}{}", STEAM_STORE_ITEM_ASSETS_CDN, rel))
+}
+
+pub(crate) fn parse_store_browse_response(
+    bytes: &[u8],
+    now_ts: u64,
+) -> HashMap<u32, AppMediaCacheEntry> {
+    let mut out: HashMap<u32, AppMediaCacheEntry> = HashMap::new();
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return out;
+    };
+    let Some(items) = val
+        .get("response")
+        .and_then(|r| r.get("store_items"))
+        .and_then(|arr| arr.as_array())
+    else {
+        return out;
+    };
+
+    for item in items {
+        let Some(raw_id) = item.get("appid").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Ok(app_id) = u32::try_from(raw_id) else {
+            continue;
+        };
+        if is_system_app_id(app_id) {
+            continue;
+        }
+
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|n| !is_placeholder_app_name(app_id, n))
+            .map(String::from);
+
+        let assets = item.get("assets");
+        let asset_url_format = assets
+            .and_then(|a| a.get("asset_url_format"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        // Strictly vertical 2:3 capsule (never fall back to horizontal header)
+        let cover_url = assets
+            .and_then(|a| {
+                a.get("library_capsule_2x")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        a.get("library_capsule")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
+            .and_then(|f| build_steam_asset_url(asset_url_format, f));
+
+        let hero_url = assets
+            .and_then(|a| {
+                a.get("library_hero")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        a.get("library_hero_2x")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
+            .and_then(|f| build_steam_asset_url(asset_url_format, f));
+
+        let header_url = assets
+            .and_then(|a| {
+                a.get("header")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .and_then(|f| build_steam_asset_url(asset_url_format, f));
+
+        if name.is_none() && cover_url.is_none() && hero_url.is_none() && header_url.is_none() {
+            continue;
+        }
+
+        out.insert(
+            app_id,
+            AppMediaCacheEntry {
+                app_id,
+                name,
+                cover_url,
+                hero_url,
+                header_url,
+                updated_at_ts: now_ts,
+            },
+        );
+    }
+
+    out
+}
+
+fn fetch_steam_store_browse_chunk(app_ids: &[u32]) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        if app_ids.is_empty() {
+            return None;
+        }
+        let ids_json: Vec<String> = app_ids
+            .iter()
+            .map(|id| format!("{{\"appid\":{}}}", id))
+            .collect();
+        let input_json = format!(
+            "{{\"ids\":[{}],\"context\":{{\"language\":\"english\",\"country_code\":\"US\"}},\"data_request\":{{\"include_assets\":true}}}}",
+            ids_json.join(",")
+        );
+        let path = format!(
+            "/IStoreBrowseService/GetItems/v1/?input_json={}",
+            cr_common::http::url_encode(&input_json)
+        );
+        match cr_common::http::https_request_with_timeout(
+            "GET",
+            "api.steampowered.com",
+            &path,
+            &[],
+            &[],
+            STORE_BROWSE_TIMEOUT_MS,
+        ) {
+            Some((200, body)) => Some(body),
+            Some((429, _)) | None => {
+                trip_store_api_backoff();
+                None
+            }
+            Some(_) => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app_ids;
+        None
+    }
+}
+
+pub(crate) fn resolve_steam_media_batch_with_fetcher<F>(
+    app_ids: &[u32],
+    force_refresh: bool,
+    media_cache_path: &Path,
+    names_cache_path: Option<&Path>,
+    mut fetcher: F,
+) -> HashMap<u32, AppMediaCacheEntry>
+where
+    F: FnMut(&[u32]) -> Option<Vec<u8>>,
+{
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut valid_ids: Vec<u32> = Vec::new();
+    for &id in app_ids {
+        if !is_system_app_id(id) && seen.insert(id) {
+            valid_ids.push(id);
+        }
+    }
+    if valid_ids.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut cache = load_app_media_cache_from_path(media_cache_path);
+
+    let missing_ids: Vec<u32> = if force_refresh {
+        STORE_API_BACKOFF_UNTIL.store(0, Ordering::Relaxed);
+        valid_ids.clone()
+    } else {
+        valid_ids
+            .iter()
+            .copied()
+            .filter(|id| match cache.get(id) {
+                None => true,
+                Some(entry) => {
+                    entry.cover_url.is_none()
+                        && entry.hero_url.is_none()
+                        && entry.header_url.is_none()
+                }
+            })
+            .collect()
+    };
+
+    if !missing_ids.is_empty() {
+        let mut newly_resolved: HashMap<u32, AppMediaCacheEntry> = HashMap::new();
+        let mut cache_dirty = false;
+
+        for chunk in missing_ids.chunks(STORE_BROWSE_BATCH_SIZE) {
+            if is_store_api_in_backoff() {
+                break;
+            }
+            if let Some(bytes) = fetcher(chunk) {
+                let now_ts = current_unix_secs();
+                let parsed = parse_store_browse_response(&bytes, now_ts);
+                for (id, incoming) in parsed {
+                    let merged = if let Some(existing) = cache.get(&id) {
+                        AppMediaCacheEntry {
+                            app_id: id,
+                            name: incoming.name.clone().or_else(|| existing.name.clone()),
+                            cover_url: incoming
+                                .cover_url
+                                .clone()
+                                .or_else(|| existing.cover_url.clone()),
+                            hero_url: incoming
+                                .hero_url
+                                .clone()
+                                .or_else(|| existing.hero_url.clone()),
+                            header_url: incoming
+                                .header_url
+                                .clone()
+                                .or_else(|| existing.header_url.clone()),
+                            updated_at_ts: incoming.updated_at_ts,
+                        }
+                    } else {
+                        incoming
+                    };
+                    newly_resolved.insert(id, merged.clone());
+                    cache.insert(id, merged);
+                    cache_dirty = true;
+                }
+            }
+        }
+
+        if cache_dirty {
+            save_app_media_cache_to_path(media_cache_path, &cache);
+            persist_resolved_names_batch(names_cache_path, &newly_resolved);
+        }
+    }
+
+    let mut result: HashMap<u32, AppMediaCacheEntry> = HashMap::new();
+    for id in valid_ids {
+        if let Some(entry) = cache.get(&id) {
+            result.insert(id, entry.clone());
+        }
+    }
+    result
+}
+
+pub(crate) fn resolve_steam_media_batch_impl(
+    app_ids: &[u32],
+    force_refresh: bool,
+) -> HashMap<u32, AppMediaCacheEntry> {
+    let lock = APP_MEDIA_CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let media_path = get_app_media_cache_path();
+    resolve_steam_media_batch_with_fetcher(
+        app_ids,
+        force_refresh,
+        &media_path,
+        None,
+        fetch_steam_store_browse_chunk,
+    )
+}
+
+pub(crate) fn resolve_single_app_media_url(app_id: u32, kind: &str) -> Option<String> {
+    if is_system_app_id(app_id) {
+        return None;
+    }
+    let resolved = resolve_steam_media_batch_impl(&[app_id], false);
+    let entry = resolved.get(&app_id)?;
+    match kind {
+        "vertical" => entry.cover_url.clone(),
+        "hero" => entry.hero_url.clone(),
+        "horizontal" => entry.header_url.clone(),
+        _ => None,
+    }
 }
 
 pub fn sort_catalog_items(catalog: &mut [GameCatalogItemDto]) {
@@ -281,18 +738,26 @@ fn discover_games_fast_impl(
         }
     }
 
-    // 6. Read name cache once (zero network)
+    // 6. Read name and media caches once (zero network)
     let cache = load_app_names_cache();
+    let media_cache = load_app_media_cache();
 
     // 7. Assemble lightweight DTOs (zero Base64 images, zero recursive save scans)
     let mut catalog: Vec<GameCatalogItemDto> = Vec::with_capacity(all_app_ids.len());
     for app_id in all_app_ids {
+        let media_entry = media_cache.get(&app_id);
         let name = acf_names
             .get(&app_id)
             .cloned()
             .or_else(|| {
                 cache
                     .get(&app_id)
+                    .filter(|n| !is_placeholder_app_name(app_id, n))
+                    .cloned()
+            })
+            .or_else(|| {
+                media_entry
+                    .and_then(|m| m.name.as_ref())
                     .filter(|n| !is_placeholder_app_name(app_id, n))
                     .cloned()
             })
@@ -327,18 +792,30 @@ fn discover_games_fast_impl(
             (0, 0)
         };
 
-        let cover_url = format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_600x900.jpg",
-            app_id
-        );
-        let hero_url = format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_hero.jpg",
-            app_id
-        );
-        let header_url = format!(
-            "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
-            app_id
-        );
+        let cover_url = media_entry
+            .and_then(|m| m.cover_url.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_600x900.jpg",
+                    app_id
+                )
+            });
+        let hero_url = media_entry
+            .and_then(|m| m.hero_url.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_hero.jpg",
+                    app_id
+                )
+            });
+        let header_url = media_entry
+            .and_then(|m| m.header_url.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
+                    app_id
+                )
+            });
 
         catalog.push(GameCatalogItemDto {
             account_id: target_account,
@@ -481,6 +958,9 @@ fn enrich_game_item_impl(
     };
 
     // 2. Official Name stage (only when requested)
+    let media_cache = load_app_media_cache();
+    let media_entry = media_cache.get(&app_id);
+
     let mut resolved_name: Option<String> = None;
     let mut name_resolved = !resolve_name;
     let mut metadata_fallback = false;
@@ -510,6 +990,18 @@ fn enrich_game_item_impl(
                     resolved_name = Some(cached.clone());
                     name_resolved = true;
                 }
+            }
+        }
+
+        // 2b-bis. Local app_media_cache.json
+        if !name_resolved {
+            if let Some(cached_media_name) = media_entry
+                .and_then(|m| m.name.as_deref())
+                .filter(|n| !is_placeholder_app_name(app_id, n))
+            {
+                persist_single_resolved_name(app_id, cached_media_name);
+                resolved_name = Some(cached_media_name.to_string());
+                name_resolved = true;
             }
         }
 
@@ -568,13 +1060,17 @@ fn enrich_game_item_impl(
         }
     }
 
-    // 3. Local appcache/librarycache images (hero only when include_hero == true)
-    let cover_url = find_local_appcache_image(steam_path, app_id, "library_capsule.jpg")
-        .or_else(|| find_local_appcache_image(steam_path, app_id, "library_600x900.jpg"));
+    // 3. Local appcache/librarycache images with app_media_cache fallback (hero only when include_hero == true)
+    let cover_url = find_local_appcache_image(steam_path, app_id, "library_600x900.jpg")
+        .or_else(|| find_local_appcache_image(steam_path, app_id, "library_600x900_2x.jpg"))
+        .or_else(|| find_local_appcache_image(steam_path, app_id, "library_capsule.jpg"))
+        .or_else(|| media_entry.and_then(|m| m.cover_url.clone()));
     let header_url = find_local_appcache_image(steam_path, app_id, "library_header.jpg")
-        .or_else(|| find_local_appcache_image(steam_path, app_id, "header.jpg"));
+        .or_else(|| find_local_appcache_image(steam_path, app_id, "header.jpg"))
+        .or_else(|| media_entry.and_then(|m| m.header_url.clone()));
     let hero_url = if include_hero {
         find_local_appcache_image(steam_path, app_id, "library_hero.jpg")
+            .or_else(|| media_entry.and_then(|m| m.hero_url.clone()))
     } else {
         None
     };
@@ -655,6 +1151,18 @@ pub async fn enrich_game_item(
         saves_loaded: true,
         metadata_fallback: true,
     })
+}
+
+#[tauri::command]
+pub async fn resolve_steam_media_batch(
+    app_ids: Vec<u32>,
+    force_refresh: Option<bool>,
+) -> HashMap<u32, AppMediaCacheEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_steam_media_batch_impl(&app_ids, force_refresh.unwrap_or(false))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -927,6 +1435,196 @@ mod tests {
         assert_eq!(
             official.origin, "official",
             "installed official Steam game with appmanifest_*.acf must remain official"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_store_browse_response_extracts_hashed_assets_and_filters_system_ids() {
+        let payload = br#"{
+            "response": {
+                "store_items": [
+                    {
+                        "appid": 3669870,
+                        "name": "CONTROL Resonant",
+                        "assets": {
+                            "asset_url_format": "steam/apps/3669870/${FILENAME}",
+                            "library_capsule": "a1b2c3d4/library_capsule.jpg",
+                            "library_capsule_2x": "a1b2c3d4/library_capsule_2x.jpg",
+                            "library_hero": "e5f60718/library_hero.jpg",
+                            "library_hero_2x": "e5f60718/library_hero_2x.jpg",
+                            "header": "99887766/header.jpg"
+                        }
+                    },
+                    {
+                        "appid": 1245620,
+                        "name": "ELDEN RING",
+                        "assets": {
+                            "asset_url_format": "steam/apps/1245620/${FILENAME}",
+                            "library_capsule": "library_capsule.jpg",
+                            "library_hero_2x": "library_hero_2x.jpg",
+                            "header": "header.jpg"
+                        }
+                    },
+                    {
+                        "appid": 241100,
+                        "name": "Steam Controller Configs",
+                        "assets": {
+                            "asset_url_format": "steam/apps/241100/${FILENAME}",
+                            "library_capsule_2x": "sys/library_capsule_2x.jpg"
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let parsed = parse_store_browse_response(payload, 1766800000);
+        assert!(
+            !parsed.contains_key(&241100),
+            "system AppID 241100 must be filtered out"
+        );
+        assert_eq!(parsed.len(), 2);
+
+        let control = parsed
+            .get(&3669870)
+            .expect("CONTROL Resonant (3669870) must be parsed");
+        assert_eq!(control.name.as_deref(), Some("CONTROL Resonant"));
+        assert_eq!(
+            control.cover_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/3669870/a1b2c3d4/library_capsule_2x.jpg")
+        );
+        assert_eq!(
+            control.hero_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/3669870/e5f60718/library_hero.jpg")
+        );
+        assert_eq!(
+            control.header_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/3669870/99887766/header.jpg")
+        );
+        assert_eq!(control.updated_at_ts, 1766800000);
+
+        let elden = parsed
+            .get(&1245620)
+            .expect("ELDEN RING (1245620) must be parsed");
+        assert_eq!(
+            elden.cover_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1245620/library_capsule.jpg")
+        );
+        assert_eq!(
+            elden.hero_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1245620/library_hero_2x.jpg")
+        );
+    }
+
+    #[test]
+    fn test_resolve_steam_media_batch_uses_cache_chunks_30_and_syncs_names_cache() {
+        let root = make_temp_test_dir("media_batch");
+        let media_path = root.join("app_media_cache.json");
+        let names_path = root.join("app_names_cache.json");
+
+        // Create 35 valid AppIDs + 1 system AppID (241100) + 1 duplicate
+        let mut req_ids: Vec<u32> = (100001..=100035).collect();
+        req_ids.push(241100);
+        req_ids.push(100001);
+
+        let mut chunk_sizes: Vec<usize> = Vec::new();
+        let make_response_for_chunk = |ids: &[u32], suffix: &str| -> Vec<u8> {
+            let items: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|&id| {
+                    serde_json::json!({
+                        "appid": id,
+                        "name": format!("Game {} {}", id, suffix),
+                        "assets": {
+                            "asset_url_format": format!("steam/apps/{}/${{FILENAME}}", id),
+                            "library_capsule_2x": format!("h{}/library_capsule_2x.jpg", suffix),
+                            "library_hero": format!("h{}/library_hero.jpg", suffix),
+                            "header": format!("h{}/header.jpg", suffix),
+                        }
+                    })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "response": { "store_items": items }
+            }))
+            .unwrap()
+        };
+
+        // 1. Cold fetch: 35 IDs -> 2 chunks (30 + 5), writes media cache & syncs names cache
+        let first = resolve_steam_media_batch_with_fetcher(
+            &req_ids,
+            false,
+            &media_path,
+            Some(&names_path),
+            |chunk| {
+                chunk_sizes.push(chunk.len());
+                Some(make_response_for_chunk(chunk, "v1"))
+            },
+        );
+        assert_eq!(chunk_sizes, vec![30, 5], "must batch in chunks of 30");
+        assert_eq!(first.len(), 35);
+        assert!(!first.contains_key(&241100));
+        assert!(media_path.is_file(), "app_media_cache.json must be persisted");
+        assert!(names_path.is_file(), "app_names_cache.json must be synced");
+
+        let persisted_names: HashMap<u32, String> =
+            serde_json::from_str(&fs::read_to_string(&names_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted_names.get(&100001).map(String::as_str),
+            Some("Game 100001 v1")
+        );
+        assert_eq!(persisted_names.len(), 35);
+
+        // 2. Warm fetch (force_refresh = false): 0 fetcher calls
+        let mut warm_calls = 0usize;
+        let second = resolve_steam_media_batch_with_fetcher(
+            &req_ids,
+            false,
+            &media_path,
+            Some(&names_path),
+            |_chunk| {
+                warm_calls += 1;
+                None
+            },
+        );
+        assert_eq!(warm_calls, 0, "cache hit must perform 0 network fetches");
+        assert_eq!(second.len(), 35);
+        assert_eq!(
+            second.get(&100035).and_then(|e| e.name.as_deref()),
+            Some("Game 100035 v1")
+        );
+
+        // 3. Forced refresh (force_refresh = true): re-queries all valid IDs and updates caches
+        let mut forced_chunks: Vec<usize> = Vec::new();
+        let third = resolve_steam_media_batch_with_fetcher(
+            &[100001, 100035],
+            true,
+            &media_path,
+            Some(&names_path),
+            |chunk| {
+                forced_chunks.push(chunk.len());
+                Some(make_response_for_chunk(chunk, "v2"))
+            },
+        );
+        assert_eq!(forced_chunks, vec![2]);
+        assert_eq!(
+            third.get(&100001).and_then(|e| e.name.as_deref()),
+            Some("Game 100001 v2")
+        );
+        assert!(
+            third
+                .get(&100001)
+                .and_then(|e| e.cover_url.as_deref())
+                .unwrap_or("")
+                .contains("hv2/library_capsule_2x.jpg")
+        );
+
+        let updated_names: HashMap<u32, String> =
+            serde_json::from_str(&fs::read_to_string(&names_path).unwrap()).unwrap();
+        assert_eq!(
+            updated_names.get(&100001).map(String::as_str),
+            Some("Game 100001 v2")
         );
 
         let _ = fs::remove_dir_all(&root);

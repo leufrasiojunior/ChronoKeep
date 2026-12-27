@@ -142,16 +142,16 @@ pub fn extract_rpc_summary(method: &str, req_bytes: &[u8]) -> String {
             }
         }
         RPC_COMMIT_UPLOAD => {
+            let ok = find_field(&fields, 1).and_then(|f| f.as_bool()).unwrap_or(false);
             let fname = find_field(&fields, 4).and_then(|f| f.as_str()).unwrap_or("");
-            let sz = find_field(&fields, 2).and_then(|f| f.as_u64()).unwrap_or(0);
             if !fname.is_empty() {
-                format!(" file='{}' (sz={}B)", fname, sz)
+                format!(" file='{}' ok={}", fname, ok)
             } else {
-                format!(" sz={}B", sz)
+                format!(" ok={}", ok)
             }
         }
         RPC_BEGIN_BATCH => {
-            let build = find_field(&fields, 2).and_then(|f| f.as_u64()).unwrap_or(0);
+            let build = find_field(&fields, 6).and_then(|f| f.as_u64()).unwrap_or(0);
             format!(" build_id={}", build)
         }
         RPC_COMPLETE_BATCH => {
@@ -460,5 +460,32 @@ mod tests {
         w2.write_varint(3, 1);   // eresult = 1
         let bytes2 = w2.into_bytes();
         assert_eq!(extract_rpc_summary(RPC_COMPLETE_BATCH, &bytes2), " batch_id=555 eresult=1");
+    }
+
+    #[test]
+    fn test_extract_rpc_summary_commit_upload_does_not_print_appid_as_size() {
+        let mut w = ProtoWriter::new();
+        w.write_varint(1, 1); // transfer_succeeded = true
+        w.write_varint(2, 3010850); // appid
+        w.write_str(4, "save01.sav"); // filename
+        let bytes = w.into_bytes();
+        let summary = extract_rpc_summary(RPC_COMMIT_UPLOAD, &bytes);
+        assert!(summary.contains("file='save01.sav'"), "got: {}", summary);
+        assert!(summary.contains("ok=true"), "got: {}", summary);
+        assert!(!summary.contains("3010850"), "must not leak appid as size: {}", summary);
+        assert!(!summary.contains("sz="), "must not print sz= from wire commit: {}", summary);
+    }
+
+    #[test]
+    fn test_extract_rpc_summary_begin_batch_reads_build_id_from_field_6() {
+        let mut w = ProtoWriter::new();
+        w.write_varint(1, 3010850); // appid
+        w.write_str(2, "DESKTOP-TEST"); // machine_name
+        w.write_varint(6, 19482711); // app_buildid
+        let bytes = w.into_bytes();
+        assert_eq!(
+            extract_rpc_summary(RPC_BEGIN_BATCH, &bytes),
+            " build_id=19482711"
+        );
     }
 }

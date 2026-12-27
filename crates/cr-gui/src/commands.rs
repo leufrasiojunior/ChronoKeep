@@ -64,7 +64,24 @@ pub fn base64_encode(input: &[u8]) -> String {
 pub fn find_local_appcache_image(steam_path: &Path, app_id: u32, img_name: &str) -> Option<String> {
     let appcache_dir = steam_path.join("appcache").join("librarycache");
     let app_dir = appcache_dir.join(app_id.to_string());
+    let mime = if img_name.ends_with(".png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+
     if app_dir.is_dir() {
+        // 1. Current Steam layout: appcache/librarycache/<app_id>/<img_name>
+        let direct_in_app_dir = app_dir.join(img_name);
+        if direct_in_app_dir.is_file() {
+            if let Ok(bytes) = fs::read(&direct_in_app_dir) {
+                if !bytes.is_empty() {
+                    return Some(format!("data:{};base64,{}", mime, base64_encode(&bytes)));
+                }
+            }
+        }
+
+        // 2. Hash-subfolder Steam layout: appcache/librarycache/<app_id>/<hash>/<img_name>
         if let Ok(entries) = fs::read_dir(&app_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -73,8 +90,11 @@ pub fn find_local_appcache_image(steam_path: &Path, app_id: u32, img_name: &str)
                     if candidate.is_file() {
                         if let Ok(bytes) = fs::read(&candidate) {
                             if !bytes.is_empty() {
-                                let mime = if img_name.ends_with(".png") { "image/png" } else { "image/jpeg" };
-                                return Some(format!("data:{};base64,{}", mime, base64_encode(&bytes)));
+                                return Some(format!(
+                                    "data:{};base64,{}",
+                                    mime,
+                                    base64_encode(&bytes)
+                                ));
                             }
                         }
                     }
@@ -82,16 +102,40 @@ pub fn find_local_appcache_image(steam_path: &Path, app_id: u32, img_name: &str)
             }
         }
     }
+
+    // 3. Legacy Steam layout: appcache/librarycache/<app_id>_<img_name>
     let direct_candidate = appcache_dir.join(format!("{}_{}", app_id, img_name));
     if direct_candidate.is_file() {
         if let Ok(bytes) = fs::read(&direct_candidate) {
             if !bytes.is_empty() {
-                let mime = if img_name.ends_with(".png") { "image/png" } else { "image/jpeg" };
                 return Some(format!("data:{};base64,{}", mime, base64_encode(&bytes)));
             }
         }
     }
     None
+}
+
+pub(crate) fn resolve_local_cover_by_kind(
+    steam_path: &Path,
+    app_id: u32,
+    kind: &str,
+) -> Option<String> {
+    match kind.to_ascii_lowercase().as_str() {
+        "hero" => find_local_appcache_image(steam_path, app_id, "library_hero.jpg")
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_header.jpg"))
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "header.jpg")),
+        "horizontal" => find_local_appcache_image(steam_path, app_id, "library_header.jpg")
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "header.jpg"))
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_hero.jpg")),
+        // Default: "vertical" — strictly 2:3 vertical artwork, NEVER header.jpg/library_header.jpg
+        _ => find_local_appcache_image(steam_path, app_id, "library_600x900.jpg")
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_600x900_2x.jpg"))
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_capsule.jpg"))
+            .or_else(|| {
+                find_local_appcache_image(steam_path, app_id, "library_600x900_brazilian.jpg")
+            })
+            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_600x900_english.jpg")),
+    }
 }
 
 pub fn get_active_steam_account(steam_path: &Path) -> u32 {
@@ -577,12 +621,17 @@ pub fn get_config() -> ConfigDto {
 }
 
 #[tauri::command]
-pub fn set_language(language: String, steam_dir: Option<String>) -> OperationResult {
+pub fn set_language(
+    app: tauri::AppHandle,
+    language: String,
+    steam_dir: Option<String>,
+) -> OperationResult {
     let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
     let s_path = Path::new(&s_dir);
     let s_opt = if s_path.exists() { Some(s_path) } else { None };
     crate::i18n::save_language_pref(&language, s_opt);
     let lang = crate::i18n::Lang::resolve_preference(&language);
+    crate::refresh_tray_menu(&app, lang);
     OperationResult {
         success: true,
         message: if lang.is_pt() {
@@ -1680,10 +1729,10 @@ pub async fn start_google_login(steam_dir: Option<String>) -> Result<OperationRe
             }
         }
 
-        // Invalidar caches em memória para que a descoberta pós-conexão use imediatamente o novo token
+        // Invalidar caches em memória e em disco para que a descoberta pós-conexão use imediatamente o novo token
         cr_common::gdrive::clear_token_cache();
         cr_common::gdrive::clear_folder_cache();
-        crate::cloud_discovery::clear_cloud_discovery_cache();
+        crate::cloud_discovery::clear_cloud_catalog_cache();
 
         // 2. Extrair e manter refresh_token em chronokeep.ini para retrocompatibilidade
         let refresh_token = extract_json_str(&json_resp, "refresh_token");
@@ -1759,10 +1808,10 @@ pub async fn disconnect_google(steam_dir: Option<String>) -> OperationResult {
             }
         }
 
-        // 4. Limpar cache em memória de pastas, token e descoberta em nuvem do Google Drive
+        // 4. Limpar cache em memória e em disco de pastas, token e catálogo em nuvem do Google Drive
         cr_common::gdrive::clear_folder_cache();
         cr_common::gdrive::clear_token_cache();
-        crate::cloud_discovery::clear_cloud_discovery_cache();
+        crate::cloud_discovery::clear_cloud_catalog_cache();
 
         // 5. Reiniciar o daemon se ativo para invalidar qualquer TOKEN_CACHE de processo em memória
         let port = resolve_service_port(&s_dir);
@@ -2540,6 +2589,7 @@ pub async fn check_for_updates() -> crate::updater::UpdateCheckResult {
 
 #[tauri::command]
 pub async fn update_component(
+    app: tauri::AppHandle,
     component: String,
     reopen_steam: Option<bool>,
     steam_was_running: Option<bool>,
@@ -2549,7 +2599,7 @@ pub async fn update_component(
     let lang = crate::i18n::current_lang(Some(&s_path));
     let channel = crate::updater::load_update_channel_pref(Some(&s_path));
     let should_reopen = reopen_steam.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         crate::updater::apply_update(&component, &s_path, channel, steam_was_running, should_reopen, lang)
     })
     .await
@@ -2559,7 +2609,20 @@ pub async fn update_component(
         } else {
             format!("Error in update task: {}", e)
         }
-    })?
+    })??;
+
+    if res.restart_required && res.component_id == "gui" {
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            crate::prepare_clean_exit(&app_clone);
+            app_clone.exit(0);
+            std::thread::sleep(Duration::from_millis(500));
+            std::process::exit(0);
+        });
+    }
+
+    Ok(res)
 }
 
 pub fn load_api_key_from_gui_prefs() -> Option<String> {
@@ -3403,28 +3466,67 @@ fn parse_kv1_achievements_schema(
 }
 
 #[tauri::command]
-pub async fn resolve_game_cover_url(app_id: u32, steam_dir: Option<String>) -> Option<String> {
+pub async fn resolve_game_cover_url(
+    app_id: u32,
+    steam_dir: Option<String>,
+    kind: Option<String>,
+) -> Option<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
         let steam_path = Path::new(&s_dir);
-        if let Some(img) = find_local_appcache_image(steam_path, app_id, "library_capsule.jpg")
-            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_600x900.jpg"))
-            .or_else(|| find_local_appcache_image(steam_path, app_id, "library_header.jpg"))
-            .or_else(|| find_local_appcache_image(steam_path, app_id, "header.jpg")) {
+        let norm_kind = kind.as_deref().unwrap_or("vertical").to_ascii_lowercase();
+
+        if let Some(img) = resolve_local_cover_by_kind(steam_path, app_id, &norm_kind) {
             return Some(img);
+        }
+
+        // Consult app_media_cache.json / IStoreBrowseService/GetItems/v1
+        // For "vertical", this exclusively returns library_capsule_2x / library_capsule (never header.jpg)
+        if let Some(media_url) = crate::games_catalog::resolve_single_app_media_url(app_id, &norm_kind) {
+            return Some(media_url);
+        }
+
+        // Strict vertical 2:3 guarantee (AC-10): never fall back to horizontal header_image from Steam Store API
+        if norm_kind == "vertical" {
+            return None;
         }
 
         if crate::games_catalog::is_store_api_in_backoff() {
             return None;
         }
 
-        let url = format!("https://store.steampowered.com/api/appdetails?appids={}", app_id);
+        let url = format!(
+            "https://store.steampowered.com/api/appdetails?appids={}",
+            app_id
+        );
         match cr_common::http::https_download_url(&url, 3_500) {
             Some((200, bytes)) => {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     if let Some(app_obj) = val.get(&app_id.to_string()) {
                         if let Some(data) = app_obj.get("data") {
-                            if let Some(hdr) = data.get("header_image").and_then(|v| v.as_str()) {
+                            if norm_kind == "hero" {
+                                let candidate = data
+                                    .get("background_raw")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        data.get("background")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.trim().is_empty())
+                                    })
+                                    .or_else(|| {
+                                        data.get("header_image")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.trim().is_empty())
+                                    });
+                                if let Some(u) = candidate {
+                                    return Some(u.to_string());
+                                }
+                            } else if let Some(hdr) = data
+                                .get("header_image")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
                                 return Some(hdr.to_string());
                             }
                         }
@@ -3913,5 +4015,96 @@ pub async fn get_game_achievements(
         unlocked: 0,
         error: Some(e.to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_steam_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chronokeep_cmd_cover_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    // S-8: find_local_appcache_image resolves direct <id>/<img_name>, <id>/<hash>/<img_name>, and legacy <id>_<img_name>
+    #[test]
+    fn test_find_local_appcache_image_direct_subfolder_and_legacy() {
+        let steam = make_temp_steam_dir("s8");
+        let libcache = steam.join("appcache").join("librarycache");
+        fs::create_dir_all(&libcache).unwrap();
+
+        // 1. Direct layout: <id>/<img_name>
+        let app1_dir = libcache.join("2420110");
+        fs::create_dir_all(&app1_dir).unwrap();
+        fs::write(app1_dir.join("library_600x900.jpg"), b"direct-jpg-bytes").unwrap();
+        let res1 = find_local_appcache_image(&steam, 2420110, "library_600x900.jpg")
+            .expect("must find direct <id>/<img_name>");
+        assert!(res1.starts_with("data:image/jpeg;base64,"));
+        assert!(res1.contains(&base64_encode(b"direct-jpg-bytes")));
+
+        // 2. Hash-subfolder layout: <id>/<hash>/<img_name>
+        let app2_sub = libcache.join("4348910").join("ab12cd34");
+        fs::create_dir_all(&app2_sub).unwrap();
+        fs::write(app2_sub.join("library_hero.jpg"), b"hash-sub-hero").unwrap();
+        let res2 = find_local_appcache_image(&steam, 4348910, "library_hero.jpg")
+            .expect("must find <id>/<hash>/<img_name>");
+        assert!(res2.contains(&base64_encode(b"hash-sub-hero")));
+
+        // 3. Legacy layout: <id>_<img_name>
+        fs::write(libcache.join("1245620_header.jpg"), b"legacy-hdr").unwrap();
+        let res3 = find_local_appcache_image(&steam, 1245620, "header.jpg")
+            .expect("must find legacy <id>_<img_name>");
+        assert!(res3.contains(&base64_encode(b"legacy-hdr")));
+
+        let _ = fs::remove_dir_all(&steam);
+    }
+
+    // S-9: resolve_local_cover_by_kind("vertical") never returns horizontal header.jpg or library_hero.jpg
+    #[test]
+    fn test_resolve_local_cover_by_kind_vertical_never_returns_horizontal_header() {
+        let steam = make_temp_steam_dir("s9");
+        let app_dir = steam
+            .join("appcache")
+            .join("librarycache")
+            .join("4348910");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        // Only horizontal header.jpg and library_hero.jpg exist
+        fs::write(app_dir.join("header.jpg"), b"horizontal-header-bytes").unwrap();
+        fs::write(app_dir.join("library_hero.jpg"), b"hero-banner-bytes").unwrap();
+
+        assert!(
+            resolve_local_cover_by_kind(&steam, 4348910, "vertical").is_none(),
+            "vertical kind must NEVER return horizontal header.jpg or library_hero.jpg"
+        );
+
+        let hero = resolve_local_cover_by_kind(&steam, 4348910, "hero")
+            .expect("hero kind must return library_hero.jpg");
+        assert!(hero.contains(&base64_encode(b"hero-banner-bytes")));
+
+        let horiz = resolve_local_cover_by_kind(&steam, 4348910, "horizontal")
+            .expect("horizontal kind must return header.jpg");
+        assert!(horiz.contains(&base64_encode(b"horizontal-header-bytes")));
+
+        // Now add vertical library_600x900.jpg -> vertical must resolve it
+        fs::write(app_dir.join("library_600x900.jpg"), b"vertical-cover-600x900").unwrap();
+        let vert = resolve_local_cover_by_kind(&steam, 4348910, "vertical")
+            .expect("vertical kind must return library_600x900.jpg");
+        assert!(vert.starts_with("data:image/jpeg;base64,"));
+        assert!(vert.contains(&base64_encode(b"vertical-cover-600x900")));
+
+        let _ = fs::remove_dir_all(&steam);
+    }
 }
 

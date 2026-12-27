@@ -732,6 +732,13 @@ pub fn evaluate_updates(
                     snap.version.clone()
                 };
                 (v, "up_to_date".to_string(), m.download_url.clone(), m.filename.clone())
+            } else if !channel.is_beta() && is_beta_version(&latest_ver) {
+                (
+                    snap.version.clone(),
+                    "up_to_date".to_string(),
+                    m.download_url.clone(),
+                    m.filename.clone(),
+                )
             } else if is_remote_newer(&snap.version, &latest_ver) {
                 (
                     snap.version.clone(),
@@ -1051,6 +1058,31 @@ pub(crate) fn guard_component_update(
     })
 }
 
+pub(crate) fn guard_component_update_for_channel(
+    component_id: &str,
+    channel: UpdateChannel,
+    local_installed: bool,
+    local_version: &str,
+    remote_version: &str,
+    lang: Lang,
+) -> Result<(), String> {
+    if !channel.is_beta() && is_beta_version(remote_version) {
+        return Err(if lang.is_pt() {
+            format!(
+                "Atualização bloqueada para '{}': versão pré-release Beta ({}) não permitida no canal Estável.",
+                component_id, remote_version
+            )
+        } else {
+            format!(
+                "Update blocked for '{}': Beta pre-release ({}) is not allowed on the Stable channel.",
+                component_id, remote_version
+            )
+        });
+    }
+
+    guard_component_update(component_id, local_installed, local_version, remote_version, lang)
+}
+
 pub fn apply_update(
     component_id: &str,
     steam_dir: &Path,
@@ -1086,7 +1118,14 @@ pub fn apply_update(
             } else {
                 (false, String::new())
             };
-            guard_component_update("daemon", local_installed, &local_ver, remote_ver, lang)?;
+            guard_component_update_for_channel(
+                "daemon",
+                channel,
+                local_installed,
+                &local_ver,
+                remote_ver,
+                lang,
+            )?;
 
             let (status, bytes) = https_download_url(&comp.download_url, 60_000).ok_or_else(|| {
                 if lang.is_pt() {
@@ -1208,7 +1247,14 @@ pub fn apply_update(
             } else {
                 (false, String::new())
             };
-            guard_component_update("bridge", local_installed, &local_ver, remote_ver, lang)?;
+            guard_component_update_for_channel(
+                "bridge",
+                channel,
+                local_installed,
+                &local_ver,
+                remote_ver,
+                lang,
+            )?;
 
             let (status, bytes) = https_download_url(&comp.download_url, 60_000).ok_or_else(|| {
                 if lang.is_pt() {
@@ -1311,7 +1357,7 @@ pub fn apply_update(
             } else {
                 format!("v{}", env!("CARGO_PKG_VERSION"))
             };
-            guard_component_update("gui", true, &local_ver, remote_ver, lang)?;
+            guard_component_update_for_channel("gui", channel, true, &local_ver, remote_ver, lang)?;
 
             let (status, bytes) = https_download_url(&comp.download_url, 120_000).ok_or_else(|| {
                 if lang.is_pt() {
@@ -1405,12 +1451,6 @@ pub fn apply_update(
                         format!("Failed to launch update script: {}", e)
                     });
                 }
-
-                // Encerra processo atual após 300ms para liberar o executável para substituição
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    std::process::exit(0);
-                });
             }
 
             Ok(UpdateApplyResult {
@@ -1964,5 +2004,75 @@ mod tests {
         assert!(res_wait_pt.message.contains("Estável"));
         assert!(res_wait_en.message.contains("Stable"));
         assert_ne!(res_wait_pt.message, res_wait_en.message);
+    }
+
+    #[test]
+    fn s27_stable_channel_defensively_blocks_beta_version_in_manifest_and_apply() {
+        let contaminated_stable = make_uniform_manifest("v1.1.0-beta.2", Some("beta"), "h110b2");
+        let clean_stable = make_uniform_manifest("v1.0.5", Some("stable"), "h105");
+        let local_105 = make_local_snapshot("v1.0.5", "h105");
+
+        // Stable channel must NEVER offer v1.1.0-beta.2 over v1.0.5 even if main/versions.json is contaminated
+        let res_stable = evaluate_updates(
+            UpdateChannel::Stable,
+            &contaminated_stable,
+            None,
+            &local_105,
+            Lang::PtBr,
+        );
+        assert!(res_stable.success);
+        assert_eq!(res_stable.channel, "stable");
+        assert!(!res_stable.has_updates);
+        assert!(!res_stable.has_beta_updates);
+        assert!(res_stable.components.iter().all(|c| c.status == "up_to_date"));
+
+        // apply_update channel guard must also block pre-releases on Stable (installed or not)
+        for installed in [true, false] {
+            let err_pt = guard_component_update_for_channel(
+                "daemon",
+                UpdateChannel::Stable,
+                installed,
+                "v1.0.5",
+                "v1.1.0-beta.2",
+                Lang::PtBr,
+            )
+            .expect_err("Stable channel must reject beta pre-release apply (pt-BR)");
+            let err_en = guard_component_update_for_channel(
+                "daemon",
+                UpdateChannel::Stable,
+                installed,
+                "v1.0.5",
+                "v1.1.0-beta.2",
+                Lang::EnUs,
+            )
+            .expect_err("Stable channel must reject beta pre-release apply (en-US)");
+            assert!(err_pt.contains("Estável"), "pt msg: {}", err_pt);
+            assert!(err_en.contains("Stable"), "en msg: {}", err_en);
+            assert_ne!(err_pt, err_en);
+        }
+
+        // Beta channel accepts v1.1.0-beta.2 over v1.0.5 normally
+        let res_beta = evaluate_updates(
+            UpdateChannel::Beta,
+            &clean_stable,
+            Some(&contaminated_stable),
+            &local_105,
+            Lang::EnUs,
+        );
+        assert!(res_beta.success);
+        assert!(res_beta.has_updates);
+        assert!(res_beta.has_beta_updates);
+        assert!(res_beta.components.iter().all(|c| {
+            c.status == "update_available" && c.latest_version == "v1.1.0-beta.2"
+        }));
+        assert!(guard_component_update_for_channel(
+            "daemon",
+            UpdateChannel::Beta,
+            true,
+            "v1.0.5",
+            "v1.1.0-beta.2",
+            Lang::EnUs,
+        )
+        .is_ok());
     }
 }

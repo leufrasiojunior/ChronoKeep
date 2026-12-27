@@ -1010,17 +1010,26 @@
             <h1 class="page-title" data-i18n="games.title">Jogos</h1>
             <p class="page-subtitle" data-i18n="games.subtitle">Catálogo unificado de jogos gerenciados por ferramentas (Tools) e oficiais da Steam</p>
           </div>
-          <div class="page-actions">
+          <div class="page-actions games-page-actions">
             <div id="games-refresh-indicator" class="games-refresh-pill" style="display: none;" aria-live="polite">
               <span class="fluent-spinner-sm"></span>
               <span id="games-refresh-indicator-text" data-i18n="games.refreshing_status">Atualizando biblioteca...</span>
             </div>
-            <button class="btn btn-secondary" id="btn-refresh-games">
+            <button class="btn btn-secondary" id="btn-refresh-games-metadata" data-i18n-title="games.btn_refresh_metadata_title" title="Recarrega jogos locais, nomes e capas da Steam sem consultar o Google Drive">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span data-i18n="games.btn_refresh_metadata">Atualizar Informações</span>
+            </button>
+            <button class="btn btn-secondary" id="btn-refresh-games" data-i18n-title="games.btn_refresh_cloud_title" title="Re-escaneia jogos locais e backups na nuvem no Google Drive">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polyline points="23 4 23 10 17 10"></polyline>
                 <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
               </svg>
-              <span data-i18n="games.btn_refresh">Atualizar</span>
+              <span data-i18n="games.btn_refresh_cloud">Atualizar Nuvem</span>
             </button>
           </div>
         </div>
@@ -1044,6 +1053,11 @@
               <span data-i18n="games.filter_all">Todos</span>
               <span class="chip-count" id="games-count-all">0</span>
             </button>
+          </div>
+
+          <div class="games-cloud-account-filter-wrap" id="games-cloud-account-filter-wrap" style="display: none;">
+            <label class="games-cloud-account-label" for="games-cloud-account-select" data-i18n="games.cloud_account_filter_label">Conta:</label>
+            <select id="games-cloud-account-select" class="select-input games-cloud-account-select" aria-label="Filtrar conta Steam da nuvem"></select>
           </div>
 
           <div class="games-search-box">
@@ -1484,6 +1498,7 @@
     <div class="fluent-dialog game-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-detail-title">
       <!-- Hero Banner Top -->
       <div class="game-detail-hero" id="detail-hero-banner">
+        <img id="detail-hero-img" class="game-detail-hero-img" alt="" />
         <div class="game-detail-hero-overlay"></div>
         <button class="dialog-close-btn" id="btn-close-detail-modal" title="Fechar">&times;</button>
         <div class="game-detail-hero-content">

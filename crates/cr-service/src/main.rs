@@ -143,7 +143,10 @@ fn main() {
         log_msg(&cfg.log_path, "Google Drive: INATIVO (chronokeep_gdrive.json nao encontrado)");
     }
 
-    let vault = VaultStorage::new(cfg.vault_dir.clone(), exe_dir);
+    let vault = VaultStorage::new(cfg.vault_dir.clone(), exe_dir.clone());
+    if let Some(ref d) = exe_dir {
+        crate::gdrive::register_drain_context(d.clone(), vault.clone());
+    }
     let engine = Arc::new(Mutex::new(RpcEngine::new(vault, actual_port, Some(cfg.log_path.clone()))));
     let log_path = Arc::new(cfg.log_path);
 
