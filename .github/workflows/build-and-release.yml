@@ -59,115 +59,63 @@ jobs:
 
       - name: Determine Target Component, Version and Release Notes
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_CUSTOM_NOTES: ${{ inputs.custom_notes }}
         run: |
-          # 1. Carrega versions.json para consultar versoes existentes
-          $manifestObj = $null
-          if (Test-Path "versions.json") {
-            try { $manifestObj = Get-Content -Raw "versions.json" | ConvertFrom-Json } catch { $manifestObj = $null }
+          $containingBranches = ""
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $null = git fetch origin main 2>$null
+            $null = git fetch origin beta 2>$null
+            $global:LASTEXITCODE = 0
+            $containingBranches = (git branch -r --contains HEAD | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($_ -notlike "*->*") }) -join ","
           }
 
-          # 2. Le versoes de Cargo.toml como fallback
-          $cargoTomlGui = Get-Content "crates/cr-gui/Cargo.toml" -Raw
-          $pkgVerGui = if ($cargoTomlGui -match 'version\s*=\s*"([^"]+)"') { "v$($matches[1])" } else { "v1.0.2" }
-
-          $cargoTomlDaemon = Get-Content "crates/cr-service/Cargo.toml" -Raw
-          $pkgVerDaemon = if ($cargoTomlDaemon -match 'version\s*=\s*"([^"]+)"') { "v$($matches[1])" } else { "v1.0.2" }
-
-          $cargoTomlBridge = Get-Content "crates/cr-bridge-dll/Cargo.toml" -Raw
-          $pkgVerBridge = if ($cargoTomlBridge -match 'version\s*=\s*"([^"]+)"') { "v$($matches[1])" } else { "v1.0.2" }
-
-          # Funcao para auto-incrementar versao SemVer patch
-          function Bump-PatchVersion($v) {
-            $clean = "$v".Trim().TrimStart('v').TrimStart('V')
-            if ($clean -match '^(\d+)\.(\d+)\.(\d+)') {
-              $maj = [int]$matches[1]
-              $min = [int]$matches[2]
-              $pat = [int]$matches[3] + 1
-              return "v$maj.$min.$pat"
-            } elseif ($clean -match '^(\d+)\.(\d+)') {
-              $maj = [int]$matches[1]
-              $min = [int]$matches[2] + 1
-              return "v$maj.$min.0"
-            }
-            return "v1.0.0"
+          $pyArgs = @(
+            "scripts/release_version.py", "resolve",
+            "--event-name", "$env:GITHUB_EVENT_NAME",
+            "--ref", "$env:GITHUB_REF",
+            "--ref-name", "$env:GITHUB_REF_NAME",
+            "--input-component", "$env:INPUT_COMPONENT",
+            "--input-tag", "$env:INPUT_TAG_NAME",
+            "--manifest", "versions.json",
+            "--repo-root", ".",
+            "--github-env", "$env:GITHUB_ENV",
+            "--notes-banner-file", "release_notes_banner.md",
+            "--json"
+          )
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $pyArgs += @("--containing-branches", "$containingBranches")
           }
 
-          # 3. Identifica o componente alvo
-          $inputComp = "${{ inputs.component }}".Trim()
-          $refName = "$env:GITHUB_REF_NAME"
-
-          $comp = "all"
-          if ($refName -like "*-bridge" -or $refName -like "bridge-*") {
-            $comp = "bridge"
-          } elseif ($refName -like "*-daemon" -or $refName -like "daemon-*") {
-            $comp = "daemon"
-          } elseif ($refName -like "*-gui" -or $refName -like "gui-*") {
-            $comp = "gui"
-          } elseif ($refName -like "v*") {
-            $comp = "all"
-          } elseif (![string]::IsNullOrWhiteSpace($inputComp)) {
-            $comp = $inputComp
+          $resolvedJson = & python @pyArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
 
-          # 4. Determina a tag e a versao numerica
-          $inputTag = "${{ inputs.tag_name }}".Trim()
-          $tagName = ""
-          $verNumber = ""
+          $resolved = ($resolvedJson -join "`n") | ConvertFrom-Json
+          $channel = "$($resolved.channel)"
+          $targetBranch = "$($resolved.target_branch)"
+          $isPrerelease = [bool]$resolved.is_prerelease
+          $comp = "$($resolved.component)"
+          $tagName = "$($resolved.release_tag)"
+          $verNumber = "$($resolved.component_version)"
+          $relTitle = "$($resolved.release_title)"
 
-          if (![string]::IsNullOrWhiteSpace($inputTag) -and $inputTag -ne "latest") {
-            # Usuario digitou uma tag customizada manualmente (ex: v2.0.0-bridge, 2.0, bridge-v2.0, etc.)
-            $tagName = $inputTag
-            if ($tagName -match '(v?\d+(\.\d+)+)') {
-              $verNumber = if ($matches[1].StartsWith('v')) { $matches[1] } else { "v$($matches[1])" }
-            } else {
-              $verNumber = $tagName
-            }
-          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
-            # Disparado por push de Git Tag direto no terminal ou no GitHub
-            $tagName = $refName
-            if ($tagName -match '(v?\d+(\.\d+)+)') {
-              $verNumber = if ($matches[1].StartsWith('v')) { $matches[1] } else { "v$($matches[1])" }
-            } else {
-              $verNumber = $tagName
-            }
-          } else {
-            # Auto-incremento automatico! (tag_name deixado em branco)
-            if ($comp -eq "bridge") {
-              $cur = if ($manifestObj -and $manifestObj.components.bridge_dll -and $manifestObj.components.bridge_dll.version) { $manifestObj.components.bridge_dll.version } else { $pkgVerBridge }
-              $verNumber = Bump-PatchVersion $cur
-              $tagName = "$verNumber-bridge"
-            } elseif ($comp -eq "daemon") {
-              $cur = if ($manifestObj -and $manifestObj.components.daemon -and $manifestObj.components.daemon.version) { $manifestObj.components.daemon.version } else { $pkgVerDaemon }
-              $verNumber = Bump-PatchVersion $cur
-              $tagName = "$verNumber-daemon"
-            } elseif ($comp -eq "gui") {
-              $cur = if ($manifestObj -and $manifestObj.components.gui -and $manifestObj.components.gui.version) { $manifestObj.components.gui.version } else { $pkgVerGui }
-              $verNumber = Bump-PatchVersion $cur
-              $tagName = "$verNumber-gui"
-            } else {
-              $cur = if ($manifestObj -and $manifestObj.release_version -and $manifestObj.release_version -like "v*") { $manifestObj.release_version } else { $pkgVerGui }
-              $verNumber = Bump-PatchVersion $cur
-              $tagName = "$verNumber"
-            }
+          $bannerText = ""
+          if (Test-Path "release_notes_banner.md") {
+            $bannerText = (Get-Content -Raw -Encoding UTF8 "release_notes_banner.md").Trim()
           }
 
-          # 5. Define titulo amigavel da Release
-          $relTitle = ""
-          if ($comp -eq "bridge") {
-            $relTitle = "ChronoKeep DLL $verNumber"
-          } elseif ($comp -eq "daemon") {
-            $relTitle = "ChronoKeep Daemon $verNumber"
-          } elseif ($comp -eq "gui") {
-            $relTitle = "ChronoKeep GUI $verNumber"
-          } else {
-            $relTitle = "ChronoKeep $verNumber"
+          $customNotesInput = "$env:INPUT_CUSTOM_NOTES".Trim()
+          $notesSections = @()
+          if (![string]::IsNullOrWhiteSpace($bannerText)) {
+            $notesSections += $bannerText
           }
-
-          # 6. Gera notas descritivas e changelog detalhado para a Release
-          $customNotesInput = "${{ inputs.custom_notes }}".Trim()
-          $notesHeader = ""
           if (![string]::IsNullOrWhiteSpace($customNotesInput)) {
-            $notesHeader = "$customNotesInput`n`n"
+            $notesSections += $customNotesInput
           }
 
           $compDesc = switch ($comp) {
@@ -176,6 +124,8 @@ jobs:
             "gui"    { "ChronoKeep GUI (Painel de Controle Fluent Win11)" }
             default  { "Pacote Completo ChronoKeep (Painel + Serviço Daemon + Bridge DLL)" }
           }
+
+          $channelLabel = if ($isPrerelease) { "Beta (Pré-lançamento)" } else { "Estável" }
 
           # Busca a tag anterior para listar os commits recentes
           $prevTag = git describe --tags --abbrev=0 "HEAD^" 2>$null
@@ -196,8 +146,11 @@ jobs:
             $commitsList = "- Atualizações e melhorias de estabilidade."
           }
 
+          $notesPrefix = if ($notesSections.Count -gt 0) { ($notesSections -join "`n`n") + "`n`n" } else { "" }
+
           $releaseNotesLines = @(
-            "$notesHeader### 📦 $compDesc",
+            "${notesPrefix}### 📦 $compDesc",
+            "- **Canal:** $channelLabel",
             "- **Versão:** $verNumber",
             "- **Tag:** $tagName",
             "",
@@ -207,16 +160,13 @@ jobs:
           ($releaseNotesLines -join "`n") | Set-Content -Path "release_notes.md" -Encoding UTF8
 
           Write-Host "========================================="
+          Write-Host "Canal Release  : $channel (Pre-release: $isPrerelease)"
+          Write-Host "Branch Alvo    : $targetBranch"
           Write-Host "Componente Alvo: $comp"
           Write-Host "Tag de Release : $tagName"
           Write-Host "Versao SemVer  : $verNumber"
           Write-Host "Titulo Release : $relTitle"
           Write-Host "========================================="
-
-          "TARGET_COMPONENT=$comp" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_TAG=$tagName" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "COMPONENT_VER=$verNumber" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_TITLE=$relTitle" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Synchronize Package Manifest Versions
         shell: pwsh
@@ -361,11 +311,13 @@ jobs:
           if ($null -eq $manifestObj) {
             $manifestObj = [PSCustomObject]@{
               release_version = $verTag
+              channel = "$env:RELEASE_CHANNEL"
               published_at = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
               components = [PSCustomObject]@{}
             }
           } else {
             $manifestObj.release_version = $verTag
+            $manifestObj | Add-Member -NotePropertyName "channel" -NotePropertyValue "$env:RELEASE_CHANNEL" -Force
             $manifestObj.published_at = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
             if ($null -eq $manifestObj.components) {
               $manifestObj | Add-Member -NotePropertyName "components" -NotePropertyValue ([PSCustomObject]@{}) -Force
@@ -455,6 +407,12 @@ jobs:
         run: |
           $tagName = $env:RELEASE_TAG
           $relTitle = $env:RELEASE_TITLE
+          $prereleaseArgs = @()
+          $createArgs = @("--target", "$env:GITHUB_SHA")
+          if ($env:IS_PRERELEASE -eq "true") {
+            $prereleaseArgs += "--prerelease"
+            $createArgs += "--latest=false"
+          }
 
           $files = @(Get-ChildItem -Path release-artifacts/* | ForEach-Object { $_.FullName })
           if (Test-Path "ChronoKeep-Windows-x64.zip") {
@@ -464,18 +422,23 @@ jobs:
           $null = gh release view $tagName 2>$null
           if ($LASTEXITCODE -ne 0) {
             if (Test-Path "release_notes.md") {
-              gh release create $tagName --title "$relTitle" -F release_notes.md --generate-notes
+              gh release create $tagName --title "$relTitle" @prereleaseArgs @createArgs -F release_notes.md --generate-notes
             } else {
-              gh release create $tagName --title "$relTitle" --generate-notes
+              gh release create $tagName --title "$relTitle" @prereleaseArgs @createArgs --generate-notes
             }
           } else {
             if (Test-Path "release_notes.md") {
-              gh release edit $tagName --title "$relTitle" -F release_notes.md
+              gh release edit $tagName --title "$relTitle" @prereleaseArgs -F release_notes.md
+            } else {
+              gh release edit $tagName --title "$relTitle" @prereleaseArgs
             }
           }
 
           if (Test-Path "release_notes.md") {
             Remove-Item -Force "release_notes.md"
+          }
+          if (Test-Path "release_notes_banner.md") {
+            Remove-Item -Force "release_notes_banner.md"
           }
 
           foreach ($f in $files) {
@@ -494,10 +457,9 @@ jobs:
             $manifestContent = Get-Content -Raw versions.json
             git remote set-url origin "https://x-access-token:$($env:GITHUB_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git"
             
-            $targetBranch = if ($env:GITHUB_REF -like "refs/heads/*") {
-              $env:GITHUB_REF.Replace("refs/heads/", "")
-            } else {
-              "main"
+            $targetBranch = "$env:TARGET_BRANCH".Trim()
+            if ($targetBranch -ne "main" -and $targetBranch -ne "beta") {
+              throw "TARGET_BRANCH invalido: '$targetBranch'. Esperado 'main' ou 'beta'."
             }
             
             git reset --hard HEAD

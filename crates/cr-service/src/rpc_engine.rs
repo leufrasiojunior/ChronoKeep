@@ -48,6 +48,49 @@ pub fn is_system_app_id(app_id: u32) -> bool {
     matches!(app_id, 0 | 7 | 760 | 241100 | 241300)
 }
 
+#[derive(Debug, Clone)]
+pub struct RpcDispatchResult {
+    pub eresult: i32,
+    pub resp_bytes: Vec<u8>,
+    pub effective_account_id: u32,
+    pub log_detail_override: Option<String>,
+}
+
+fn handle_unresolved_account_rpc(
+    method: &str,
+    fields: &[ProtoField<'_>],
+) -> Option<(i32, Vec<u8>)> {
+    match method {
+        RPC_GET_CHANGELIST => {
+            let synced_cn = find_field(fields, 2).and_then(|f| f.as_u64()).unwrap_or(0);
+            let machine_name =
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "CHRONOKEEP-PC".to_string());
+            Some((
+                ERESULT_OK,
+                build_changelist_response(synced_cn, true, &[], &machine_name, 0),
+            ))
+        }
+        RPC_QUOTA_USAGE => Some((
+            ERESULT_OK,
+            build_quota_response(0, 0, 10_000, 1024 * 1024 * 1024),
+        )),
+        RPC_LAUNCH_INTENT => Some((ERESULT_OK, build_launch_intent_response())),
+        RPC_SUSPEND_SESSION
+        | RPC_RESUME_SESSION
+        | RPC_EXIT_SYNC
+        | RPC_CONFLICT
+        | RPC_TRANSFER_REPORT
+        | RPC_SYNC_STATS => Some((ERESULT_OK, Vec::new())),
+        RPC_COMMIT_UPLOAD => Some((ERESULT_OK, build_commit_upload_response(false))),
+        RPC_BEGIN_BATCH
+        | RPC_BEGIN_UPLOAD
+        | RPC_COMPLETE_BATCH
+        | RPC_DELETE_FILE
+        | RPC_FILE_DOWNLOAD => Some((ERESULT_FAIL, Vec::new())),
+        _ => None,
+    }
+}
+
 /// Dispatches an incoming RPC without holding `engine.lock()` across Google Drive network I/O.
 pub fn dispatch_rpc(
     engine: &Arc<Mutex<RpcEngine>>,
@@ -55,7 +98,7 @@ pub fn dispatch_rpc(
     app_id: u32,
     req_account_id: u32,
     req_bytes: &[u8],
-) -> Option<(i32, Vec<u8>)> {
+) -> Option<RpcDispatchResult> {
     let fields = parse_message(req_bytes);
     let resolved_app_id = if app_id != 0 {
         app_id
@@ -71,13 +114,42 @@ pub fn dispatch_rpc(
         if !guard.namespace_apps.is_empty() && !guard.namespace_apps.contains(&resolved_app_id) {
             return None;
         }
-        let acct = guard.resolve_and_remember_account(req_account_id);
+        let acct = guard.resolve_account_for_request(req_account_id);
         let sd = guard.effective_steam_dir();
         (acct, guard.vault.clone(), guard.log_path.clone(), sd)
     };
 
+    if account_id == 0 {
+        return handle_unresolved_account_rpc(method, &fields).map(|(eresult, resp_bytes)| {
+            let log_detail_override = if method == RPC_COMMIT_UPLOAD {
+                let raw_filename = find_field(&fields, 4).and_then(|f| f.as_str()).unwrap_or("");
+                let (_, clean_name) = split_root_token(raw_filename);
+                if !clean_name.is_empty() {
+                    Some(format!(" file='{}' (committed=false)", clean_name))
+                } else {
+                    Some(" (committed=false)".to_string())
+                }
+            } else {
+                None
+            };
+            RpcDispatchResult {
+                eresult,
+                resp_bytes,
+                effective_account_id: 0,
+                log_detail_override,
+            }
+        });
+    }
+
+    let wrap = |(eresult, resp_bytes): (i32, Vec<u8>)| RpcDispatchResult {
+        eresult,
+        resp_bytes,
+        effective_account_id: account_id,
+        log_detail_override: None,
+    };
+
     match method {
-        RPC_GET_CHANGELIST => Some(handle_get_changelist_unlocked(
+        RPC_GET_CHANGELIST => Some(wrap(handle_get_changelist_unlocked(
             engine,
             account_id,
             resolved_app_id,
@@ -85,8 +157,8 @@ pub fn dispatch_rpc(
             vault,
             steam_dir,
             log_path,
-        )),
-        RPC_BEGIN_BATCH => Some(handle_begin_batch_unlocked(
+        ))),
+        RPC_BEGIN_BATCH => Some(wrap(handle_begin_batch_unlocked(
             engine,
             account_id,
             resolved_app_id,
@@ -94,8 +166,25 @@ pub fn dispatch_rpc(
             vault,
             steam_dir,
             log_path,
-        )),
-        RPC_COMMIT_UPLOAD => Some(handle_commit_upload_unlocked(
+        ))),
+        RPC_COMMIT_UPLOAD => {
+            let ((eresult, resp_bytes), log_detail) = handle_commit_upload_unlocked(
+                engine,
+                account_id,
+                resolved_app_id,
+                &fields,
+                vault,
+                steam_dir,
+                log_path,
+            );
+            Some(RpcDispatchResult {
+                eresult,
+                resp_bytes,
+                effective_account_id: account_id,
+                log_detail_override: Some(log_detail),
+            })
+        }
+        RPC_DELETE_FILE => Some(wrap(handle_delete_file_unlocked(
             engine,
             account_id,
             resolved_app_id,
@@ -103,8 +192,8 @@ pub fn dispatch_rpc(
             vault,
             steam_dir,
             log_path,
-        )),
-        RPC_DELETE_FILE => Some(handle_delete_file_unlocked(
+        ))),
+        RPC_COMPLETE_BATCH => Some(wrap(handle_complete_batch_unlocked(
             engine,
             account_id,
             resolved_app_id,
@@ -112,35 +201,31 @@ pub fn dispatch_rpc(
             vault,
             steam_dir,
             log_path,
-        )),
-        RPC_COMPLETE_BATCH => Some(handle_complete_batch_unlocked(
-            engine,
-            account_id,
-            resolved_app_id,
-            &fields,
-            vault,
-            steam_dir,
-            log_path,
-        )),
+        ))),
         RPC_SUSPEND_SESSION | RPC_EXIT_SYNC => {
             notify_exit_sync(engine, account_id, resolved_app_id, false);
-            Some((ERESULT_OK, Vec::new()))
+            Some(wrap((ERESULT_OK, Vec::new())))
         }
-        RPC_LAUNCH_INTENT => Some((ERESULT_OK, build_launch_intent_response())),
-        RPC_RESUME_SESSION => Some((ERESULT_OK, Vec::new())),
+        RPC_LAUNCH_INTENT => Some(wrap((ERESULT_OK, build_launch_intent_response()))),
+        RPC_RESUME_SESSION => Some(wrap((ERESULT_OK, Vec::new()))),
         RPC_QUOTA_USAGE => {
             let guard = engine.lock().ok()?;
-            Some(guard.on_quota_usage(account_id, resolved_app_id))
+            Some(wrap(guard.on_quota_usage(account_id, resolved_app_id)))
         }
         RPC_BEGIN_UPLOAD => {
             let mut guard = engine.lock().ok()?;
-            Some(guard.on_begin_upload(account_id, resolved_app_id, &fields))
+            Some(wrap(guard.on_begin_upload(account_id, resolved_app_id, &fields)))
         }
         RPC_FILE_DOWNLOAD => {
             let mut guard = engine.lock().ok()?;
-            Some(guard.on_file_download(account_id, resolved_app_id, &fields, req_bytes))
+            Some(wrap(guard.on_file_download(
+                account_id,
+                resolved_app_id,
+                &fields,
+                req_bytes,
+            )))
         }
-        RPC_CONFLICT | RPC_TRANSFER_REPORT | RPC_SYNC_STATS => Some((ERESULT_OK, Vec::new())),
+        RPC_CONFLICT | RPC_TRANSFER_REPORT | RPC_SYNC_STATS => Some(wrap((ERESULT_OK, Vec::new()))),
         _ => None,
     }
 }
@@ -155,11 +240,10 @@ pub fn retrieve_download_blob_with_cloud(
 ) -> Option<Vec<u8>> {
     let (acct, staged_opt, expected_rec, vault, steam_dir, log_path) = {
         let guard = engine.lock().ok()?;
-        let acct = if account_id != 0 {
-            account_id
-        } else {
-            guard.account_id.max(1)
-        };
+        let acct = guard.resolve_account_readonly(account_id);
+        if acct == 0 {
+            return None;
+        }
         let staged_opt = guard
             .staged_uploads
             .get(&(acct, app_id, clean_filename.to_string()))
@@ -276,11 +360,7 @@ pub fn notify_exit_sync(
             if !guard.namespace_apps.is_empty() && !guard.namespace_apps.contains(&app_id) {
                 return;
             }
-            let acct = if req_account_id != 0 {
-                req_account_id
-            } else {
-                guard.account_id
-            };
+            let acct = guard.resolve_account_readonly(req_account_id);
             if acct == 0 {
                 return;
             }
@@ -344,10 +424,18 @@ pub fn notify_exit_sync(
                     log_path,
                     Duration::from_secs(30),
                 );
-                if let BatchUploadOutcome::Succeeded(final_m) = outcome {
-                    if let Ok(mut guard) = eng.lock() {
-                        guard.cloud_manifests.insert((account_id, app_id), final_m);
+                match outcome {
+                    BatchUploadOutcome::Succeeded(final_m) => {
+                        if let Ok(mut guard) = eng.lock() {
+                            guard.cloud_manifests.insert((account_id, app_id), final_m);
+                        }
                     }
+                    BatchUploadOutcome::PendingManifest(_) => {
+                        if let Ok(mut guard) = eng.lock() {
+                            guard.full_manifest_sent.insert((account_id, app_id));
+                        }
+                    }
+                    BatchUploadOutcome::StillInProgress | BatchUploadOutcome::Failed => {}
                 }
                 return;
             }
@@ -423,18 +511,24 @@ fn handle_begin_batch_unlocked(
     steam_dir: Option<PathBuf>,
     log_path: Option<PathBuf>,
 ) -> (i32, Vec<u8>) {
-    let _ = crate::gdrive::wait_for_app_upload(account_id, app_id, Duration::from_secs(5));
+    let upload_finished =
+        crate::gdrive::wait_for_app_upload(account_id, app_id, Duration::from_secs(3));
 
-    let cloud_fetch = steam_dir.as_ref().map(|sd| {
-        crate::gdrive::fetch_cloud_manifest_bounded(
-            sd,
-            account_id,
-            app_id,
-            &vault,
-            log_path.as_ref(),
-            Duration::from_secs(5),
-        )
-    });
+    let cloud_fetch =
+        if upload_finished && !crate::gdrive::has_active_upload_for_app(account_id, app_id) {
+            steam_dir.as_ref().map(|sd| {
+                crate::gdrive::fetch_cloud_manifest_bounded(
+                    sd,
+                    account_id,
+                    app_id,
+                    &vault,
+                    log_path.as_ref(),
+                    Duration::from_secs(5),
+                )
+            })
+        } else {
+            Some(CloudManifestFetch::Inconclusive)
+        };
 
     let Ok(mut guard) = engine.lock() else {
         return (ERESULT_FAIL, Vec::new());
@@ -450,24 +544,35 @@ fn handle_commit_upload_unlocked(
     vault: VaultStorage,
     steam_dir: Option<PathBuf>,
     log_path: Option<PathBuf>,
-) -> (i32, Vec<u8>) {
+) -> ((i32, Vec<u8>), String) {
     let standalone = {
         let Ok(mut guard) = engine.lock() else {
-            return (ERESULT_OK, build_commit_upload_response(false));
+            return (
+                (ERESULT_OK, build_commit_upload_response(false)),
+                " (committed=false)".to_string(),
+            );
         };
         match guard.stage_or_commit_upload_inner(account_id, app_id, fields) {
-            CommitInnerAction::Done(resp) => return resp,
+            CommitInnerAction::Done { resp, log_detail } => return (resp, log_detail),
             CommitInnerAction::StandaloneUpload {
                 clean_name,
                 bytes,
                 base_cn,
                 assigned_cn,
                 app_build_id,
-            } => (clean_name, bytes, base_cn, assigned_cn, app_build_id),
+                log_detail,
+            } => (
+                clean_name,
+                bytes,
+                base_cn,
+                assigned_cn,
+                app_build_id,
+                log_detail,
+            ),
         }
     };
 
-    let (clean_name, bytes, base_cn, assigned_cn, app_build_id) = standalone;
+    let (clean_name, bytes, base_cn, assigned_cn, app_build_id, log_detail) = standalone;
     if let Some(sd) = steam_dir {
         if crate::gdrive::is_gdrive_configured(&sd) {
             let outcome = crate::gdrive::execute_batch_upload_bounded(
@@ -477,7 +582,7 @@ fn handle_commit_upload_unlocked(
                 base_cn,
                 assigned_cn,
                 app_build_id,
-                vec![(clean_name, bytes)],
+                vec![(clean_name.clone(), bytes)],
                 Vec::new(),
                 vault,
                 log_path,
@@ -489,12 +594,21 @@ fn handle_commit_upload_unlocked(
                         guard.cloud_manifests.insert((account_id, app_id), final_m);
                         guard.full_manifest_sent.insert((account_id, app_id));
                     }
-                    (ERESULT_OK, build_commit_upload_response(true))
+                    ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
+                }
+                BatchUploadOutcome::PendingManifest(_) => {
+                    if let Ok(mut guard) = engine.lock() {
+                        guard.full_manifest_sent.insert((account_id, app_id));
+                    }
+                    ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
                 }
                 BatchUploadOutcome::StillInProgress => {
-                    (ERESULT_OK, build_commit_upload_response(true))
+                    ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
                 }
-                BatchUploadOutcome::Failed => (ERESULT_OK, build_commit_upload_response(false)),
+                BatchUploadOutcome::Failed => (
+                    (ERESULT_OK, build_commit_upload_response(false)),
+                    format!(" file='{}' (committed=false)", clean_name),
+                ),
             };
         }
     }
@@ -505,7 +619,7 @@ fn handle_commit_upload_unlocked(
     if let Ok(mut guard) = engine.lock() {
         guard.full_manifest_sent.insert((account_id, app_id));
     }
-    (ERESULT_OK, build_commit_upload_response(true))
+    ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
 }
 
 fn handle_delete_file_unlocked(
@@ -540,13 +654,19 @@ fn handle_delete_file_unlocked(
                     log_path,
                     Duration::from_secs(11),
                 );
-                if let BatchUploadOutcome::Failed = outcome {
-                    return (ERESULT_FAIL, Vec::new());
-                }
-                if let BatchUploadOutcome::Succeeded(final_m) = outcome {
-                    if let Ok(mut guard) = engine.lock() {
-                        guard.cloud_manifests.insert((account_id, app_id), final_m);
+                match outcome {
+                    BatchUploadOutcome::Failed => return (ERESULT_FAIL, Vec::new()),
+                    BatchUploadOutcome::Succeeded(final_m) => {
+                        if let Ok(mut guard) = engine.lock() {
+                            guard.cloud_manifests.insert((account_id, app_id), final_m);
+                        }
                     }
+                    BatchUploadOutcome::PendingManifest(_) => {
+                        if let Ok(mut guard) = engine.lock() {
+                            guard.full_manifest_sent.insert((account_id, app_id));
+                        }
+                    }
+                    BatchUploadOutcome::StillInProgress => {}
                 }
                 return (ERESULT_OK, Vec::new());
             }
@@ -632,7 +752,7 @@ fn handle_complete_batch_unlocked(
         committed_vec,
         deleted_vec,
         vault,
-        log_path,
+        log_path.clone(),
         Duration::from_secs(11),
     );
 
@@ -644,6 +764,21 @@ fn handle_complete_batch_unlocked(
                     .insert((account_id, app_id), final_manifest);
                 guard.full_manifest_sent.insert((account_id, app_id));
                 guard.synced_apps_from_cloud.insert((account_id, app_id));
+            }
+            (ERESULT_OK, Vec::new())
+        }
+        BatchUploadOutcome::PendingManifest(final_manifest) => {
+            if let Ok(mut guard) = engine.lock() {
+                guard.full_manifest_sent.insert((account_id, app_id));
+            }
+            if let Some(ref lp) = log_path {
+                crate::lifecycle::log_debug(
+                    lp,
+                    &format!(
+                        "[CompleteBatch] Saves sincronizados com manifest.tsv pendente para app={} acct={} CN={}",
+                        app_id, account_id, final_manifest.change_number
+                    ),
+                );
             }
             (ERESULT_OK, Vec::new())
         }
@@ -664,13 +799,17 @@ fn handle_complete_batch_unlocked(
 }
 
 enum CommitInnerAction {
-    Done((i32, Vec<u8>)),
+    Done {
+        resp: (i32, Vec<u8>),
+        log_detail: String,
+    },
     StandaloneUpload {
         clean_name: String,
         bytes: Vec<u8>,
         base_cn: u64,
         assigned_cn: u64,
         app_build_id: u64,
+        log_detail: String,
     },
 }
 
@@ -699,17 +838,38 @@ impl RpcEngine {
         })
     }
 
-    pub fn resolve_and_remember_account(&mut self, req_account_id: u32) -> u32 {
-        if req_account_id != 0 && self.account_id == 0 {
-            self.account_id = req_account_id;
-        }
+    pub fn resolve_account_for_request(&mut self, req_account_id: u32) -> u32 {
         if req_account_id != 0 {
-            req_account_id
-        } else if self.account_id != 0 {
-            self.account_id
-        } else {
-            1
+            self.account_id = req_account_id;
+            return req_account_id;
         }
+        if self.account_id != 0 {
+            return self.account_id;
+        }
+        let real = self.vault.discover_real_accounts();
+        if real.len() == 1 {
+            return real[0];
+        }
+        0
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_and_remember_account(&mut self, req_account_id: u32) -> u32 {
+        self.resolve_account_for_request(req_account_id)
+    }
+
+    fn resolve_account_readonly(&self, req_account_id: u32) -> u32 {
+        if req_account_id != 0 {
+            return req_account_id;
+        }
+        if self.account_id != 0 {
+            return self.account_id;
+        }
+        let real = self.vault.discover_real_accounts();
+        if real.len() == 1 {
+            return real[0];
+        }
+        0
     }
 
     pub fn update_session(
@@ -741,11 +901,10 @@ impl RpcEngine {
         clean_filename: String,
         bytes: Vec<u8>,
     ) {
-        let acct = if account_id != 0 {
-            account_id
-        } else {
-            self.account_id
-        };
+        let acct = self.resolve_account_for_request(account_id);
+        if acct == 0 {
+            return;
+        }
         let entry = self
             .staged_uploads
             .entry((acct, app_id, clean_filename))
@@ -854,11 +1013,10 @@ impl RpcEngine {
         app_id: u32,
         clean_filename: &str,
     ) -> Option<Vec<u8>> {
-        let acct = if account_id != 0 {
-            account_id
-        } else {
-            self.account_id.max(1)
-        };
+        let acct = self.resolve_account_readonly(account_id);
+        if acct == 0 {
+            return None;
+        }
         if let Some(staged) = self
             .staged_uploads
             .get(&(acct, app_id, clean_filename.to_string()))
@@ -910,7 +1068,10 @@ impl RpcEngine {
         if !self.namespace_apps.is_empty() && !self.namespace_apps.contains(&resolved_app_id) {
             return None;
         }
-        let account_id = self.resolve_and_remember_account(req_account_id);
+        let account_id = self.resolve_account_for_request(req_account_id);
+        if account_id == 0 {
+            return handle_unresolved_account_rpc(method, &fields);
+        }
 
         match method {
             RPC_GET_CHANGELIST => Some(self.finish_get_changelist(
@@ -932,7 +1093,7 @@ impl RpcEngine {
                 resolved_app_id,
                 &fields,
             ) {
-                CommitInnerAction::Done(resp) => Some(resp),
+                CommitInnerAction::Done { resp, .. } => Some(resp),
                 CommitInnerAction::StandaloneUpload { assigned_cn, .. } => {
                     let mut m = self.vault.load_and_reconcile_manifest(account_id, resolved_app_id);
                     m.change_number = assigned_cn;
@@ -1244,17 +1405,29 @@ impl RpcEngine {
         let raw_filename = find_field(fields, 4).and_then(|f| f.as_str()).unwrap_or("");
         let (tok_from_commit, clean_name) = split_root_token(raw_filename);
 
+        let rejected_detail = if !clean_name.is_empty() {
+            format!(" file='{}' (committed=false)", clean_name)
+        } else {
+            " (committed=false)".to_string()
+        };
+
         if !transfer_succeeded || clean_name.is_empty() {
             self.staged_uploads
                 .remove(&(account_id, app_id, clean_name));
-            return CommitInnerAction::Done((ERESULT_OK, build_commit_upload_response(false)));
+            return CommitInnerAction::Done {
+                resp: (ERESULT_OK, build_commit_upload_response(false)),
+                log_detail: rejected_detail,
+            };
         }
 
         let Some(staged) = self
             .staged_uploads
             .remove(&(account_id, app_id, clean_name.clone()))
         else {
-            return CommitInnerAction::Done((ERESULT_OK, build_commit_upload_response(false)));
+            return CommitInnerAction::Done {
+                resp: (ERESULT_OK, build_commit_upload_response(false)),
+                log_detail: rejected_detail,
+            };
         };
 
         // NUNCA usar unwrap_or_default(): se o PUT /upload falhou ou truncou, rejeita o commit!
@@ -1268,15 +1441,23 @@ impl RpcEngine {
                     ),
                 );
             }
-            return CommitInnerAction::Done((ERESULT_OK, build_commit_upload_response(false)));
+            return CommitInnerAction::Done {
+                resp: (ERESULT_OK, build_commit_upload_response(false)),
+                log_detail: rejected_detail,
+            };
         };
 
         let Ok(sha1) = self
             .vault
             .write_save_file(account_id, app_id, &clean_name, &bytes)
         else {
-            return CommitInnerAction::Done((ERESULT_OK, build_commit_upload_response(false)));
+            return CommitInnerAction::Done {
+                resp: (ERESULT_OK, build_commit_upload_response(false)),
+                log_detail: rejected_detail,
+            };
         };
+
+        let log_detail = format!(" file='{}' (sz={}B)", clean_name, bytes.len());
 
         let mut manifest = self.vault.load_and_reconcile_manifest(account_id, app_id);
         let effective_token = if !staged.root_token.is_empty() {
@@ -1322,7 +1503,10 @@ impl RpcEngine {
             let _ = self.vault.save_manifest(account_id, app_id, &manifest);
             batch.deleted_files.remove(&clean_name);
             batch.committed_files.insert(clean_name, bytes);
-            return CommitInnerAction::Done((ERESULT_OK, build_commit_upload_response(true)));
+            return CommitInnerAction::Done {
+                resp: (ERESULT_OK, build_commit_upload_response(true)),
+                log_detail,
+            };
         }
 
         let base_cn = manifest.change_number;
@@ -1336,6 +1520,7 @@ impl RpcEngine {
             base_cn,
             assigned_cn,
             app_build_id,
+            log_detail,
         }
     }
 
@@ -1634,5 +1819,213 @@ mod tests {
         // Matching with root token prepended in query
         assert!(find_record_ci(&records, "%WinMyDocuments%/saves/prefs.save").is_some());
         assert!(find_record_ci(&records, "%winmydocuments%saves/prefs.save").is_some());
+    }
+
+    #[test]
+    fn test_account_zero_never_falls_back_to_account_one_and_responds_safely() {
+        let (base, vault) = temp_vault("acct_zero_empty_s1");
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault.clone(), 39771, None)));
+        let app = 3010850u32;
+
+        // GetAppFileChangelist with acct=0 and empty Vault -> safe delta response, effective_account_id=0
+        let mut req_cl = ProtoWriter::new();
+        req_cl.write_varint(1, app as u64);
+        req_cl.write_varint(2, 11);
+        let res_cl = dispatch_rpc(&engine, RPC_GET_CHANGELIST, app, 0, &req_cl.into_bytes())
+            .expect("must handle changelist safely");
+        assert_eq!(res_cl.effective_account_id, 0);
+        assert_eq!(res_cl.eresult, ERESULT_OK);
+        let cl_fields = parse_message(&res_cl.resp_bytes);
+        assert_eq!(find_field(&cl_fields, 1).and_then(|f| f.as_u64()), Some(11));
+        assert_eq!(
+            find_field(&cl_fields, 3).and_then(|f| f.as_bool()),
+            Some(true)
+        );
+
+        // BeginAppUploadBatch with acct=0 -> ERESULT_FAIL, effective_account_id=0
+        let mut req_bb = ProtoWriter::new();
+        req_bb.write_varint(1, app as u64);
+        let res_bb = dispatch_rpc(&engine, RPC_BEGIN_BATCH, app, 0, &req_bb.into_bytes())
+            .expect("must return immediate fail");
+        assert_eq!(res_bb.effective_account_id, 0);
+        assert_eq!(res_bb.eresult, ERESULT_FAIL);
+
+        // ClientGetAppQuotaUsage with acct=0 -> safe quota response, effective_account_id=0
+        let mut req_q = ProtoWriter::new();
+        req_q.write_varint(1, app as u64);
+        let res_q = dispatch_rpc(&engine, RPC_QUOTA_USAGE, app, 0, &req_q.into_bytes())
+            .expect("must return safe quota");
+        assert_eq!(res_q.effective_account_id, 0);
+        assert_eq!(res_q.eresult, ERESULT_OK);
+
+        // Zero creation of vault/0 or vault/1 directories!
+        assert!(!vault.vault_root.join("0").exists());
+        assert!(!vault.vault_root.join("1").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_account_zero_resolves_sole_real_account_ignoring_ghost_1() {
+        let (base, vault) = temp_vault("acct_zero_sole_real_s2");
+        std::fs::create_dir_all(vault.vault_root.join("1")).unwrap();
+        std::fs::create_dir_all(vault.vault_root.join("182447275")).unwrap();
+
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault.clone(), 39771, None)));
+        let app = 3010850u32;
+
+        let mut req_q = ProtoWriter::new();
+        req_q.write_varint(1, app as u64);
+        let res = dispatch_rpc(&engine, RPC_QUOTA_USAGE, app, 0, &req_q.into_bytes())
+            .expect("must handle quota");
+        assert_eq!(
+            res.effective_account_id, 182447275,
+            "must resolve sole real account and ignore ghost folder 1"
+        );
+        assert_eq!(res.eresult, ERESULT_OK);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_account_zero_with_multiple_real_accounts_stays_unresolved() {
+        let (base, vault) = temp_vault("acct_zero_multi_s3");
+        std::fs::create_dir_all(vault.vault_root.join("182447275")).unwrap();
+        std::fs::create_dir_all(
+            vault
+                .steam_path
+                .as_ref()
+                .unwrap()
+                .join("userdata")
+                .join("99887766"),
+        )
+        .unwrap();
+
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault.clone(), 39771, None)));
+        let app = 3010850u32;
+
+        let mut req_cl = ProtoWriter::new();
+        req_cl.write_varint(1, app as u64);
+        req_cl.write_varint(2, 4);
+        let res = dispatch_rpc(&engine, RPC_GET_CHANGELIST, app, 0, &req_cl.into_bytes())
+            .expect("must return safe response");
+        assert_eq!(
+            res.effective_account_id, 0,
+            "ambiguous multiple accounts must stay unresolved (0)"
+        );
+        assert_eq!(res.eresult, ERESULT_OK);
+        assert!(!vault.vault_root.join("182447275").join(app.to_string()).exists());
+        assert!(!vault.vault_root.join("99887766").exists());
+        assert!(!vault.vault_root.join("1").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_commit_upload_dispatch_result_reports_real_byte_size_including_zero() {
+        let (base, vault) = temp_vault("commit_real_size_s4");
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault.clone(), 39771, None)));
+        let acct = 182447275u32;
+        let app = 3010850u32;
+
+        // (a) 4096-byte file
+        let mut begin1 = ProtoWriter::new();
+        begin1.write_varint(1, app as u64);
+        begin1.write_varint(2, 4096);
+        begin1.write_varint(3, 4096);
+        begin1.write_str(6, "save.bin");
+        let _ = dispatch_rpc(&engine, RPC_BEGIN_UPLOAD, app, acct, &begin1.into_bytes()).unwrap();
+        engine
+            .lock()
+            .unwrap()
+            .store_uploaded_blob(acct, app, "save.bin".to_string(), vec![0xAB; 4096]);
+
+        let mut commit1 = ProtoWriter::new();
+        commit1.write_varint(1, 1);
+        commit1.write_varint(2, app as u64);
+        commit1.write_str(4, "save.bin");
+        let res1 = dispatch_rpc(&engine, RPC_COMMIT_UPLOAD, app, acct, &commit1.into_bytes())
+            .expect("commit 1 handled");
+        assert_eq!(res1.effective_account_id, acct);
+        assert_eq!(
+            res1.log_detail_override.as_deref(),
+            Some(" file='save.bin' (sz=4096B)")
+        );
+        assert!(!res1
+            .log_detail_override
+            .as_deref()
+            .unwrap()
+            .contains("3010850"));
+
+        // (b) 0-byte file
+        let mut begin2 = ProtoWriter::new();
+        begin2.write_varint(1, app as u64);
+        begin2.write_varint(2, 0);
+        begin2.write_varint(3, 0);
+        begin2.write_str(6, "empty.bin");
+        let _ = dispatch_rpc(&engine, RPC_BEGIN_UPLOAD, app, acct, &begin2.into_bytes()).unwrap();
+        engine
+            .lock()
+            .unwrap()
+            .store_uploaded_blob(acct, app, "empty.bin".to_string(), Vec::new());
+
+        let mut commit2 = ProtoWriter::new();
+        commit2.write_varint(1, 1);
+        commit2.write_varint(2, app as u64);
+        commit2.write_str(4, "empty.bin");
+        let res2 = dispatch_rpc(&engine, RPC_COMMIT_UPLOAD, app, acct, &commit2.into_bytes())
+            .expect("commit 2 handled");
+        assert_eq!(res2.effective_account_id, acct);
+        assert_eq!(
+            res2.log_detail_override.as_deref(),
+            Some(" file='empty.bin' (sz=0B)")
+        );
+        assert!(!res2
+            .log_detail_override
+            .as_deref()
+            .unwrap()
+            .contains("3010850"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_domain_invariants_system_apps_and_official_games_passthrough() {
+        let (base, vault) = temp_vault("invariants_passthrough_s5");
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault, 39771, None)));
+        engine
+            .lock()
+            .unwrap()
+            .update_session(None, 182447275, vec![3010850]);
+
+        // Valve system AppIDs must ALWAYS passthrough (None)
+        for sys_app in [0u32, 7, 760, 241100, 241300] {
+            let mut req = ProtoWriter::new();
+            req.write_varint(1, sys_app as u64);
+            assert!(
+                dispatch_rpc(&engine, RPC_GET_CHANGELIST, sys_app, 182447275, &req.into_bytes())
+                    .is_none(),
+                "system app {} must passthrough",
+                sys_app
+            );
+        }
+
+        // Official game outside namespace_apps must ALWAYS passthrough (None)
+        let official_app = 730u32;
+        let mut req_off = ProtoWriter::new();
+        req_off.write_varint(1, official_app as u64);
+        assert!(
+            dispatch_rpc(
+                &engine,
+                RPC_GET_CHANGELIST,
+                official_app,
+                182447275,
+                &req_off.into_bytes()
+            )
+            .is_none(),
+            "official unmanaged game must passthrough"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

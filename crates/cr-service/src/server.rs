@@ -199,16 +199,25 @@ pub fn handle_connection(
         if let Ok(mut guard) = engine.lock() {
             guard.update_session(steam_path.clone(), account_id, apps.clone());
             if let Some(ref sp) = steam_path {
-                if account_id != 0 && !apps.is_empty() {
-                    let vault_clone = guard.vault.clone();
+                let vault_clone = guard.vault.clone();
+                crate::gdrive::register_drain_context(PathBuf::from(sp), vault_clone.clone());
+                if account_id != 0 {
                     let lp_clone = log_path.as_ref().clone();
-                    crate::gdrive::start_background_pull_all(
+                    crate::gdrive::schedule_pending_manifest_sweep(
                         PathBuf::from(sp),
                         account_id,
-                        apps,
-                        vault_clone,
-                        Some(lp_clone),
+                        vault_clone.clone(),
+                        Some(lp_clone.clone()),
                     );
+                    if !apps.is_empty() {
+                        crate::gdrive::start_background_pull_all(
+                            PathBuf::from(sp),
+                            account_id,
+                            apps,
+                            vault_clone,
+                            Some(lp_clone),
+                        );
+                    }
                 }
             }
         }
@@ -282,25 +291,26 @@ pub fn handle_connection(
             crate::rpc_engine::dispatch_rpc(&engine, &rpc_method, app_id, account_id, req_bytes);
 
         match rpc_res {
-            Some((eresult, resp_bytes)) => {
-                let extra_info = extract_rpc_log_detail(&rpc_method, req_bytes);
+            Some(res) => {
+                let extra_info = res
+                    .log_detail_override
+                    .unwrap_or_else(|| extract_rpc_log_detail(&rpc_method, req_bytes));
                 log_msg(
                     &log_path,
-                    &format!(
-                        "RPC {} app={} acct={}{} req={}B -> eresult={} resp={}B",
-                        rpc_method,
+                    &format_rpc_log_line(
+                        &rpc_method,
                         app_id,
-                        account_id,
-                        extra_info,
+                        res.effective_account_id,
+                        &extra_info,
                         req_bytes.len(),
-                        eresult,
-                        resp_bytes.len()
+                        res.eresult,
+                        res.resp_bytes.len(),
                     ),
                 );
-                let mut out = Vec::with_capacity(5 + resp_bytes.len());
+                let mut out = Vec::with_capacity(5 + res.resp_bytes.len());
                 out.push(1u8); // handled = true
-                out.extend_from_slice(&eresult.to_le_bytes());
-                out.extend_from_slice(&resp_bytes);
+                out.extend_from_slice(&res.eresult.to_le_bytes());
+                out.extend_from_slice(&res.resp_bytes);
                 let _ = write_http_response(&mut stream, "200 OK", "application/octet-stream", &out);
             }
             None => {
@@ -412,6 +422,21 @@ pub fn handle_connection(
 
 fn extract_rpc_log_detail(method: &str, req_bytes: &[u8]) -> String {
     cr_proto::cloud_messages::extract_rpc_summary(method, req_bytes)
+}
+
+fn format_rpc_log_line(
+    rpc_method: &str,
+    app_id: u32,
+    effective_account_id: u32,
+    extra_info: &str,
+    req_len: usize,
+    eresult: i32,
+    resp_len: usize,
+) -> String {
+    format!(
+        "RPC {} app={} acct={}{} req={}B -> eresult={} resp={}B",
+        rpc_method, app_id, effective_account_id, extra_info, req_len, eresult, resp_len
+    )
 }
 
 fn parse_blob_route(path: &str, prefix: &str) -> Option<(u32, u32, String)> {
@@ -736,4 +761,58 @@ fn send_raw_http(port: u16, method: &str, path: &str, body: &[u8]) -> Option<Vec
         return None;
     }
     Some(resp[hdr_end..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cr_proto::cloud_messages::{RPC_BEGIN_BATCH, RPC_COMMIT_UPLOAD};
+    use cr_proto::wire::ProtoWriter;
+
+    #[test]
+    fn test_server_rpc_log_formats_effective_account_and_commit_size() {
+        let line_128 = format_rpc_log_line(
+            RPC_COMMIT_UPLOAD,
+            3010850,
+            182447275,
+            " file='save.sav' (sz=128B)",
+            24,
+            1,
+            2,
+        );
+        assert!(line_128.contains("acct=182447275"), "got: {}", line_128);
+        assert!(line_128.contains("(sz=128B)"), "got: {}", line_128);
+        assert!(!line_128.contains("sz=3010850"), "got: {}", line_128);
+
+        let line_zero = format_rpc_log_line(
+            RPC_COMMIT_UPLOAD,
+            3010850,
+            0,
+            " file='empty.sav' (sz=0B)",
+            20,
+            1,
+            2,
+        );
+        assert!(line_zero.contains("acct=0"), "got: {}", line_zero);
+        assert!(!line_zero.contains("acct=1"), "got: {}", line_zero);
+        assert!(line_zero.contains("(sz=0B)"), "got: {}", line_zero);
+
+        let mut bb = ProtoWriter::new();
+        bb.write_varint(1, 3010850);
+        bb.write_str(2, "PC-GAMER");
+        bb.write_varint(6, 20441122);
+        let bb_bytes = bb.into_bytes();
+        let detail = extract_rpc_log_detail(RPC_BEGIN_BATCH, &bb_bytes);
+        let line_bb = format_rpc_log_line(
+            RPC_BEGIN_BATCH,
+            3010850,
+            182447275,
+            &detail,
+            bb_bytes.len(),
+            1,
+            8,
+        );
+        assert!(line_bb.contains("build_id=20441122"), "got: {}", line_bb);
+        assert!(line_bb.contains("acct=182447275"), "got: {}", line_bb);
+    }
 }

@@ -66,6 +66,158 @@ impl VaultStorage {
         self.app_dir(account_id, app_id).join("cloud_manifest.tsv")
     }
 
+    pub fn pending_manifest_path(&self, account_id: u32, app_id: u32) -> PathBuf {
+        self.app_dir(account_id, app_id).join("pending_manifest.tsv")
+    }
+
+    pub fn save_pending_manifest(
+        &self,
+        account_id: u32,
+        app_id: u32,
+        manifest: &AppManifest,
+    ) -> std::io::Result<()> {
+        let dir = self.app_dir(account_id, app_id);
+        fs::create_dir_all(&dir)?;
+        let path = self.pending_manifest_path(account_id, app_id);
+        let tmp_path = path.with_extension("tsv.tmp");
+        let out = Self::serialize_app_manifest(manifest);
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(out.as_bytes())?;
+            file.sync_all()?;
+        }
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(&tmp_path, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            }
+        }
+        match fs::write(&path, out.as_bytes()) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                Ok(())
+            }
+            Err(write_err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(last_err.unwrap_or(write_err))
+            }
+        }
+    }
+
+    pub fn load_pending_manifest(&self, account_id: u32, app_id: u32) -> Option<AppManifest> {
+        let path = self.pending_manifest_path(account_id, app_id);
+        let mut content = fs::read_to_string(&path);
+        if content.is_err() && path.exists() {
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                content = fs::read_to_string(&path);
+                if content.is_ok() {
+                    break;
+                }
+            }
+        }
+        let s = content.ok()?;
+        Some(Self::parse_app_manifest_str(&s))
+    }
+
+    pub fn clear_pending_manifest(&self, account_id: u32, app_id: u32) {
+        let path = self.pending_manifest_path(account_id, app_id);
+        let _ = fs::remove_file(path);
+    }
+
+    pub fn list_pending_manifest_apps(&self, filter_account: Option<u32>) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let Ok(acct_entries) = fs::read_dir(&self.vault_root) else {
+            return out;
+        };
+        for acct_ent in acct_entries.flatten() {
+            let Ok(ft) = acct_ent.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let Some(acct_id) = acct_ent
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if acct_id <= 1 {
+                continue;
+            }
+            if let Some(target_acct) = filter_account {
+                if acct_id != target_acct {
+                    continue;
+                }
+            }
+            let Ok(app_entries) = fs::read_dir(acct_ent.path()) else {
+                continue;
+            };
+            for app_ent in app_entries.flatten() {
+                let Ok(aft) = app_ent.file_type() else {
+                    continue;
+                };
+                if !aft.is_dir() {
+                    continue;
+                }
+                let Some(app_id) = app_ent
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if matches!(app_id, 0 | 7 | 760 | 241100 | 241300) {
+                    continue;
+                }
+                if app_ent.path().join("pending_manifest.tsv").is_file() {
+                    out.push((acct_id, app_id));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn discover_real_accounts(&self) -> Vec<u32> {
+        let mut accounts = std::collections::BTreeSet::new();
+        let mut scan_dir = |dir: &Path| {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for ent in entries.flatten() {
+                    if let Ok(ft) = ent.file_type() {
+                        if ft.is_dir() {
+                            if let Some(id) = ent
+                                .file_name()
+                                .to_str()
+                                .and_then(|s| s.parse::<u32>().ok())
+                            {
+                                if id > 1 {
+                                    accounts.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        scan_dir(&self.vault_root);
+        if let Some(ref sp) = self.steam_path {
+            scan_dir(&sp.join("userdata"));
+        }
+
+        accounts.into_iter().collect()
+    }
+
     pub fn resolve_file_disk_path(
         &self,
         account_id: u32,
@@ -1056,6 +1208,92 @@ mod tests {
             vault.read_save_file(acct, app, "save01.dat").unwrap(),
             b"CURRENT_VAULT_SAVE".to_vec()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pending_manifest_atomic_roundtrip_list_and_clear() {
+        let base = std::env::temp_dir().join(format!(
+            "ck_pending_manifest_s1_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = VaultStorage::new(base.join("vault"), None);
+
+        let acct = 182447275u32;
+        let app = 3010850u32;
+        let mut manifest = AppManifest {
+            change_number: 42,
+            app_build_id: 19482711,
+            default_root_token: "%WinAppDataLocal%".to_string(),
+            files: HashMap::new(),
+        };
+        manifest.files.insert(
+            "slot0.sav".to_string(),
+            CloudFileRecord {
+                filename: "slot0.sav".to_string(),
+                root_token: "%WinAppDataLocal%".to_string(),
+                sha1: sha1_digest(b"SAVE_DATA"),
+                timestamp: 1_700_000_123,
+                raw_size: 9,
+                persist_state: 0,
+                platforms_to_sync: 0xFFFF_FFFF,
+            },
+        );
+
+        vault.save_pending_manifest(acct, app, &manifest).unwrap();
+        assert!(vault.pending_manifest_path(acct, app).is_file());
+
+        let loaded = vault
+            .load_pending_manifest(acct, app)
+            .expect("pending_manifest.tsv must load");
+        assert_eq!(loaded.change_number, 42);
+        assert_eq!(loaded.app_build_id, 19482711);
+        assert_eq!(loaded.default_root_token, "%WinAppDataLocal%");
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files["slot0.sav"].raw_size, 9);
+
+        assert_eq!(vault.list_pending_manifest_apps(None), vec![(acct, app)]);
+        assert_eq!(
+            vault.list_pending_manifest_apps(Some(acct)),
+            vec![(acct, app)]
+        );
+        assert!(vault.list_pending_manifest_apps(Some(999999)).is_empty());
+
+        vault.clear_pending_manifest(acct, app);
+        assert!(!vault.pending_manifest_path(acct, app).exists());
+        assert!(vault.load_pending_manifest(acct, app).is_none());
+        assert!(vault.list_pending_manifest_apps(None).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_discover_real_accounts_ignores_0_and_1_and_detects_ambiguity() {
+        let base = std::env::temp_dir().join(format!(
+            "ck_discover_accts_s2_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault_dir = base.join("vault");
+        let steam_dir = base.join("steam");
+        let vault = VaultStorage::new(vault_dir.clone(), Some(steam_dir.clone()));
+
+        // (a) No accounts
+        assert!(vault.discover_real_accounts().is_empty());
+
+        // (b) Folders 0, 1, and 182447275 -> only [182447275]
+        fs::create_dir_all(vault_dir.join("0")).unwrap();
+        fs::create_dir_all(vault_dir.join("1")).unwrap();
+        fs::create_dir_all(vault_dir.join("182447275")).unwrap();
+        fs::create_dir_all(steam_dir.join("userdata").join("0")).unwrap();
+        fs::create_dir_all(steam_dir.join("userdata").join("1")).unwrap();
+        assert_eq!(vault.discover_real_accounts(), vec![182447275]);
+
+        // (c) Two real accounts (one in vault, one in steam/userdata) -> sorted both
+        fs::create_dir_all(steam_dir.join("userdata").join("99887766")).unwrap();
+        assert_eq!(vault.discover_real_accounts(), vec![99887766, 182447275]);
 
         let _ = fs::remove_dir_all(&base);
     }
