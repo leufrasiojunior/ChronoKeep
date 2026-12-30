@@ -120,6 +120,18 @@ pub fn handle_connection(
 
         if steam_pid > 0 {
             crate::lifecycle::ensure_parent_watcher(steam_pid, Arc::clone(&log_path));
+            let target_dir = steam_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                });
+            if let Some(dir) = target_dir {
+                crate::lifecycle::maybe_launch_gui_for_steam(dir, steam_pid, Arc::clone(&log_path));
+            }
         }
 
         log_msg(

@@ -1,8 +1,6 @@
 //! Tauri IPC commands connecting the modern Fluent UI with the ChronoKeep Rust backend.
 
-use crate::installer::{
-    deploy_component, ensure_opensteamtool_cloud_enabled, is_opensteamtool_cloud_disabled,
-};
+use crate::installer::{deploy_component, is_opensteamtool_cloud_disabled};
 use crate::service_mgr::{
     is_process_running, kill_process_and_wait, start_service_from_gui,
     stop_service_from_gui,
@@ -20,7 +18,7 @@ use cr_common::gdrive::{
 };
 use cr_common::http::{extract_json_str, url_decode, url_encode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -248,6 +246,12 @@ pub struct ConfigDto {
     pub notifications: bool,
     #[serde(default = "default_true")]
     pub guardian: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub notify_close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub launch_gui_with_steam: bool,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "default_update_channel")]
@@ -289,6 +293,18 @@ pub struct GameSaveItemDto {
     pub in_cloud: bool,
     pub origin: String,
     pub origin_label: String,
+    #[serde(default)]
+    pub is_installed: bool,
+    #[serde(default)]
+    pub orphan_reason: String,
+    #[serde(default)]
+    pub local_sources: Vec<String>,
+    #[serde(default)]
+    pub original_save_path: Option<String>,
+    #[serde(default)]
+    pub original_save_exists: bool,
+    #[serde(default)]
+    pub original_save_kind: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -317,6 +333,14 @@ pub struct GameCatalogItemDto {
     pub has_save_hint: bool,
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub is_installed: bool,
+    #[serde(default)]
+    pub original_save_exists: Option<bool>,
+    #[serde(default)]
+    pub original_save_path: Option<String>,
+    #[serde(default)]
+    pub original_save_kind: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -404,45 +428,143 @@ pub fn save_preferred_steam_dir(steam_dir: &str) {
     let _ = fs::write(prefs_file, content);
 }
 
-pub fn apply_windows_autostart(enabled: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        if enabled {
-            if let Ok(cur_exe) = std::env::current_exe() {
-                let exe_val = format!("\"{}\" --minimized", cur_exe.to_string_lossy());
-                let _ = std::process::Command::new("reg")
-                    .args([
-                        "add",
-                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                        "/v",
-                        "ChronoKeep",
-                        "/t",
-                        "REG_SZ",
-                        "/d",
-                        &exe_val,
-                        "/f",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+pub fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
+    crate::autostart::apply_windows_autostart(enabled)
+}
+
+fn save_behavior_prefs_to_file(
+    prefs_file: &Path,
+    minimize_to_tray: bool,
+    notify_close_to_tray: bool,
+    launch_gui_with_steam: bool,
+) {
+    if let Some(parent) = prefs_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut lines = Vec::new();
+    let mut found_tray = false;
+    let mut found_notify = false;
+    let mut found_steam_launch = false;
+
+    if let Ok(content) = fs::read_to_string(prefs_file) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        } else {
-            let _ = std::process::Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "ChronoKeep",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                if let Some((k, _)) = trimmed.split_once('=') {
+                    let key_lower = k.trim().to_ascii_lowercase();
+                    if key_lower == "minimize_to_tray" {
+                        lines.push(format!("minimize_to_tray={}", minimize_to_tray));
+                        found_tray = true;
+                        continue;
+                    }
+                    if key_lower == "notify_close_to_tray" {
+                        lines.push(format!("notify_close_to_tray={}", notify_close_to_tray));
+                        found_notify = true;
+                        continue;
+                    }
+                    if key_lower == "launch_gui_with_steam" {
+                        lines.push(format!("launch_gui_with_steam={}", launch_gui_with_steam));
+                        found_steam_launch = true;
+                        continue;
+                    }
+                }
+            }
+            lines.push(trimmed.to_string());
         }
     }
-    #[cfg(not(target_os = "windows"))]
+
+    if !found_tray {
+        lines.push(format!("minimize_to_tray={}", minimize_to_tray));
+    }
+    if !found_notify {
+        lines.push(format!("notify_close_to_tray={}", notify_close_to_tray));
+    }
+    if !found_steam_launch {
+        lines.push(format!("launch_gui_with_steam={}", launch_gui_with_steam));
+    }
+
+    let content = lines.join("\r\n") + "\r\n";
+    let _ = fs::write(prefs_file, content);
+}
+
+fn load_effective_bool_pref(
+    steam_dir: Option<&Path>,
+    prefs_file: &Path,
+    key: &str,
+    default: bool,
+) -> bool {
+    if let Some(dir) = steam_dir {
+        if let Some(val) = cr_common::config::load_bool_key_from_ini(&dir.join("chronokeep.ini"), key)
+        {
+            return val;
+        }
+    }
+    if let Some(val) = cr_common::config::load_bool_key_from_ini(prefs_file, key) {
+        return val;
+    }
+    default
+}
+
+pub fn load_effective_minimize_to_tray(steam_dir: Option<&Path>) -> bool {
+    let prefs_file = get_gui_prefs_path();
+    load_effective_bool_pref(steam_dir, &prefs_file, "minimize_to_tray", true)
+}
+
+fn load_effective_notify_close_to_tray_from_paths(
+    steam_dir: Option<&Path>,
+    prefs_file: &Path,
+) -> bool {
+    if let Some(val) = cr_common::config::load_bool_key_from_ini(prefs_file, "notify_close_to_tray")
     {
-        let _ = enabled;
+        return val;
+    }
+    if let Some(dir) = steam_dir {
+        if let Some(val) = cr_common::config::load_bool_key_from_ini(
+            &dir.join("chronokeep.ini"),
+            "notify_close_to_tray",
+        ) {
+            return val;
+        }
+    }
+    true
+}
+
+pub fn load_effective_notify_close_to_tray(steam_dir: Option<&Path>) -> bool {
+    let prefs_file = get_gui_prefs_path();
+    load_effective_notify_close_to_tray_from_paths(steam_dir, &prefs_file)
+}
+
+fn save_notify_close_to_tray_to_paths(prefs_file: &Path, enabled: bool) {
+    let _ = cr_common::config::save_bool_key_to_ini(prefs_file, "notify_close_to_tray", enabled);
+}
+
+pub fn save_notify_close_to_tray_pref(enabled: bool) {
+    let prefs_file = get_gui_prefs_path();
+    save_notify_close_to_tray_to_paths(&prefs_file, enabled);
+}
+
+#[allow(dead_code)]
+pub fn load_effective_launch_gui_with_steam(steam_dir: Option<&Path>) -> bool {
+    let prefs_file = get_gui_prefs_path();
+    load_effective_bool_pref(steam_dir, &prefs_file, "launch_gui_with_steam", true)
+}
+
+pub fn persist_current_gui_exe_path(steam_dir: &Path) {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    if !crate::tray_policy::is_persistable_gui_exe_path(&cur_exe) {
+        return;
+    }
+    if steam_dir.exists()
+        && (steam_dir.join("chronokeep.ini").exists()
+            || steam_dir.join("chrono-daemon.exe").exists()
+            || steam_dir.join("chronokeep.dll").exists())
+    {
+        let _ = cr_common::config::save_gui_exe_path(steam_dir, &cur_exe);
     }
 }
 
@@ -557,10 +679,13 @@ pub async fn set_onboarding_completed(completed: bool) -> OperationResult {
     })
 }
 
-#[tauri::command]
-pub fn get_config() -> ConfigDto {
-    let steam_dir = load_preferred_steam_dir();
-    let s_path = Path::new(&steam_dir);
+fn build_config_from_paths(
+    steam_dir: &str,
+    ini_path: &Path,
+    prefs_file: &Path,
+    windows_autostart: Option<bool>,
+) -> ConfigDto {
+    let s_path = Path::new(steam_dir);
     let mut vault_dir = detect_default_vault_dir(None).to_string_lossy().into_owned();
     let mut port = DEFAULT_SERVICE_PORT;
     let mut max_upload_mb = 512;
@@ -569,10 +694,12 @@ pub fn get_config() -> ConfigDto {
     let mut debug_mode = false;
     let mut notifications = true;
     let mut guardian = true;
+    let mut minimize_to_tray: Option<bool> = None;
+    let mut notify_close_to_tray: Option<bool> = None;
+    let mut launch_gui_with_steam: Option<bool> = None;
     let mut autostart = false;
 
-    let ini_path = s_path.join("chronokeep.ini");
-    if let Ok(content) = fs::read_to_string(&ini_path) {
+    if let Ok(content) = fs::read_to_string(ini_path) {
         for line in content.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
@@ -588,13 +715,53 @@ pub fn get_config() -> ConfigDto {
                     "theme" => theme = v.to_string(),
                     "backup_provider" if !v.is_empty() => backup_provider = v.to_string(),
                     "debug" => debug_mode = v.eq_ignore_ascii_case("true") || v == "1",
-                    "notifications" | "notify" => notifications = v.eq_ignore_ascii_case("true") || v == "1",
-                    "guardian" | "minimize_to_tray" => guardian = !v.eq_ignore_ascii_case("false") && v != "0",
-                    "autostart" | "start_with_windows" => autostart = v.eq_ignore_ascii_case("true") || v == "1",
+                    "notifications" | "notify" => {
+                        notifications = v.eq_ignore_ascii_case("true") || v == "1"
+                    }
+                    "guardian" => guardian = !v.eq_ignore_ascii_case("false") && v != "0",
+                    "minimize_to_tray" => {
+                        if v.eq_ignore_ascii_case("true") || v == "1" {
+                            minimize_to_tray = Some(true);
+                        } else if v.eq_ignore_ascii_case("false") || v == "0" {
+                            minimize_to_tray = Some(false);
+                        }
+                    }
+                    "notify_close_to_tray" => {
+                        if v.eq_ignore_ascii_case("true") || v == "1" {
+                            notify_close_to_tray = Some(true);
+                        } else if v.eq_ignore_ascii_case("false") || v == "0" {
+                            notify_close_to_tray = Some(false);
+                        }
+                    }
+                    "launch_gui_with_steam" => {
+                        if v.eq_ignore_ascii_case("true") || v == "1" {
+                            launch_gui_with_steam = Some(true);
+                        } else if v.eq_ignore_ascii_case("false") || v == "0" {
+                            launch_gui_with_steam = Some(false);
+                        }
+                    }
+                    "autostart" | "start_with_windows" => {
+                        autostart = v.eq_ignore_ascii_case("true") || v == "1"
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    let minimize_to_tray = minimize_to_tray
+        .or_else(|| cr_common::config::load_bool_key_from_ini(prefs_file, "minimize_to_tray"))
+        .unwrap_or(true);
+    let notify_close_to_tray =
+        cr_common::config::load_bool_key_from_ini(prefs_file, "notify_close_to_tray")
+            .or(notify_close_to_tray)
+            .unwrap_or(true);
+    let launch_gui_with_steam = launch_gui_with_steam
+        .or_else(|| cr_common::config::load_bool_key_from_ini(prefs_file, "launch_gui_with_steam"))
+        .unwrap_or(true);
+
+    if let Some(real_autostart) = windows_autostart {
+        autostart = real_autostart;
     }
 
     let language = crate::i18n::load_saved_language_pref(Some(s_path));
@@ -604,7 +771,7 @@ pub fn get_config() -> ConfigDto {
     let gdrive_connected = is_gdrive_connected(s_path);
 
     ConfigDto {
-        steam_dir,
+        steam_dir: steam_dir.to_string(),
         vault_dir,
         port,
         gdrive_connected,
@@ -615,9 +782,29 @@ pub fn get_config() -> ConfigDto {
         debug_mode,
         notifications,
         guardian,
+        minimize_to_tray,
+        notify_close_to_tray,
+        launch_gui_with_steam,
         autostart,
         update_channel,
     }
+}
+
+#[tauri::command]
+pub async fn get_windows_autostart_state() -> Option<bool> {
+    tauri::async_runtime::spawn_blocking(crate::autostart::query_windows_autostart_enabled)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+pub fn get_config() -> ConfigDto {
+    let steam_dir = load_preferred_steam_dir();
+    let ini_path = Path::new(&steam_dir).join("chronokeep.ini");
+    let prefs_file = get_gui_prefs_path();
+    let windows_autostart = crate::autostart::query_windows_autostart_enabled();
+    build_config_from_paths(&steam_dir, &ini_path, &prefs_file, windows_autostart)
 }
 
 #[tauri::command]
@@ -681,6 +868,30 @@ pub async fn set_update_channel(channel: String, steam_dir: Option<String>) -> O
     })
 }
 
+fn needs_daemon_restart(
+    prev_port: u16,
+    prev_vault: &str,
+    prev_max_mb: u64,
+    prev_debug: bool,
+    cfg: &ConfigDto,
+) -> bool {
+    prev_port != cfg.port
+        || prev_vault.trim() != cfg.vault_dir.trim()
+        || prev_max_mb != cfg.max_upload_mb
+        || prev_debug != cfg.debug_mode
+}
+
+fn autostart_blocked_by_windows_result(lang: crate::i18n::Lang) -> OperationResult {
+    OperationResult {
+        success: false,
+        message: if lang.is_pt() {
+            "O ChronoKeep está desativado nos Aplicativos de Inicialização (Gerenciador de Tarefas) do Windows. Reabilite o ChronoKeep nas configurações de Inicialização do Windows para ativar esta opção.".to_string()
+        } else {
+            "ChronoKeep is disabled in Windows Startup Apps (Task Manager). Please re-enable ChronoKeep in Windows Startup settings to activate this option.".to_string()
+        },
+    }
+}
+
 #[tauri::command]
 pub async fn save_config(cfg: ConfigDto) -> OperationResult {
     tauri::async_runtime::spawn_blocking(move || {
@@ -689,9 +900,44 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         let lang = crate::i18n::Lang::resolve_preference(&normalized_lang);
         let channel = crate::updater::UpdateChannel::from_str_lossy(&cfg.update_channel);
 
+        // Always mirror behavior preferences in gui_prefs.ini for portable persistence
+        let prefs_file = get_gui_prefs_path();
+        save_behavior_prefs_to_file(
+            &prefs_file,
+            cfg.minimize_to_tray,
+            cfg.notify_close_to_tray,
+            cfg.launch_gui_with_steam,
+        );
+
         if !s_path.exists() {
             crate::i18n::save_language_pref(&normalized_lang, None);
             crate::updater::save_update_channel_pref(channel, None);
+            let current_autostart = crate::autostart::query_windows_autostart_enabled();
+            if crate::autostart::should_apply_windows_autostart(current_autostart, cfg.autostart) {
+                if let Err(err) = apply_windows_autostart(cfg.autostart) {
+                    return OperationResult {
+                        success: false,
+                        message: if lang.is_pt() {
+                            format!(
+                                "Não foi possível atualizar a inicialização com o Windows no Registro: {}",
+                                err
+                            )
+                        } else {
+                            format!(
+                                "Failed to update Windows startup entry in Registry: {}",
+                                err
+                            )
+                        },
+                    };
+                }
+                if cfg.autostart {
+                    let post_state = crate::autostart::query_windows_autostart_enabled();
+                    if crate::autostart::is_autostart_blocked_by_windows(cfg.autostart, post_state)
+                    {
+                        return autostart_blocked_by_windows_result(lang);
+                    }
+                }
+            }
             return OperationResult {
                 success: false,
                 message: if lang.is_pt() {
@@ -707,22 +953,64 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         let ini_path = s_path.join("chronokeep.ini");
         let mut lines = Vec::new();
 
-        // Preserva tokens existentes se houver
+        // Capture previous static daemon settings and preserve existing extra keys
+        let mut prev_port = DEFAULT_SERVICE_PORT;
+        let mut prev_vault = detect_default_vault_dir(None).to_string_lossy().into_owned();
+        let mut prev_max_mb: u64 = 512;
+        let mut prev_debug = false;
         let mut refresh_token = String::new();
         let mut gdrive_folder_id = String::new();
+        let mut existing_steam_api_key = String::new();
+        let mut existing_gui_exe_path = String::new();
+
         if let Ok(content) = fs::read_to_string(&ini_path) {
             for line in content.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                    continue;
+                }
+                if let Some((k, v)) = t.split_once('=') {
                     let k = k.trim().to_ascii_lowercase();
                     let v = v.trim();
-                    if k == "gdrive_refresh_token" {
-                        refresh_token = v.to_string();
-                    } else if k == "gdrive_folder_id" {
-                        gdrive_folder_id = v.to_string();
+                    match k.as_str() {
+                        "port" => {
+                            if let Ok(p) = v.parse::<u16>() {
+                                prev_port = p;
+                            }
+                        }
+                        "vault_dir" if !v.is_empty() => prev_vault = v.to_string(),
+                        "max_upload_mb" => {
+                            if let Ok(m) = v.parse::<u64>() {
+                                prev_max_mb = m;
+                            }
+                        }
+                        "debug" => prev_debug = v.eq_ignore_ascii_case("true") || v == "1",
+                        "gdrive_refresh_token" => refresh_token = v.to_string(),
+                        "gdrive_folder_id" => gdrive_folder_id = v.to_string(),
+                        "steam_api_key" | "api_key" if !v.is_empty() => {
+                            existing_steam_api_key = v.to_string();
+                        }
+                        "gui_exe_path" if !v.is_empty() => {
+                            existing_gui_exe_path = v.to_string();
+                        }
+                        _ => {}
                     }
                 }
             }
         }
+
+        let effective_gui_exe_path = std::env::current_exe()
+            .ok()
+            .filter(|p| crate::tray_policy::is_persistable_gui_exe_path(p))
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if !existing_gui_exe_path.is_empty() {
+                    Some(existing_gui_exe_path)
+                } else {
+                    None
+                }
+            });
 
         lines.push("# ChronoKeep Configuration".to_string());
         lines.push(format!("port={}", cfg.port));
@@ -735,9 +1023,18 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         lines.push(format!("debug={}", cfg.debug_mode));
         lines.push(format!("notifications={}", cfg.notifications));
         lines.push(format!("guardian={}", cfg.guardian));
+        lines.push(format!("minimize_to_tray={}", cfg.minimize_to_tray));
+        lines.push(format!("notify_close_to_tray={}", cfg.notify_close_to_tray));
+        lines.push(format!("launch_gui_with_steam={}", cfg.launch_gui_with_steam));
         lines.push(format!("autostart={}", cfg.autostart));
         lines.push(format!("update_channel={}", channel.as_str()));
 
+        if let Some(exe_path) = effective_gui_exe_path {
+            lines.push(format!("gui_exe_path={}", exe_path));
+        }
+        if !existing_steam_api_key.is_empty() {
+            lines.push(format!("steam_api_key={}", existing_steam_api_key));
+        }
         if !refresh_token.is_empty() {
             lines.push(format!("gdrive_refresh_token={}", refresh_token));
         }
@@ -746,23 +1043,56 @@ pub async fn save_config(cfg: ConfigDto) -> OperationResult {
         }
 
         let current_port = resolve_service_port(&cfg.steam_dir);
+        let should_restart_daemon =
+            needs_daemon_restart(prev_port, &prev_vault, prev_max_mb, prev_debug, &cfg);
         let content = lines.join("\r\n") + "\r\n";
         if fs::write(&ini_path, content).is_ok() {
             save_preferred_steam_dir(&cfg.steam_dir);
             crate::i18n::save_language_pref(&normalized_lang, Some(s_path));
             crate::updater::save_update_channel_pref(channel, Some(s_path));
-            apply_windows_autostart(cfg.autostart);
+
+            let current_autostart = crate::autostart::query_windows_autostart_enabled();
+            if crate::autostart::should_apply_windows_autostart(current_autostart, cfg.autostart) {
+                if let Err(err) = apply_windows_autostart(cfg.autostart) {
+                    return OperationResult {
+                        success: false,
+                        message: if lang.is_pt() {
+                            format!(
+                                "Não foi possível atualizar a inicialização com o Windows no Registro: {}",
+                                err
+                            )
+                        } else {
+                            format!(
+                                "Failed to update Windows startup entry in Registry: {}",
+                                err
+                            )
+                        },
+                    };
+                }
+                if cfg.autostart {
+                    let post_state = crate::autostart::query_windows_autostart_enabled();
+                    if crate::autostart::is_autostart_blocked_by_windows(cfg.autostart, post_state)
+                    {
+                        return autostart_blocked_by_windows_result(lang);
+                    }
+                }
+            }
+
             if cfg.guardian {
                 let _ = cr_common::config::auto_heal_steam_dir(s_path);
             }
-            // Se o daemon estiver ativo (na porta anterior ou na nova), reinicia para aplicar as novas configurações
-            let was_running = check_daemon_health(current_port) || (current_port != cfg.port && check_daemon_health(cfg.port));
-            if was_running {
-                stop_service_from_gui(current_port);
-                if current_port != cfg.port {
-                    stop_service_from_gui(cfg.port);
+
+            // Reinicia o daemon apenas quando campos estáticos do serviço realmente mudaram
+            if should_restart_daemon {
+                let was_running = check_daemon_health(current_port)
+                    || (current_port != cfg.port && check_daemon_health(cfg.port));
+                if was_running {
+                    stop_service_from_gui(current_port);
+                    if current_port != cfg.port {
+                        stop_service_from_gui(cfg.port);
+                    }
+                    start_service_from_gui(s_path, cfg.port);
                 }
-                start_service_from_gui(s_path, cfg.port);
             }
             OperationResult {
                 success: true,
@@ -1200,11 +1530,15 @@ pub async fn install_chronokeep(steam_dir: String, vault_dir: String) -> Operati
                  language={}\r\n\
                  notifications=true\r\n\
                  guardian=true\r\n\
+                 minimize_to_tray=true\r\n\
+                 notify_close_to_tray=true\r\n\
+                 launch_gui_with_steam=true\r\n\
                  autostart=false\r\n",
                 port, vault_dir, saved_lang_pref
             );
             let _ = fs::write(&ini_path, ini_content);
         }
+        persist_current_gui_exe_path(s_path);
 
         // Ativa [cloud] e library = "chronokeep.dll" no opensteamtool.toml se existir
         crate::installer::ensure_opensteamtool_cloud_enabled(s_path);
@@ -1380,7 +1714,7 @@ pub async fn uninstall_chronokeep(
 
         // 4. Deletar os binários do ChronoKeep da pasta da Steam e desativar no opensteamtool.toml
         cr_common::config::disable_opensteamtool_chronokeep(steam_path);
-        apply_windows_autostart(false);
+        let _ = apply_windows_autostart(false);
         let _ = fs::remove_file(steam_path.join("chronokeep.dll"));
         cr_common::config::unlock_file_readonly(&steam_path.join("cloud_redirect.dll"));
         let _ = fs::remove_file(steam_path.join("cloud_redirect.dll"));
@@ -2033,18 +2367,65 @@ pub(crate) fn read_game_name_from_manifest(acf_path: &Path) -> Option<String> {
     None
 }
 
+fn unescape_vdf_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("\\\\\\\\") {
+        format!("\\\\{}", rest.replace("\\\\", "\\"))
+    } else if let Some(rest) = raw.strip_prefix("\\\\") {
+        format!("\\\\{}", rest.replace("\\\\", "\\"))
+    } else {
+        raw.replace("\\\\", "\\")
+    }
+}
+
+fn normalize_library_folder_key(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        let mut s = raw.replace('/', "\\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut s = raw.into_owned();
+        while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+            s.pop();
+        }
+        s
+    }
+}
+
 pub(crate) fn get_steam_library_folders(steam_path: &Path) -> Vec<PathBuf> {
     let mut folders = vec![steam_path.to_path_buf()];
-    let vdf = steam_path.join("steamapps").join("libraryfolders.vdf");
-    if let Ok(content) = fs::read_to_string(&vdf) {
-        for line in content.lines() {
-            let line = line.trim();
-            if line.to_ascii_lowercase().starts_with("\"path\"") {
-                let parts: Vec<&str> = line.split('"').filter(|s| !s.trim().is_empty()).collect();
-                if parts.len() >= 2 {
-                    let p = PathBuf::from(parts[1].trim());
-                    if p.exists() && !folders.contains(&p) {
-                        folders.push(p);
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(normalize_library_folder_key(steam_path));
+
+    let vdf_candidates = [
+        steam_path.join("steamapps").join("libraryfolders.vdf"),
+        steam_path.join("config").join("libraryfolders.vdf"),
+    ];
+
+    for vdf in &vdf_candidates {
+        if let Ok(content) = fs::read_to_string(vdf) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.to_ascii_lowercase().starts_with("\"path\"") {
+                    let parts: Vec<&str> = line.split('"').filter(|s| !s.trim().is_empty()).collect();
+                    if parts.len() >= 2 {
+                        let raw_path = parts[1].trim();
+                        if raw_path.is_empty() {
+                            continue;
+                        }
+                        let unescaped = unescape_vdf_path(raw_path);
+                        let p = PathBuf::from(unescaped);
+                        if p.exists() {
+                            let key = normalize_library_folder_key(&p);
+                            if seen.insert(key) {
+                                folders.push(p);
+                            }
+                        }
                     }
                 }
             }
@@ -2053,7 +2434,7 @@ pub(crate) fn get_steam_library_folders(steam_path: &Path) -> Vec<PathBuf> {
     folders
 }
 
-fn resolve_game_names_batch(
+pub(crate) fn resolve_game_names_batch(
     app_ids: &[u32],
     libraries: &[PathBuf],
     cache: &mut HashMap<u32, String>,
@@ -2192,152 +2573,8 @@ pub async fn scan_saves(steam_dir: Option<String>, vault_dir: Option<String>) ->
         let v_dir = vault_dir.unwrap_or_else(|| detect_default_vault_dir(None).to_string_lossy().into_owned());
         let steam_path = Path::new(&s_dir);
         let vault_path = Path::new(&v_dir);
-
-        // Map: (account_id, app_id) -> (file_count, total_bytes, source, in_cloud)
-        let mut map: BTreeMap<(u32, u32), (usize, u64, String, bool)> = BTreeMap::new();
-
-        // 1. Escanear Steam userdata
-        let userdata_dir = steam_path.join("userdata");
-        if userdata_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&userdata_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() { continue; }
-                    let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    let Ok(account_id) = acct_str.parse::<u32>() else { continue };
-                    if account_id == 0 { continue; }
-
-                    if let Ok(apps) = fs::read_dir(&p) {
-                        for app_entry in apps.flatten() {
-                            let app_path = app_entry.path();
-                            if !app_path.is_dir() { continue; }
-                            let Some(app_str) = app_path.file_name().and_then(|n| n.to_str()) else { continue };
-                            let Ok(app_id) = app_str.parse::<u32>() else { continue };
-                            if is_system_app_id(app_id) {
-                                continue;
-                            }
-
-                            let remote_dir = app_path.join("remote");
-                            let mut files: Vec<(String, PathBuf)> = Vec::new();
-                            if remote_dir.exists() {
-                                collect_files_recursive(&remote_dir, &remote_dir, &mut files);
-                            }
-                            if !files.is_empty() {
-                                let total_bytes: u64 = files.iter().map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-                                map.insert((account_id, app_id), (files.len(), total_bytes, "steam_userdata".to_string(), false));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Escanear Cofre (Vault)
-        if vault_path.exists() {
-            if let Ok(entries) = fs::read_dir(vault_path) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() { continue; }
-                    let Some(acct_str) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    let Ok(account_id) = acct_str.parse::<u32>() else { continue };
-
-                    if let Ok(apps) = fs::read_dir(&p) {
-                        for app_entry in apps.flatten() {
-                            let app_path = app_entry.path();
-                            if !app_path.is_dir() { continue; }
-                            let Some(app_str) = app_path.file_name().and_then(|n| n.to_str()) else { continue };
-                            let Ok(app_id) = app_str.parse::<u32>() else { continue };
-                            if is_system_app_id(app_id) {
-                                continue;
-                            }
-
-                            let manifest_p = app_path.join("manifest.tsv");
-                            let in_cloud = if manifest_p.exists() {
-                                fs::read_to_string(&manifest_p)
-                                    .map(|c| {
-                                        let m = parse_manifest(&c);
-                                        m.change_number > 0 && !m.files.is_empty()
-                                    })
-                                    .unwrap_or(false)
-                            } else {
-                                false
-                            };
-
-                            let files_dir = app_path.join("files");
-                            let scan_target = if files_dir.exists() { &files_dir } else { &app_path };
-                            let mut files: Vec<(String, PathBuf)> = Vec::new();
-                            collect_files_recursive(scan_target, scan_target, &mut files);
-                            files.retain(|(rel, _)| rel != "manifest.tsv");
-
-                            if !files.is_empty() {
-                                let total_bytes: u64 = files.iter().map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-                                map.entry((account_id, app_id))
-                                    .and_modify(|e| {
-                                        e.0 = e.0.max(files.len());
-                                        e.1 = e.1.max(total_bytes);
-                                        e.2 = "steam_vault".to_string();
-                                        e.3 = e.3 || in_cloud;
-                                    })
-                                    .or_insert((files.len(), total_bytes, "vault_local".to_string(), in_cloud));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let lang = crate::i18n::current_lang(Some(steam_path));
-        let libraries = get_steam_library_folders(steam_path);
-        let tool_apps = scan_local_tool_apps(steam_path);
-        let mut cache = load_app_names_cache();
-
-        let all_app_ids: Vec<u32> = map.keys().map(|(_, app_id)| *app_id).collect();
-        resolve_game_names_batch(&all_app_ids, &libraries, &mut cache);
-
-        let items: Vec<GameSaveItemDto> = map.into_iter()
-            .map(|((account_id, app_id), (file_count, total_bytes, source, in_cloud))| {
-                let name = cache.get(&app_id).cloned().unwrap_or_else(|| format!("AppID {}", app_id));
-                let is_in_steam = source == "steam_userdata" || source == "steam_vault";
-                let (origin, origin_label) = if let Some(&tool_name) = tool_apps.get(&app_id) {
-                    ("tools".to_string(), tool_name.to_string())
-                } else if is_in_steam {
-                    (
-                        "official".to_string(),
-                        if lang.is_pt() {
-                            "Steam Oficial".to_string()
-                        } else {
-                            "Official Steam".to_string()
-                        },
-                    )
-                } else {
-                    (
-                        "vault_only".to_string(),
-                        if lang.is_pt() {
-                            "Arquivado".to_string()
-                        } else {
-                            "Archived".to_string()
-                        },
-                    )
-                };
-
-                GameSaveItemDto {
-                    account_id,
-                    app_id,
-                    name,
-                    file_count,
-                    total_bytes,
-                    total_size_formatted: format_size(total_bytes),
-                    source,
-                    in_local: true,
-                    in_cloud,
-                    origin,
-                    origin_label,
-                }
-            })
-            .collect();
-
-        save_app_names_cache(&cache);
-        items
+        let env = crate::save_location::OsFolderEnv::from_system();
+        crate::save_location::scan_orphan_saves_with_env(steam_path, vault_path, &env)
     })
     .await
     .unwrap_or_default()
@@ -2882,27 +3119,9 @@ pub async fn get_games_catalog(
         // 2. Discover tool apps
         let tool_apps = scan_local_tool_apps(steam_path);
 
-        // 3. Discover official installed apps
+        // 3. Discover installed Steam apps across all Steam libraries
         let libraries = get_steam_library_folders(steam_path);
-        let mut official_installed: HashSet<u32> = HashSet::new();
-        for lib in &libraries {
-            let steamapps = lib.join("steamapps");
-            if let Ok(entries) = fs::read_dir(&steamapps) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.starts_with("appmanifest_") && name_str.ends_with(".acf") {
-                        if let Some(id_str) = name_str.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) {
-                            if let Ok(app_id) = id_str.parse::<u32>() {
-                                if !is_system_app_id(app_id) {
-                                    official_installed.insert(app_id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let installed_apps = crate::games_catalog::scan_installed_steam_apps(steam_path);
 
         // 4. Discover save files from userdata and vault for target_account
         let mut save_info: HashMap<u32, (usize, u64, bool, Option<u64>)> = HashMap::new();
@@ -2993,7 +3212,7 @@ pub async fn get_games_catalog(
                 all_app_ids.insert(app_id);
             }
         }
-        for &app_id in &official_installed {
+        for &app_id in installed_apps.keys() {
             if !is_system_app_id(app_id) {
                 all_app_ids.insert(app_id);
             }
@@ -3020,6 +3239,7 @@ pub async fn get_games_catalog(
         save_app_names_cache(&cache);
 
         // 7. Assemble GameCatalogItemDto
+        let os_env = crate::save_location::OsFolderEnv::from_system();
         let mut catalog: Vec<GameCatalogItemDto> = Vec::with_capacity(all_app_ids.len());
         for app_id in all_app_ids {
             let name = cache.get(&app_id).cloned().unwrap_or_else(|| format!("AppID {}", app_id));
@@ -3064,6 +3284,14 @@ pub async fn get_games_catalog(
             });
 
             let name_resolved = !crate::games_catalog::is_placeholder_app_name(app_id, &name);
+            let orig_loc = crate::save_location::resolve_original_save_location_with_env(
+                app_id,
+                if target_account > 0 { Some(target_account) } else { None },
+                steam_path,
+                vault_path,
+                &os_env,
+                false,
+            );
 
             catalog.push(GameCatalogItemDto {
                 account_id: target_account,
@@ -3086,6 +3314,10 @@ pub async fn get_games_catalog(
                 saves_loaded: true,
                 has_save_hint: file_count > 0 || in_cloud,
                 sources: vec!["local".to_string()],
+                is_installed: installed_apps.contains_key(&app_id),
+                original_save_exists: Some(orig_loc.exists),
+                original_save_path: orig_loc.path,
+                original_save_kind: Some(orig_loc.kind),
             });
         }
 
@@ -4105,6 +4337,240 @@ mod tests {
         assert!(vert.contains(&base64_encode(b"vertical-cover-600x900")));
 
         let _ = fs::remove_dir_all(&steam);
+    }
+
+    // S-13: build_config_from_paths decouples guardian/tray, falls back to gui_prefs.ini, and applies windows_autostart override
+    #[test]
+    fn test_build_config_from_paths_decoupling_defaults_and_autostart_override() {
+        let dir = make_temp_steam_dir("s13_cfg");
+        let ini_path = dir.join("chronokeep.ini");
+        let prefs_file = dir.join("gui_prefs.ini");
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        // (a) Legacy INI with only guardian=false -> guardian=false, new keys default to true
+        fs::write(&ini_path, "guardian=false\r\nautostart=true\r\n").unwrap();
+        let cfg_legacy = build_config_from_paths(&dir_str, &ini_path, &prefs_file, None);
+        assert!(!cfg_legacy.guardian);
+        assert!(cfg_legacy.minimize_to_tray);
+        assert!(cfg_legacy.notify_close_to_tray);
+        assert!(cfg_legacy.launch_gui_with_steam);
+        assert!(cfg_legacy.autostart);
+
+        // (b) Missing chronokeep.ini falls back to gui_prefs.ini
+        let _ = fs::remove_file(&ini_path);
+        fs::write(
+            &prefs_file,
+            "minimize_to_tray=false\r\nnotify_close_to_tray=false\r\nlaunch_gui_with_steam=false\r\n",
+        )
+        .unwrap();
+        let cfg_fallback = build_config_from_paths(&dir_str, &ini_path, &prefs_file, None);
+        assert!(!cfg_fallback.minimize_to_tray);
+        assert!(!cfg_fallback.notify_close_to_tray);
+        assert!(!cfg_fallback.launch_gui_with_steam);
+
+        // (c) windows_autostart = Some(false) overrides autostart=true in INI, and Some(true) overrides autostart=false
+        fs::write(&ini_path, "autostart=true\r\n").unwrap();
+        let cfg_override_false =
+            build_config_from_paths(&dir_str, &ini_path, &prefs_file, Some(false));
+        assert!(!cfg_override_false.autostart);
+
+        fs::write(&ini_path, "autostart=false\r\n").unwrap();
+        let cfg_override_true =
+            build_config_from_paths(&dir_str, &ini_path, &prefs_file, Some(true));
+        assert!(cfg_override_true.autostart);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // S-14: needs_daemon_restart returns true only when static service fields change
+    #[test]
+    fn test_needs_daemon_restart_only_for_static_service_fields() {
+        let base_cfg = ConfigDto {
+            steam_dir: r"C:\Steam".to_string(),
+            vault_dir: r"C:\Vault".to_string(),
+            port: 39771,
+            gdrive_connected: false,
+            max_upload_mb: 512,
+            theme: "dark".to_string(),
+            language: "pt-BR".to_string(),
+            backup_provider: "gdrive".to_string(),
+            debug_mode: false,
+            notifications: true,
+            guardian: true,
+            minimize_to_tray: true,
+            notify_close_to_tray: true,
+            launch_gui_with_steam: true,
+            autostart: false,
+            update_channel: "stable".to_string(),
+        };
+
+        // Changing GUI / dynamic behavior toggles must NOT trigger daemon restart
+        let mut gui_only = base_cfg.clone();
+        gui_only.minimize_to_tray = false;
+        gui_only.notify_close_to_tray = false;
+        gui_only.launch_gui_with_steam = false;
+        gui_only.guardian = false;
+        gui_only.autostart = true;
+        gui_only.notifications = false;
+        gui_only.theme = "light".to_string();
+        gui_only.language = "en-US".to_string();
+        assert!(!needs_daemon_restart(39771, r"C:\Vault", 512, false, &gui_only));
+
+        // Changing port, vault_dir, max_upload_mb, or debug_mode MUST trigger daemon restart
+        let mut port_changed = base_cfg.clone();
+        port_changed.port = 39772;
+        assert!(needs_daemon_restart(39771, r"C:\Vault", 512, false, &port_changed));
+
+        let mut vault_changed = base_cfg.clone();
+        vault_changed.vault_dir = r"D:\NewVault".to_string();
+        assert!(needs_daemon_restart(39771, r"C:\Vault", 512, false, &vault_changed));
+
+        let mut max_changed = base_cfg.clone();
+        max_changed.max_upload_mb = 1024;
+        assert!(needs_daemon_restart(39771, r"C:\Vault", 512, false, &max_changed));
+
+        let mut debug_changed = base_cfg.clone();
+        debug_changed.debug_mode = true;
+        assert!(needs_daemon_restart(39771, r"C:\Vault", 512, false, &debug_changed));
+    }
+
+    // S-15: save_behavior_prefs_to_file writes behavior prefs while preserving all existing gui_prefs.ini keys
+    #[test]
+    fn test_save_behavior_prefs_preserves_other_gui_prefs_keys() {
+        let dir = make_temp_steam_dir("s15_prefs");
+        let prefs_file = dir.join("gui_prefs.ini");
+        fs::write(
+            &prefs_file,
+            "last_steam_dir=C:\\Program Files (x86)\\Steam\r\n\
+             language=pt-BR\r\n\
+             update_channel=beta\r\n\
+             onboarding_completed=true\r\n\
+             steam_api_key=MY_KEY_123\r\n",
+        )
+        .unwrap();
+
+        save_behavior_prefs_to_file(&prefs_file, false, false, true);
+
+        let content = fs::read_to_string(&prefs_file).unwrap();
+        assert!(content.contains("last_steam_dir=C:\\Program Files (x86)\\Steam"));
+        assert!(content.contains("language=pt-BR"));
+        assert!(content.contains("update_channel=beta"));
+        assert!(content.contains("onboarding_completed=true"));
+        assert!(content.contains("steam_api_key=MY_KEY_123"));
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "minimize_to_tray"),
+            Some(false)
+        );
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "notify_close_to_tray"),
+            Some(false)
+        );
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "launch_gui_with_steam"),
+            Some(true)
+        );
+
+        // Updating again must not duplicate keys
+        save_behavior_prefs_to_file(&prefs_file, true, false, false);
+        let updated = fs::read_to_string(&prefs_file).unwrap();
+        assert_eq!(
+            updated
+                .lines()
+                .filter(|l| l.trim().to_ascii_lowercase().starts_with("minimize_to_tray="))
+                .count(),
+            1
+        );
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "minimize_to_tray"),
+            Some(true)
+        );
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "launch_gui_with_steam"),
+            Some(false)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // One-time tray notice: persisting notify_close_to_tray=false writes ONLY to gui_prefs.ini
+    // (never touching chronokeep.ini during CloseRequested), overrides legacy chronokeep.ini=true,
+    // silences subsequent close-to-tray notifications, and allows re-enabling later.
+    #[test]
+    fn test_save_notify_close_to_tray_pref_persists_once_and_silences_subsequent_close() {
+        let dir = make_temp_steam_dir("tray_notice_once");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let ini_path = dir.join("chronokeep.ini");
+        let prefs_file = dir.join("gui_prefs.ini");
+
+        let original_ini = "# ChronoKeep Configuration\r\n\
+             port=39771\r\n\
+             guardian=true\r\n\
+             minimize_to_tray=true\r\n\
+             notify_close_to_tray=true\r\n\
+             gdrive_refresh_token=keep-me-token\r\n";
+        fs::write(&ini_path, original_ini).unwrap();
+        fs::write(
+            &prefs_file,
+            "last_steam_dir=C:\\Steam\r\n\
+             language=pt-BR\r\n\
+             minimize_to_tray=true\r\n",
+        )
+        .unwrap();
+
+        // First close: gui_prefs.ini has no key yet -> falls back to chronokeep.ini (true)
+        let first_notify = load_effective_notify_close_to_tray_from_paths(Some(&dir), &prefs_file);
+        assert!(first_notify);
+        assert_eq!(
+            crate::tray_policy::decide_close_action(false, true, first_notify),
+            crate::tray_policy::CloseAction::HideToTray {
+                show_notification: true
+            }
+        );
+
+        // Consume one-time notification -> writes ONLY to gui_prefs.ini
+        save_notify_close_to_tray_to_paths(&prefs_file, false);
+
+        // chronokeep.ini MUST remain completely untouched (still notify_close_to_tray=true)
+        let ini_after = fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(ini_after, original_ini);
+
+        // gui_prefs.ini updated & all other keys preserved
+        let prefs_after = fs::read_to_string(&prefs_file).unwrap();
+        assert!(prefs_after.contains("last_steam_dir=C:\\Steam"));
+        assert!(prefs_after.contains("language=pt-BR"));
+        assert_eq!(
+            cr_common::config::load_bool_key_from_ini(&prefs_file, "notify_close_to_tray"),
+            Some(false)
+        );
+
+        // Both load_effective_notify_close_to_tray_from_paths and build_config_from_paths read gui_prefs.ini FIRST
+        let second_notify = load_effective_notify_close_to_tray_from_paths(Some(&dir), &prefs_file);
+        assert!(!second_notify);
+        assert_eq!(
+            crate::tray_policy::decide_close_action(false, true, second_notify),
+            crate::tray_policy::CloseAction::HideToTray {
+                show_notification: false
+            }
+        );
+
+        let cfg_after = build_config_from_paths(&dir_str, &ini_path, &prefs_file, None);
+        assert!(!cfg_after.notify_close_to_tray);
+
+        // User can re-enable later -> returns true again
+        save_notify_close_to_tray_to_paths(&prefs_file, true);
+        let reenabled_notify =
+            load_effective_notify_close_to_tray_from_paths(Some(&dir), &prefs_file);
+        assert!(reenabled_notify);
+        let cfg_reenabled = build_config_from_paths(&dir_str, &ini_path, &prefs_file, None);
+        assert!(cfg_reenabled.notify_close_to_tray);
+        assert_eq!(
+            crate::tray_policy::decide_close_action(false, true, reenabled_notify),
+            crate::tray_policy::CloseAction::HideToTray {
+                show_notification: true
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

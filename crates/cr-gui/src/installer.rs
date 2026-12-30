@@ -145,13 +145,24 @@ pub fn run_silent_install() -> i32 {
 
     let _ = fs::create_dir_all(&vault_dir_str);
 
-    let ini_content = format!(
+    let mut ini_content = format!(
         "# Configuracao do ChronoKeep (Modo Silencioso)\r\n\
          port={}\r\n\
          vault_dir={}\r\n\
-         dll_name=chronokeep.dll\r\n",
+         dll_name=chronokeep.dll\r\n\
+         notifications=true\r\n\
+         guardian=true\r\n\
+         minimize_to_tray=true\r\n\
+         notify_close_to_tray=true\r\n\
+         launch_gui_with_steam=true\r\n\
+         autostart=false\r\n",
         port, vault_dir_str
     );
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if crate::tray_policy::is_persistable_gui_exe_path(&cur_exe) {
+            ini_content.push_str(&format!("gui_exe_path={}\r\n", cur_exe.to_string_lossy()));
+        }
+    }
     let ini_path = steam_dir.join("chronokeep.ini");
     let _ = fs::write(&ini_path, ini_content);
 
