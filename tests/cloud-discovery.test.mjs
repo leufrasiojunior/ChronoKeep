@@ -1547,8 +1547,9 @@ test("S-18: defaults to active local Steam account, deduplicates CONTROL Resonan
   assert.equal(select.value, "182447275", "must default to active local account 182447275");
 
   // Counts and matchesActiveGameFilters deduplicate CONTROL Resonant for account 182447275
+  // With default showAllGames=false, In Cloud still displays the uninstalled cloud game (1) while local All tab shows 0
   assert.equal(elements.get("games-count-cloud").textContent, 1);
-  assert.equal(elements.get("games-count-all").textContent, 1);
+  assert.equal(elements.get("games-count-all").textContent, 0);
 
   const cloudVisible = sandbox.window.gameCatalogStore
     .getAllGames()
@@ -1557,7 +1558,9 @@ test("S-18: defaults to active local Steam account, deduplicates CONTROL Resonan
   assert.equal(cloudVisible[0].app_id, 3669870);
   assert.equal(cloudVisible[0].cloud_account_id, 182447275);
 
-  // Also deduplicated in "all" tab
+  // Enable "Show all games" to verify deduplication in the "all" tab as well
+  sandbox.window.setShowAllGames(true);
+  assert.equal(elements.get("games-count-all").textContent, 1);
   vm.runInContext(`activeGameFilter = "all";`, sandbox);
   const allVisible = sandbox.window.gameCatalogStore
     .getAllGames()

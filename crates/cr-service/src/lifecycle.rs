@@ -202,3 +202,190 @@ pub fn log_debug(log_path: &Path, msg: &str) {
         }
     }
 }
+
+static LAST_GUI_LAUNCH_STEAM_PID: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiLaunchPlan {
+    Disabled,
+    MissingExecutable { configured_path: Option<PathBuf> },
+    Launch(PathBuf),
+}
+
+pub fn try_claim_steam_gui_launch(slot: &AtomicU32, steam_pid: u32) -> bool {
+    if steam_pid == 0 {
+        return false;
+    }
+    slot.swap(steam_pid, Ordering::AcqRel) != steam_pid
+}
+
+pub fn resolve_gui_launch_plan(steam_dir: &Path) -> GuiLaunchPlan {
+    if !cr_common::config::load_launch_gui_with_steam(Some(steam_dir)) {
+        return GuiLaunchPlan::Disabled;
+    }
+
+    let configured = cr_common::config::load_gui_exe_path(Some(steam_dir));
+    if let Some(ref p) = configured {
+        if p.is_file() {
+            return GuiLaunchPlan::Launch(p.clone());
+        }
+    }
+
+    if configured.is_none() {
+        let fallback = steam_dir.join("ChronoKeep.exe");
+        if fallback.is_file() {
+            return GuiLaunchPlan::Launch(fallback);
+        }
+    }
+
+    GuiLaunchPlan::MissingExecutable {
+        configured_path: configured,
+    }
+}
+
+pub fn maybe_launch_gui_for_steam(steam_dir: PathBuf, steam_pid: u32, log_path: Arc<PathBuf>) {
+    if !try_claim_steam_gui_launch(&LAST_GUI_LAUNCH_STEAM_PID, steam_pid) {
+        return;
+    }
+
+    std::thread::spawn(move || match resolve_gui_launch_plan(&steam_dir) {
+        GuiLaunchPlan::Disabled => {
+            log_debug(
+                &log_path,
+                "[AutoLaunch] Abertura automatica da GUI com a Steam desativada.",
+            );
+        }
+        GuiLaunchPlan::MissingExecutable { configured_path } => {
+            log_msg(
+                &log_path,
+                &format!(
+                    "[INFO] [AutoLaunch] ChronoKeep.exe nao encontrado no caminho salvo ({:?}); ignorando abertura automatica sem afetar a Steam.",
+                    configured_path
+                ),
+            );
+        }
+        GuiLaunchPlan::Launch(exe_path) => {
+            let mut cmd = std::process::Command::new(&exe_path);
+            cmd.arg("--minimized");
+            if let Some(parent) = exe_path.parent() {
+                cmd.current_dir(parent);
+            }
+
+            match cmd.spawn() {
+                Ok(_) => {
+                    log_msg(
+                        &log_path,
+                        &format!(
+                            "[INFO] [AutoLaunch] Iniciando ChronoKeep GUI minimizado na bandeja: {}",
+                            exe_path.display()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    log_msg(
+                        &log_path,
+                        &format!(
+                            "[WARN] [AutoLaunch] Nao foi possivel iniciar ChronoKeep GUI ({}): {}",
+                            exe_path.display(),
+                            err
+                        ),
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ck_test_lifecycle_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_try_claim_steam_gui_launch_deduplicates_pid_and_ignores_zero() {
+        let slot = AtomicU32::new(0);
+        assert!(!try_claim_steam_gui_launch(&slot, 0));
+        assert!(try_claim_steam_gui_launch(&slot, 4242));
+        assert!(!try_claim_steam_gui_launch(&slot, 4242));
+        assert!(try_claim_steam_gui_launch(&slot, 5353));
+        assert!(!try_claim_steam_gui_launch(&slot, 5353));
+    }
+
+    #[test]
+    fn test_resolve_gui_launch_plan_enabled_disabled_and_missing() {
+        let dir = make_temp_dir("s5_plan");
+        let ini_path = dir.join("chronokeep.ini");
+
+        // 1. Disabled -> GuiLaunchPlan::Disabled
+        fs::write(&ini_path, "launch_gui_with_steam=false\r\n").unwrap();
+        assert_eq!(resolve_gui_launch_plan(&dir), GuiLaunchPlan::Disabled);
+
+        // 2. Enabled with existing gui_exe_path -> Launch(path)
+        let fake_exe = dir.join("portable").join("ChronoKeep.exe");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::write(&fake_exe, b"fake-exe").unwrap();
+        fs::write(
+            &ini_path,
+            format!(
+                "launch_gui_with_steam=true\r\ngui_exe_path={}\r\n",
+                fake_exe.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gui_launch_plan(&dir),
+            GuiLaunchPlan::Launch(fake_exe.clone())
+        );
+
+        // 3. Enabled with moved/missing configured path -> MissingExecutable { configured_path: Some(...) }
+        let missing_exe = dir.join("moved_away").join("ChronoKeep.exe");
+        fs::write(
+            &ini_path,
+            format!(
+                "launch_gui_with_steam=true\r\ngui_exe_path={}\r\n",
+                missing_exe.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gui_launch_plan(&dir),
+            GuiLaunchPlan::MissingExecutable {
+                configured_path: Some(missing_exe),
+            }
+        );
+
+        // 4. Enabled with no configured path and no ChronoKeep.exe in steam_dir -> MissingExecutable { configured_path: None }
+        fs::write(&ini_path, "launch_gui_with_steam=true\r\n").unwrap();
+        assert_eq!(
+            resolve_gui_launch_plan(&dir),
+            GuiLaunchPlan::MissingExecutable {
+                configured_path: None,
+            }
+        );
+
+        // 5. Fallback when no gui_exe_path is configured, but ChronoKeep.exe exists in steam_dir
+        let steam_exe = dir.join("ChronoKeep.exe");
+        fs::write(&steam_exe, b"fallback-exe").unwrap();
+        assert_eq!(
+            resolve_gui_launch_plan(&dir),
+            GuiLaunchPlan::Launch(steam_exe)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

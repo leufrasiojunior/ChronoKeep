@@ -26,6 +26,9 @@ let appConfig = {
   debug_mode: false,
   notifications: true,
   guardian: true,
+  minimize_to_tray: true,
+  notify_close_to_tray: true,
+  launch_gui_with_steam: true,
   autostart: false,
   update_channel: "stable",
 };
@@ -132,8 +135,25 @@ function formatSaveSource(source) {
   if (norm === "vault_local" || norm === "cofre local" || norm === "local vault") {
     return t("saves.source_vault_local");
   }
+  if (norm === "autocloud") {
+    return t("saves.source_autocloud");
+  }
+  if (norm === "autocloud_vault" || norm === "autocloud + cofre" || norm === "autocloud + vault") {
+    return t("saves.source_autocloud_vault");
+  }
+  if (norm === "steam_autocloud" || norm === "steam + autocloud") {
+    return t("saves.source_steam_autocloud");
+  }
+  if (
+    norm === "steam_autocloud_vault" ||
+    norm === "steam + autocloud + cofre" ||
+    norm === "steam + autocloud + vault"
+  ) {
+    return t("saves.source_steam_autocloud_vault");
+  }
   return source;
 }
+window.formatSaveSource = formatSaveSource;
 
 function applyLanguage(pref, refreshDynamic = true) {
   const normalizedPref = pref || "system";
@@ -210,6 +230,60 @@ function refreshSystemInfoUI() {
   refreshBetaIndicators();
 }
 
+function syncBehaviorSettingsUI() {
+  const checkNotif = document.getElementById("check-notifications");
+  if (checkNotif) {
+    checkNotif.checked = appConfig.notifications !== false;
+  }
+
+  const trayEnabled = appConfig.minimize_to_tray !== false;
+  const checkMinimizeTray = document.getElementById("check-minimize-to-tray");
+  if (checkMinimizeTray) {
+    checkMinimizeTray.checked = trayEnabled;
+  }
+
+  const checkNotifyClose = document.getElementById("check-notify-close-to-tray");
+  if (checkNotifyClose) {
+    checkNotifyClose.checked = appConfig.notify_close_to_tray !== false;
+    checkNotifyClose.disabled = !trayEnabled;
+  }
+
+  const rowNotifyClose = document.getElementById("row-notify-close-to-tray");
+  if (rowNotifyClose && rowNotifyClose.classList) {
+    rowNotifyClose.classList.toggle("is-disabled", !trayEnabled);
+  }
+
+  const checkLaunchSteam = document.getElementById("check-launch-gui-with-steam");
+  if (checkLaunchSteam) {
+    checkLaunchSteam.checked = appConfig.launch_gui_with_steam !== false;
+  }
+
+  const checkGuardian = document.getElementById("check-guardian");
+  if (checkGuardian) {
+    checkGuardian.checked = appConfig.guardian !== false;
+  }
+
+  const checkAutostart = document.getElementById("check-autostart");
+  if (checkAutostart) {
+    checkAutostart.checked = !!appConfig.autostart;
+  }
+}
+
+async function refreshWindowsAutostartState() {
+  try {
+    const real = await invokeBackend("get_windows_autostart_state");
+    if (typeof real === "boolean") {
+      appConfig.autostart = real;
+      const checkAutostart = document.getElementById("check-autostart");
+      if (checkAutostart) {
+        checkAutostart.checked = real;
+      }
+    }
+  } catch (err) {
+    console.debug("refreshWindowsAutostartState failed:", err);
+  }
+}
+
 async function reloadSystemState() {
   try {
     const sysInfo = await invokeBackend("get_system_info");
@@ -223,6 +297,7 @@ async function reloadSystemState() {
       if (!appConfig.vault_dir) {
         appConfig.vault_dir = defaultVaultDir;
       }
+      syncBehaviorSettingsUI();
     }
     await checkDaemon();
   } catch (err) {
@@ -243,6 +318,9 @@ function refreshDynamicUI() {
   if (typeof updateGamesCounts === "function") {
     updateGamesCounts();
   }
+  if (typeof updateHiddenGamesButtonBadge === "function") {
+    updateHiddenGamesButtonBadge();
+  }
   if (typeof renderCloudAccountFilterSelect === "function") {
     renderCloudAccountFilterSelect();
   }
@@ -256,8 +334,17 @@ function refreshDynamicUI() {
   if (gamesPage && gamesPage.classList.contains("active") && typeof renderGamesCatalog === "function") {
     renderGamesCatalog();
   }
+  if (typeof isHiddenGamesModalOpen === "function" && isHiddenGamesModalOpen()) {
+    renderHiddenGamesModal();
+  }
   if (typeof isGameDetailModalOpen === "function" && isGameDetailModalOpen() && selectedGame) {
     refreshOpenGameDetailModal(selectedGame);
+    if (typeof updateDetailOriginalSaveButton === "function") {
+      updateDetailOriginalSaveButton(
+        document.getElementById("btn-detail-open-original-save"),
+        detailOriginalSaveLastResult
+      );
+    }
     if (currentDetailSaveDetails && typeof renderGameSaveDetailsSection === "function") {
       renderGameSaveDetailsSection(selectedGame, currentDetailSaveDetails);
     }
@@ -265,6 +352,9 @@ function refreshDynamicUI() {
   const logsPage = document.getElementById("page-logs");
   if (logsPage && logsPage.classList.contains("active")) {
     loadLogs();
+  }
+  if (typeof updateLogSelectionUI === "function") {
+    updateLogSelectionUI();
   }
   if (onboardingWizard && onboardingWizard.getState().isOpen) {
     renderOnboardingWizard(onboardingWizard.getState());
@@ -791,6 +881,8 @@ function navigateToPage(pageId, targetElementId = null) {
 
   if (pageId === "logs") {
     loadLogs();
+  } else if (pageId === "settings") {
+    refreshWindowsAutostartState();
   } else if (pageId === "cloud-saves") {
     scanSaves();
   } else if (pageId === "games") {
@@ -1060,19 +1152,8 @@ async function loadInitialData() {
         updateLogAutoRefreshState();
       }
 
-      // Sync notifications, guardian, and autostart toggles
-      const checkNotif = document.getElementById("check-notifications");
-      if (checkNotif) {
-        checkNotif.checked = appConfig.notifications !== false;
-      }
-      const checkGuardian = document.getElementById("check-guardian");
-      if (checkGuardian) {
-        checkGuardian.checked = appConfig.guardian !== false;
-      }
-      const checkAutostart = document.getElementById("check-autostart");
-      if (checkAutostart) {
-        checkAutostart.checked = !!appConfig.autostart;
-      }
+      // Sync notifications, tray, steam auto-launch, guardian, and autostart toggles
+      syncBehaviorSettingsUI();
 
       // Load Steam Web API Key
       try {
@@ -1087,6 +1168,8 @@ async function loadInitialData() {
     }
 
     refreshBetaIndicators();
+
+    loadHiddenGames().catch((err) => console.debug("[ChronoKeep Hidden] startup load error:", err));
 
     await checkDaemon();
 
@@ -1354,6 +1437,10 @@ function setupActionHandlers() {
     const langEl = document.getElementById("select-language");
     const channelEl = document.getElementById("select-update-channel");
 
+    const checkMinimizeTray = document.getElementById("check-minimize-to-tray");
+    const checkNotifyClose = document.getElementById("check-notify-close-to-tray");
+    const checkLaunchSteam = document.getElementById("check-launch-gui-with-steam");
+
     const newCfg = {
       steam_dir: steamDirEl ? steamDirEl.value.trim() : appConfig.steam_dir,
       vault_dir: vaultDirEl ? vaultDirEl.value.trim() : appConfig.vault_dir,
@@ -1366,6 +1453,9 @@ function setupActionHandlers() {
       debug_mode: !!appConfig.debug_mode,
       notifications: document.getElementById("check-notifications") ? document.getElementById("check-notifications").checked : (appConfig.notifications !== false),
       guardian: document.getElementById("check-guardian") ? document.getElementById("check-guardian").checked : (appConfig.guardian !== false),
+      minimize_to_tray: checkMinimizeTray ? checkMinimizeTray.checked : (appConfig.minimize_to_tray !== false),
+      notify_close_to_tray: checkNotifyClose ? checkNotifyClose.checked : (appConfig.notify_close_to_tray !== false),
+      launch_gui_with_steam: checkLaunchSteam ? checkLaunchSteam.checked : (appConfig.launch_gui_with_steam !== false),
       autostart: document.getElementById("check-autostart") ? document.getElementById("check-autostart").checked : !!appConfig.autostart,
       update_channel: channelEl ? channelEl.value : (appConfig.update_channel || "stable"),
     };
@@ -1385,6 +1475,7 @@ function setupActionHandlers() {
       }
 
       appConfig = { ...appConfig, ...newCfg };
+      syncBehaviorSettingsUI();
       applyTheme(newCfg.theme);
       applyLanguage(newCfg.language, true);
       refreshBetaIndicators();
@@ -1396,15 +1487,29 @@ function setupActionHandlers() {
       }
     } else {
       showToast(res ? res.message : t("common.save_error"));
+      await refreshWindowsAutostartState();
     }
   };
 
   document.getElementById("btn-save-config")?.addEventListener("click", () => saveSettings("config-feedback"));
   document.getElementById("btn-save-providers")?.addEventListener("click", () => saveSettings("providers-feedback"));
 
-  // Windows Notifications, Guardian & Autostart toggles: immediate persistence
+  // Windows Notifications & Behavior/Startup toggles: immediate persistence
   document.getElementById("check-notifications")?.addEventListener("change", (e) => {
     appConfig.notifications = e.target.checked;
+    saveSettings("config-feedback");
+  });
+  document.getElementById("check-minimize-to-tray")?.addEventListener("change", (e) => {
+    appConfig.minimize_to_tray = e.target.checked;
+    syncBehaviorSettingsUI();
+    saveSettings("config-feedback");
+  });
+  document.getElementById("check-notify-close-to-tray")?.addEventListener("change", (e) => {
+    appConfig.notify_close_to_tray = e.target.checked;
+    saveSettings("config-feedback");
+  });
+  document.getElementById("check-launch-gui-with-steam")?.addEventListener("change", (e) => {
+    appConfig.launch_gui_with_steam = e.target.checked;
     saveSettings("config-feedback");
   });
   document.getElementById("check-guardian")?.addEventListener("change", (e) => {
@@ -1455,9 +1560,10 @@ function setupActionHandlers() {
       renderSavesTable();
     });
   };
+  setupTab("tab-btn-all", "all");
+  setupTab("tab-btn-uninstalled", "uninstalled");
   setupTab("tab-btn-tools", "tools");
   setupTab("tab-btn-official", "official");
-  setupTab("tab-btn-all", "all");
 
   // Saves search input
   document.getElementById("input-search-saves")?.addEventListener("input", (e) => {
@@ -1489,7 +1595,10 @@ function setupActionHandlers() {
   const btnCopyLog = document.getElementById("btn-copy-log");
 
   btnRefreshLog?.addEventListener("click", () => loadLogs(false));
-  selectLogTarget?.addEventListener("change", () => loadLogs(false));
+  selectLogTarget?.addEventListener("change", () => {
+    clearLogLineSelection();
+    loadLogs(false);
+  });
 
   checkLogDebug?.addEventListener("change", async () => {
     const enabled = checkLogDebug.checked;
@@ -1511,15 +1620,11 @@ function setupActionHandlers() {
 
   btnCopyLog?.addEventListener("click", async () => {
     if (!currentRawLogText) return;
-    try {
-      await navigator.clipboard.writeText(currentRawLogText);
-      const prevText = btnCopyLog.textContent;
-      btnCopyLog.textContent = t("logs.btn_copied");
-      showToast(t("logs.toast_copied"));
-      setTimeout(() => {
-        btnCopyLog.textContent = prevText;
-      }, 2000);
-    } catch (_) {}
+    await copyTextToClipboard(currentRawLogText, t("logs.toast_copied"));
+    btnCopyLog.textContent = t("logs.btn_copied");
+    setTimeout(() => {
+      btnCopyLog.textContent = t("logs.btn_copy");
+    }, 2000);
   });
 
   btnClearLog?.addEventListener("click", async () => {
@@ -1528,8 +1633,11 @@ function setupActionHandlers() {
     const steamDir = inputSteam || appConfig.steam_dir;
     const res = await invokeBackend("clear_log", { logName: target, steamDir: steamDir || null });
     showToast(res ? res.message : t("logs.toast_cleared"));
+    clearLogLineSelection();
     loadLogs(false);
   });
+
+  setupLogSelectionHandlers();
 
   // Updates actions
   document.getElementById("btn-home-check-updates")?.addEventListener("click", () => {
@@ -1619,11 +1727,24 @@ function setupActionHandlers() {
 }
 
 // --------------------------------------------------------------------------
-// Saves Scanner & Renderer (Tools vs Official Steam vs All)
+// Saves Scanner & Renderer (All vs Not Installed vs Tools vs Official Steam)
 // --------------------------------------------------------------------------
 let cachedSavesList = [];
-let currentSavesTab = "tools";
+let hasScannedSavesOnce = false;
+let currentSavesTab = "all";
 let savesSearchQuery = "";
+
+const ORIGINAL_SAVE_FOLDER_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="2.5"></circle></svg>`;
+
+function isOrphanItemUninstalled(item) {
+  return Boolean(item && (item.orphan_reason === "uninstalled_game" || item.is_installed === false));
+}
+
+function getOrphanStatusLabel(item) {
+  return isOrphanItemUninstalled(item)
+    ? t("saves.status_uninstalled")
+    : t("saves.status_pending_migration");
+}
 
 function getOriginLabel(item) {
   if (item.origin === "tools") {
@@ -1647,25 +1768,110 @@ function getBadgeHtml(item) {
 }
 
 function updateSavesCounts() {
+  const uninstalledCount = cachedSavesList.filter((i) => isOrphanItemUninstalled(i)).length;
   const toolsCount = cachedSavesList.filter((i) => i.origin === "tools").length;
   const officialCount = cachedSavesList.filter((i) => i.origin === "official").length;
   const allCount = cachedSavesList.length;
 
+  const countUninstalledEl = document.getElementById("count-uninstalled");
   const countToolsEl = document.getElementById("count-tools");
   const countOfficialEl = document.getElementById("count-official");
   const countAllEl = document.getElementById("count-all");
 
+  if (countUninstalledEl) countUninstalledEl.textContent = uninstalledCount;
   if (countToolsEl) countToolsEl.textContent = toolsCount;
   if (countOfficialEl) countOfficialEl.textContent = officialCount;
   if (countAllEl) countAllEl.textContent = allCount;
 }
+window.updateSavesCounts = updateSavesCounts;
+
+async function openOriginalSaveLocation(appId, accountId = null, options = {}) {
+  const numericAppId = Number(appId) || 0;
+  const numericAcctId = accountId != null && Number(accountId) > 0 ? Number(accountId) : null;
+  const strictAccount = Boolean(options && options.strictAccount);
+  const triggerBtn = options && options.triggerBtn ? options.triggerBtn : null;
+
+  const inputSteam = document.getElementById("input-steam-dir")?.value?.trim();
+  const inputVault = document.getElementById("input-vault-dir")?.value?.trim();
+  const steamDir = inputSteam || appConfig.steam_dir || null;
+  const vaultDir = inputVault || appConfig.vault_dir || null;
+
+  try {
+    const res = await invokeBackend("open_original_save_location", {
+      appId: numericAppId,
+      accountId: numericAcctId,
+      steamDir,
+      vaultDir,
+      strictAccount,
+    });
+
+    if (!res || !res.success) {
+      const msg = (res && res.message) || t("games.toast_original_save_not_found");
+      showToast(msg, 4500);
+
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        if (triggerBtn.classList && typeof triggerBtn.classList.add === "function") {
+          triggerBtn.classList.add("btn-save-location-unavailable");
+        }
+        triggerBtn.title =
+          (res && res.message) ||
+          (strictAccount
+            ? t("saves.btn_open_original_unavailable")
+            : t("games.btn_open_original_save_unavailable"));
+      }
+
+      // Sync cachedSavesList row state if folder disappeared after scan
+      if (Array.isArray(cachedSavesList)) {
+        for (const item of cachedSavesList) {
+          if (
+            item.app_id === numericAppId &&
+            (!strictAccount || numericAcctId == null || item.account_id === numericAcctId)
+          ) {
+            item.original_save_exists = false;
+            item.original_save_path = null;
+          }
+        }
+      }
+
+      // Sync store & detail modal state if applicable
+      if (typeof gameCatalogStore !== "undefined" && gameCatalogStore) {
+        const entry = gameCatalogStore.getGame(numericAppId);
+        if (entry) {
+          entry.original_save_exists = false;
+          entry.original_save_path = null;
+        }
+      }
+      if (selectedGame && selectedGame.app_id === numericAppId) {
+        selectedGame.original_save_exists = false;
+        selectedGame.original_save_path = null;
+        detailOriginalSaveLastResult = {
+          app_id: numericAppId,
+          account_id: numericAcctId || 0,
+          exists: false,
+          path: null,
+          kind: "unknown",
+          status: "not_found",
+          message: msg,
+        };
+      }
+    }
+    return res;
+  } catch (err) {
+    const msg = String(err || t("games.toast_original_save_not_found"));
+    showToast(msg, 4500);
+    return { success: false, message: msg };
+  }
+}
+window.openOriginalSaveLocation = openOriginalSaveLocation;
 
 function renderSavesTable() {
   const tbody = document.getElementById("tbody-saves");
   if (!tbody) return;
 
   if (!cachedSavesList || cachedSavesList.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="9" class="empty-state">${escapeHtml(t("saves.empty_initial"))}</td></tr>`;
+    const emptyMsg = hasScannedSavesOnce ? t("saves.empty_none_found") : t("saves.empty_initial");
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-state">${escapeHtml(emptyMsg)}</td></tr>`;
     bindOrphanCheckboxes();
     updateSelectionUI();
     return;
@@ -1673,6 +1879,7 @@ function renderSavesTable() {
 
   // 1. Filter by active tab
   let filtered = cachedSavesList.filter((item) => {
+    if (currentSavesTab === "uninstalled") return isOrphanItemUninstalled(item);
     if (currentSavesTab === "tools") return item.origin === "tools";
     if (currentSavesTab === "official") return item.origin === "official";
     return true; // 'all'
@@ -1683,10 +1890,13 @@ function renderSavesTable() {
     const q = savesSearchQuery.toLowerCase();
     filtered = filtered.filter((item) => {
       const originLbl = getOriginLabel(item).toLowerCase();
+      const statusLbl = getOrphanStatusLabel(item).toLowerCase();
       return (
         (item.name && item.name.toLowerCase().includes(q)) ||
         (item.app_id && item.app_id.toString().includes(q)) ||
-        originLbl.includes(q)
+        (item.account_id && item.account_id.toString().includes(q)) ||
+        originLbl.includes(q) ||
+        statusLbl.includes(q)
       );
     });
   }
@@ -1695,6 +1905,8 @@ function renderSavesTable() {
     let msg = escapeHtml(t("saves.empty_filter"));
     if (savesSearchQuery) {
       msg = escapeHtml(t("saves.empty_search", { query: savesSearchQuery }));
+    } else if (currentSavesTab === "uninstalled") {
+      msg = escapeHtml(t("saves.empty_uninstalled"));
     } else if (currentSavesTab === "tools") {
       msg = escapeHtml(t("saves.empty_tools"));
     } else if (currentSavesTab === "official") {
@@ -1707,8 +1919,17 @@ function renderSavesTable() {
   }
 
   tbody.innerHTML = filtered
-    .map(
-      (item) => `
+    .map((item) => {
+      const uninstalled = isOrphanItemUninstalled(item);
+      const statusBadgeClass = uninstalled ? "badge-orphan-uninstalled" : "badge-orphan-migration";
+      const statusLabel = getOrphanStatusLabel(item);
+      const accountText = t("saves.account_label", { account: item.account_id });
+      const hasOriginalSave = Boolean(item.original_save_exists);
+      const origBtnHtml = hasOriginalSave
+        ? `<button type="button" class="btn-open-original-save" data-action="open-original-save" aria-label="${escapeHtml(t("saves.btn_open_original_aria"))}" title="${escapeHtml(t("saves.btn_open_original_title", { path: item.original_save_path || "" }))}" onclick="openOriginalSaveLocation(${item.app_id}, ${item.account_id}, { strictAccount: true, triggerBtn: this })">${ORIGINAL_SAVE_FOLDER_ICON_SVG}</button>`
+        : `<button type="button" class="btn-open-original-save btn-save-location-unavailable" data-action="open-original-save" disabled aria-label="${escapeHtml(t("saves.btn_open_original_aria"))}" title="${escapeHtml(t("saves.btn_open_original_unavailable"))}">${ORIGINAL_SAVE_FOLDER_ICON_SVG}</button>`;
+
+      return `
       <tr data-appid="${item.app_id}" data-accountid="${item.account_id}">
         <td style="text-align: center;">
           <input type="checkbox" class="orphan-checkbox" 
@@ -1719,7 +1940,15 @@ function renderSavesTable() {
                  data-files="${item.file_count}">
         </td>
         <td><strong>${item.app_id}</strong></td>
-        <td><span class="game-title">${escapeHtml(item.name)}</span></td>
+        <td>
+          <div class="orphan-game-cell">
+            <span class="game-title">${escapeHtml(item.name)}</span>
+            <div class="orphan-meta-row">
+              <span class="${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+              <span class="orphan-account-tag">${escapeHtml(accountText)}</span>
+            </div>
+          </div>
+        </td>
         <td>${getBadgeHtml(item)}</td>
         <td>${escapeHtml(t("saves.files_count", { count: item.file_count }))}</td>
         <td>${item.total_size_formatted}</td>
@@ -1734,18 +1963,22 @@ function renderSavesTable() {
           }
         </td>
         <td style="text-align: center;">
-          <button class="btn btn-secondary btn-sm" onclick="syncGameSave(${item.app_id}, ${item.account_id}, this, ${item.total_bytes}, '${escapeHtml(item.name).replace(/'/g, "\\'")}')">
-            ${escapeHtml(t("saves.btn_sync"))}
-          </button>
+          <div class="orphan-actions-cell">
+            ${origBtnHtml}
+            <button class="btn btn-secondary btn-sm" onclick="syncGameSave(${item.app_id}, ${item.account_id}, this, ${item.total_bytes}, '${escapeHtml(item.name).replace(/'/g, "\\'")}')">
+              ${escapeHtml(t("saves.btn_sync"))}
+            </button>
+          </div>
         </td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 
   bindOrphanCheckboxes();
   updateSelectionUI();
 }
+window.renderSavesTable = renderSavesTable;
 
 function getScanBtnDefaultHtml() {
   return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg> <span data-i18n="saves.btn_scan">${escapeHtml(t("saves.btn_scan"))}</span>`;
@@ -1782,6 +2015,7 @@ async function scanSaves() {
     });
 
     cachedSavesList = items || [];
+    hasScannedSavesOnce = true;
     updateSavesCounts();
     renderSavesTable();
   } catch (e) {
@@ -1793,6 +2027,7 @@ async function scanSaves() {
     }
   }
 }
+window.scanSaves = scanSaves;
 
 function escapeHtml(text) {
   if (!text) return "";
@@ -2047,6 +2282,7 @@ async function syncSelectedSaves() {
   }
   updateSelectionUI();
 }
+window.syncSelectedSaves = syncSelectedSaves;
 
 // --------------------------------------------------------------------------
 // Manual Game Save Sync
@@ -2227,6 +2463,726 @@ let activeLocalSteamAccount = 0;
 let selectedCloudAccountFilter = "all"; // "all" | String(accountId)
 let cloudAccountFilterUserSelected = false;
 let isMetadataRefreshInFlight = false;
+
+let showAllGames = false;
+const hiddenGamesMap = new Map(); // app_id (number) -> { app_id, name, hidden_at_ts }
+let hiddenGamesLoaded = false;
+let hiddenGamesLoadPromise = null;
+
+const HIDE_GAME_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+
+function isHiddenPlaceholderName(appId, name) {
+  if (typeof name !== "string") return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  return trimmed.toLowerCase() === "appid " + appId;
+}
+
+function getShowAllGames() {
+  return Boolean(showAllGames);
+}
+window.getShowAllGames = getShowAllGames;
+
+function isGameHidden(appId) {
+  const id = Number(appId);
+  return Number.isFinite(id) && id > 0 && hiddenGamesMap.has(id);
+}
+window.isGameHidden = isGameHidden;
+
+function getHiddenAppIdsSet() {
+  return new Set(hiddenGamesMap.keys());
+}
+
+function getHiddenGamesList() {
+  const list = [];
+  for (const entry of hiddenGamesMap.values()) {
+    const id = Number(entry.app_id);
+    const storeEntry = gameCatalogStore.getGame(id);
+    const resolvedName =
+      (storeEntry && !isHiddenPlaceholderName(id, storeEntry.name) ? storeEntry.name.trim() : null) ||
+      (!isHiddenPlaceholderName(id, entry.name) ? entry.name.trim() : null) ||
+      "AppID " + id;
+    list.push({
+      app_id: id,
+      name: resolvedName,
+      hidden_at_ts: Number(entry.hidden_at_ts) || 0,
+      in_catalog: Boolean(storeEntry),
+      is_installed: Boolean(storeEntry && storeEntry.is_installed),
+      has_remote_cloud: Boolean(storeEntry && storeEntry.sources && storeEntry.sources.has("gdrive_cloud")),
+    });
+  }
+  list.sort((a, b) => {
+    if (b.hidden_at_ts !== a.hidden_at_ts) return b.hidden_at_ts - a.hidden_at_ts;
+    return a.app_id - b.app_id;
+  });
+  return list;
+}
+window.getHiddenGamesList = getHiddenGamesList;
+
+function isGameEligibleForEnrichment(game) {
+  if (!game || !game.app_id) return false;
+  const id = Number(game.app_id);
+  if (typeof isSystemAppId === "function" && isSystemAppId(id)) return false;
+  if (isGameHidden(id)) return false;
+  if (showAllGames) return true;
+  return Boolean(game.is_installed || (game.sources && game.sources.has("gdrive_cloud")));
+}
+window.isGameEligibleForEnrichment = isGameEligibleForEnrichment;
+
+function applyHiddenGamesResponse(list) {
+  if (!Array.isArray(list)) return;
+  hiddenGamesMap.clear();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const id = Number(item.app_id);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    if (typeof isSystemAppId === "function" && isSystemAppId(id)) continue;
+    const cleanName = !isHiddenPlaceholderName(id, item.name) ? item.name.trim() : null;
+    hiddenGamesMap.set(id, {
+      app_id: id,
+      name: cleanName,
+      hidden_at_ts: Number(item.hidden_at_ts) || 0,
+    });
+  }
+  hiddenGamesLoaded = true;
+}
+
+function updateHiddenGamesButtonBadge() {
+  const count = hiddenGamesMap.size;
+  const btn = document.getElementById("btn-manage-hidden-games");
+  const badge = document.getElementById("games-hidden-count-badge");
+  if (btn) {
+    btn.classList.toggle("has-hidden", count > 0);
+  }
+  if (badge) {
+    badge.textContent = String(count);
+    badge.style.display = count > 0 ? "inline-flex" : "none";
+  }
+}
+
+function isHiddenGamesModalOpen() {
+  const modal = document.getElementById("modal-hidden-games");
+  return Boolean(modal && modal.style.display !== "none" && modal.style.display !== "");
+}
+
+function renderHiddenGamesModal() {
+  const listEl = document.getElementById("hidden-games-list");
+  const emptyEl = document.getElementById("hidden-games-empty");
+  const btnRestoreAll = document.getElementById("btn-restore-all-hidden-games");
+  const items = getHiddenGamesList();
+
+  if (items.length === 0) {
+    if (emptyEl) emptyEl.style.display = "block";
+    if (listEl) {
+      listEl.style.display = "none";
+      listEl.innerHTML = "";
+    }
+    if (btnRestoreAll) {
+      btnRestoreAll.style.display = "none";
+      btnRestoreAll.disabled = true;
+    }
+    return;
+  }
+
+  if (emptyEl) emptyEl.style.display = "none";
+  if (btnRestoreAll) {
+    btnRestoreAll.style.display = "inline-flex";
+    btnRestoreAll.disabled = false;
+  }
+
+  if (listEl) {
+    listEl.style.display = "flex";
+    listEl.innerHTML = "";
+    for (const item of items) {
+      const row = document.createElement("div");
+      row.className = "hidden-game-row";
+      row.dataset.appId = String(item.app_id);
+
+      const statusPillHtml = item.in_catalog
+        ? `<span class="game-not-installed-pill">${escapeHtml(
+            item.is_installed ? t("games.badge_installed") : t("games.badge_not_installed")
+          )}</span>`
+        : "";
+
+      row.innerHTML = `
+        <div class="hidden-game-info">
+          <span class="hidden-game-name select-text" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+          <div class="hidden-game-meta">
+            <span class="select-text">AppID ${item.app_id}</span>
+            ${statusPillHtml}
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-restore-appid="${item.app_id}" onclick="unhideGameFromCatalog(${item.app_id})">
+          ${escapeHtml(t("games.btn_restore_game"))}
+        </button>
+      `;
+      listEl.appendChild(row);
+    }
+  }
+}
+
+let hiddenGamesEscapeBound = false;
+function bindHiddenGamesModalEscapeListener() {
+  if (hiddenGamesEscapeBound) return;
+  hiddenGamesEscapeBound = true;
+  document.addEventListener("keydown", (e) => {
+    if (e && e.key === "Escape" && !contextMenuGame && isHiddenGamesModalOpen()) {
+      closeHiddenGamesModal();
+    }
+  });
+}
+
+function openHiddenGamesModal() {
+  const modal = document.getElementById("modal-hidden-games");
+  if (!modal) return;
+  bindHiddenGamesModalEscapeListener();
+  renderHiddenGamesModal();
+  modal.style.display = "flex";
+  if (!hiddenGamesLoaded) {
+    loadHiddenGames()
+      .then(() => {
+        if (isHiddenGamesModalOpen()) {
+          renderHiddenGamesModal();
+        }
+      })
+      .catch(() => {});
+  }
+}
+window.openHiddenGamesModal = openHiddenGamesModal;
+
+function closeHiddenGamesModal() {
+  const modal = document.getElementById("modal-hidden-games");
+  if (modal) modal.style.display = "none";
+}
+window.closeHiddenGamesModal = closeHiddenGamesModal;
+
+async function loadHiddenGames({ force = false } = {}) {
+  if (hiddenGamesLoaded && !force) {
+    return getHiddenGamesList();
+  }
+  if (hiddenGamesLoadPromise && !force) {
+    return hiddenGamesLoadPromise;
+  }
+
+  const run = (async () => {
+    try {
+      const res = await invokeBackend("get_hidden_games");
+      if (Array.isArray(res)) {
+        applyHiddenGamesResponse(res);
+      }
+      updateHiddenGamesButtonBadge();
+      if (isHiddenGamesModalOpen()) {
+        renderHiddenGamesModal();
+      }
+    } catch (err) {
+      console.debug("[ChronoKeep Hidden] get_hidden_games error:", err);
+    } finally {
+      if (hiddenGamesLoadPromise === run) {
+        hiddenGamesLoadPromise = null;
+      }
+    }
+    return getHiddenGamesList();
+  })();
+
+  hiddenGamesLoadPromise = run;
+  return run;
+}
+window.loadHiddenGames = loadHiddenGames;
+
+function triggerOnDemandEnrichmentForEligibleGames() {
+  const all = gameCatalogStore.getAllGames();
+  const pendingIds = [];
+  for (const g of all) {
+    if (!isGameEligibleForEnrichment(g)) continue;
+    if (!g.saves_loaded || !g.name_resolved) {
+      pendingIds.push(g.app_id);
+    }
+  }
+  if (pendingIds.length > 0) {
+    requestGamesEnrichment(Array.from(new Set(pendingIds)), { priority: "normal" });
+  }
+  resolveSteamMediaForCatalog({ forceRefresh: false }).catch((err) => {
+    console.debug("[ChronoKeep Media] on-demand resolve error:", err);
+  });
+}
+
+function syncShowAllGamesToggleUI() {
+  const checkbox = document.getElementById("check-games-show-all");
+  const wrap = document.getElementById("games-show-all-wrap");
+  if (checkbox) {
+    checkbox.checked = Boolean(showAllGames);
+  }
+  if (wrap) {
+    wrap.classList.toggle("is-active", Boolean(showAllGames));
+  }
+}
+
+function setShowAllGames(enabled) {
+  const next = Boolean(enabled);
+  showAllGames = next;
+  syncShowAllGamesToggleUI();
+  updateGamesCounts();
+  renderGamesCatalog();
+
+  if (next) {
+    triggerOnDemandEnrichmentForEligibleGames();
+  } else {
+    gameCatalogStore.pruneEnrichmentQueue((id) => {
+      const list = gameCatalogStore.getGamesByAppId(id);
+      return list.some(isGameEligibleForEnrichment);
+    });
+    updateGamesRefreshIndicator();
+  }
+  return showAllGames;
+}
+window.setShowAllGames = setShowAllGames;
+
+async function hideGameFromCatalog(appId, optionsOrName = {}) {
+  const opts =
+    optionsOrName && typeof optionsOrName === "object"
+      ? optionsOrName
+      : { nameOverride: typeof optionsOrName === "string" ? optionsOrName : null };
+  const closeDetailModal = Boolean(opts.closeDetailModal);
+  const id = Number(appId);
+  if (!Number.isFinite(id) || id <= 0) return false;
+  if (typeof isSystemAppId === "function" && isSystemAppId(id)) return false;
+
+  const snapshot = Array.from(hiddenGamesMap.entries());
+  const storeGame = gameCatalogStore.getGame(id);
+  const candidateName =
+    (storeGame && !isHiddenPlaceholderName(id, storeGame.name) ? storeGame.name.trim() : null) ||
+    (opts.nameOverride && !isHiddenPlaceholderName(id, opts.nameOverride)
+      ? opts.nameOverride.trim()
+      : null);
+  const nonPlaceholderName = candidateName;
+  const displayName = nonPlaceholderName || "AppID " + id;
+
+  hiddenGamesMap.set(id, {
+    app_id: id,
+    name: nonPlaceholderName,
+    hidden_at_ts: Math.floor(Date.now() / 1000),
+  });
+
+  gameCatalogStore.pruneEnrichmentQueue((queuedId) => queuedId !== id);
+
+  if (closeDetailModal || (isGameDetailModalOpen() && selectedGame?.app_id === id)) {
+    const detailModal = document.getElementById("modal-game-detail");
+    if (detailModal) detailModal.style.display = "none";
+  }
+
+  updateHiddenGamesButtonBadge();
+  updateGamesCounts();
+  renderGamesCatalog();
+  updateGamesRefreshIndicator();
+  if (isHiddenGamesModalOpen()) {
+    renderHiddenGamesModal();
+  }
+
+  showToast(t("games.toast_game_hidden", { name: displayName }));
+
+  try {
+    const res = await invokeBackend("hide_game", {
+      appId: id,
+      name: nonPlaceholderName,
+    });
+    if (Array.isArray(res)) {
+      applyHiddenGamesResponse(res);
+      updateHiddenGamesButtonBadge();
+      if (isHiddenGamesModalOpen()) {
+        renderHiddenGamesModal();
+      }
+    }
+    return true;
+  } catch (err) {
+    hiddenGamesMap.clear();
+    for (const [k, v] of snapshot) {
+      hiddenGamesMap.set(k, v);
+    }
+    updateHiddenGamesButtonBadge();
+    updateGamesCounts();
+    renderGamesCatalog();
+    if (isHiddenGamesModalOpen()) {
+      renderHiddenGamesModal();
+    }
+    showToast(t("games.toast_hide_error", { error: String(err?.message || err || "") }), 5000);
+    return false;
+  }
+}
+window.hideGameFromCatalog = hideGameFromCatalog;
+
+async function unhideGameFromCatalog(appId) {
+  const id = Number(appId);
+  if (!Number.isFinite(id) || id <= 0 || !hiddenGamesMap.has(id)) return false;
+
+  const snapshot = Array.from(hiddenGamesMap.entries());
+  const prevEntry = hiddenGamesMap.get(id);
+  const storeGame = gameCatalogStore.getGame(id);
+  const displayName =
+    (storeGame && !isHiddenPlaceholderName(id, storeGame.name) ? storeGame.name.trim() : null) ||
+    (prevEntry && !isHiddenPlaceholderName(id, prevEntry.name) ? prevEntry.name.trim() : null) ||
+    "AppID " + id;
+
+  hiddenGamesMap.delete(id);
+  updateHiddenGamesButtonBadge();
+  updateGamesCounts();
+  renderGamesCatalog();
+  if (isHiddenGamesModalOpen()) {
+    renderHiddenGamesModal();
+  }
+
+  try {
+    const res = await invokeBackend("unhide_game", { appId: id });
+    if (Array.isArray(res)) {
+      applyHiddenGamesResponse(res);
+      updateHiddenGamesButtonBadge();
+      if (isHiddenGamesModalOpen()) {
+        renderHiddenGamesModal();
+      }
+    }
+  } catch (err) {
+    hiddenGamesMap.clear();
+    for (const [k, v] of snapshot) {
+      hiddenGamesMap.set(k, v);
+    }
+    updateHiddenGamesButtonBadge();
+    updateGamesCounts();
+    renderGamesCatalog();
+    if (isHiddenGamesModalOpen()) {
+      renderHiddenGamesModal();
+    }
+    showToast(t("games.toast_hide_error", { error: String(err?.message || err || "") }), 5000);
+    return false;
+  }
+
+  if (!showAllGames && storeGame && !storeGame.is_installed) {
+    const hasCloud = Boolean(storeGame.sources && storeGame.sources.has("gdrive_cloud"));
+    showToast(
+      t(
+        hasCloud
+          ? "games.toast_game_restored_uninstalled_cloud"
+          : "games.toast_game_restored_uninstalled",
+        { name: displayName }
+      ),
+      4500
+    );
+  } else {
+    showToast(t("games.toast_game_restored", { name: displayName }));
+  }
+
+  if (storeGame && isGameEligibleForEnrichment(storeGame)) {
+    triggerOnDemandEnrichmentForEligibleGames();
+  }
+  return true;
+}
+window.unhideGameFromCatalog = unhideGameFromCatalog;
+
+async function unhideAllGamesFromCatalog() {
+  const count = hiddenGamesMap.size;
+  if (count === 0) return false;
+
+  const snapshot = Array.from(hiddenGamesMap.entries());
+  hiddenGamesMap.clear();
+  updateHiddenGamesButtonBadge();
+  updateGamesCounts();
+  renderGamesCatalog();
+  if (isHiddenGamesModalOpen()) {
+    renderHiddenGamesModal();
+  }
+
+  try {
+    const res = await invokeBackend("unhide_all_games");
+    if (Array.isArray(res)) {
+      applyHiddenGamesResponse(res);
+      updateHiddenGamesButtonBadge();
+      if (isHiddenGamesModalOpen()) {
+        renderHiddenGamesModal();
+      }
+    }
+  } catch (err) {
+    hiddenGamesMap.clear();
+    for (const [k, v] of snapshot) {
+      hiddenGamesMap.set(k, v);
+    }
+    updateHiddenGamesButtonBadge();
+    updateGamesCounts();
+    renderGamesCatalog();
+    if (isHiddenGamesModalOpen()) {
+      renderHiddenGamesModal();
+    }
+    showToast(t("games.toast_hide_error", { error: String(err?.message || err || "") }), 5000);
+    return false;
+  }
+
+  showToast(t("games.toast_all_restored", { count }));
+  triggerOnDemandEnrichmentForEligibleGames();
+  return true;
+}
+window.unhideAllGamesFromCatalog = unhideAllGamesFromCatalog;
+
+// --------------------------------------------------------------------------
+// Custom Fluent Win11 Context Menu for Game Cards & List Rows
+// --------------------------------------------------------------------------
+let contextMenuGame = null;
+let contextMenuReqId = 0;
+let gameContextMenuListenersBound = false;
+
+async function openGameVaultFolder(game) {
+  if (!game) return;
+  const { vaultDir } = getEffectiveSteamAndVaultDirs();
+  if (!vaultDir) return;
+
+  const cleanVault = String(vaultDir).replace(/[\\/]+$/, "");
+  const sep = cleanVault.includes("\\") ? "\\" : "/";
+  const acctId = Number(game.account_id || game.cloud_account_id || activeLocalSteamAccount) || 0;
+
+  if (acctId > 0 && Number(game.app_id) > 0) {
+    const gameVaultPath = `${cleanVault}${sep}${acctId}${sep}${Number(game.app_id)}`;
+    const res = await invokeBackend("open_directory", { path: gameVaultPath });
+    if (res && res.success === false) {
+      await invokeBackend("open_directory", { path: cleanVault });
+    }
+    return;
+  }
+
+  await invokeBackend("open_directory", { path: cleanVault });
+}
+
+function closeGameContextMenu() {
+  contextMenuReqId += 1;
+  const menu = document.getElementById("game-context-menu");
+  if (menu) {
+    menu.style.display = "none";
+    if (typeof menu.setAttribute === "function") {
+      menu.setAttribute("aria-hidden", "true");
+    }
+    menu.innerHTML = "";
+  }
+  contextMenuGame = null;
+}
+window.closeGameContextMenu = closeGameContextMenu;
+
+function createContextMenuButton(item) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = item.danger ? "context-menu-item danger" : "context-menu-item";
+  btn.dataset.ctxAction = item.action;
+  if (typeof btn.setAttribute === "function") {
+    btn.setAttribute("role", "menuitem");
+  }
+  btn.innerHTML = `${item.icon}<span>${escapeHtml(item.label)}</span>`;
+  btn.onclick = (e) => {
+    if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+    closeGameContextMenu();
+    item.handler();
+  };
+  return btn;
+}
+
+function bindGameContextMenuGlobalListeners() {
+  if (gameContextMenuListenersBound) return;
+  gameContextMenuListenersBound = true;
+
+  document.addEventListener("click", (e) => {
+    if (!contextMenuGame) return;
+    const menu = document.getElementById("game-context-menu");
+    if (menu && typeof menu.contains === "function" && e?.target && menu.contains(e.target)) {
+      return;
+    }
+    closeGameContextMenu();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (contextMenuGame && e && e.key === "Escape") {
+      closeGameContextMenu();
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (contextMenuGame) closeGameContextMenu();
+  });
+
+  window.addEventListener("blur", () => {
+    if (contextMenuGame) closeGameContextMenu();
+  });
+
+  const viewport = document.querySelector(".content-viewport");
+  if (viewport && typeof viewport.addEventListener === "function") {
+    viewport.addEventListener(
+      "scroll",
+      () => {
+        if (contextMenuGame) closeGameContextMenu();
+      },
+      { passive: true }
+    );
+  }
+}
+
+function openGameContextMenu(event, gameOrKey) {
+  if (event) {
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+  }
+
+  const game =
+    typeof gameOrKey === "string" || typeof gameOrKey === "number"
+      ? gameCatalogStore.getGame(gameOrKey)
+      : gameCatalogStore.getGame(gameOrKey?.catalog_key || gameOrKey?.app_id) || gameOrKey;
+  if (!game) return;
+
+  const menu = document.getElementById("game-context-menu");
+  if (!menu) return;
+
+  bindGameContextMenuGlobalListeners();
+  contextMenuGame = game;
+  const reqId = ++contextMenuReqId;
+
+  const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+  const hasVaultOption = Boolean(
+    vaultDir ||
+      game.local_file_count > 0 ||
+      game.has_save_hint ||
+      (game.sources && (game.sources.has("local_vault") || game.sources.has("local")))
+  ) && Boolean(vaultDir);
+
+  const buildOriginalSaveItem = () => ({
+    action: "open-original-save",
+    label: t("games.ctx_open_original_save"),
+    icon: ORIGINAL_SAVE_FOLDER_ICON_SVG,
+    handler: () =>
+      openOriginalSaveLocation(
+        game.app_id,
+        game.cloud_account_id || game.account_id || null,
+        { strictAccount: false }
+      ),
+  });
+
+  const items = [
+    {
+      action: "details",
+      label: t("games.ctx_view_details"),
+      icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>`,
+      handler: () => openGameDetailModal(game.catalog_key || game.app_id),
+    },
+    {
+      action: "steam",
+      label: t("games.ctx_open_steam"),
+      icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.005.105.005.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 12-5.373 12-12s-5.373-12-12-12z"/></svg>`,
+      handler: () => invokeBackend("open_steam_store", { appId: game.app_id }),
+    },
+    {
+      action: "copy-appid",
+      label: t("games.ctx_copy_appid"),
+      icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`,
+      handler: () =>
+        copyTextToClipboard(
+          String(game.app_id),
+          t("games.ctx_appid_copied", { appid: game.app_id })
+        ),
+    },
+  ];
+
+  if (game.original_save_exists === true) {
+    items.push(buildOriginalSaveItem());
+  }
+
+  if (hasVaultOption) {
+    items.push({
+      action: "open-vault",
+      label: t("games.ctx_open_vault"),
+      icon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`,
+      handler: () => openGameVaultFolder(game),
+    });
+  }
+
+  items.push({ divider: true });
+  items.push({
+    action: "hide",
+    label: t("games.ctx_hide_game"),
+    icon: HIDE_GAME_ICON_SVG,
+    danger: true,
+    handler: () => hideGameFromCatalog(game.app_id, game.name),
+  });
+
+  menu.innerHTML = "";
+  for (const item of items) {
+    if (item.divider) {
+      const div = document.createElement("div");
+      div.className = "context-menu-divider";
+      menu.appendChild(div);
+      continue;
+    }
+    menu.appendChild(createContextMenuButton(item));
+  }
+
+  menu.style.display = "flex";
+  if (typeof menu.setAttribute === "function") {
+    menu.setAttribute("aria-hidden", "false");
+  }
+
+  // If original_save_exists is still unknown (null/undefined), resolve asynchronously
+  // without blocking menu open, and insert the option dynamically if it exists.
+  if (game.original_save_exists == null) {
+    invokeBackend("resolve_original_save_location", {
+      appId: game.app_id,
+      accountId: game.cloud_account_id || game.account_id || null,
+      steamDir: steamDir || null,
+      vaultDir: vaultDir || null,
+      strictAccount: false,
+    })
+      .then((loc) => {
+        if (!loc || typeof loc !== "object") return;
+        game.original_save_exists = Boolean(loc.exists);
+        game.original_save_path = loc.path || null;
+        game.original_save_kind = loc.kind || null;
+        if (
+          !loc.exists ||
+          reqId !== contextMenuReqId ||
+          contextMenuGame !== game ||
+          menu.style.display === "none"
+        ) {
+          return;
+        }
+        const alreadyHas = Array.from(menu.children || []).some(
+          (c) => c.dataset && c.dataset.ctxAction === "open-original-save"
+        );
+        if (alreadyHas) return;
+
+        const origBtn = createContextMenuButton(buildOriginalSaveItem());
+        const childrenArr = Array.from(menu.children || []);
+        const anchor =
+          childrenArr.find((c) => c.dataset && c.dataset.ctxAction === "open-vault") ||
+          childrenArr.find((c) => c.classList && c.classList.contains("context-menu-divider")) ||
+          null;
+        if (typeof menu.insertBefore === "function") {
+          menu.insertBefore(origBtn, anchor);
+        } else if (Array.isArray(menu.children)) {
+          origBtn.parentElement = menu;
+          const idx = anchor ? menu.children.indexOf(anchor) : -1;
+          if (idx >= 0) {
+            menu.children.splice(idx, 0, origBtn);
+          } else {
+            menu.children.push(origBtn);
+          }
+        } else {
+          menu.appendChild(origBtn);
+        }
+      })
+      .catch(() => {});
+  }
+
+  const vw = Number(window.innerWidth) || 1024;
+  const vh = Number(window.innerHeight) || 768;
+  const rect = typeof menu.getBoundingClientRect === "function" ? menu.getBoundingClientRect() : null;
+  const menuW = (rect && rect.width) || 224;
+  const menuH = (rect && rect.height) || 210;
+  const rawX = Number(event?.clientX) || 0;
+  const rawY = Number(event?.clientY) || 0;
+  const clampedX = Math.max(8, Math.min(rawX, vw - menuW - 8));
+  const clampedY = Math.max(8, Math.min(rawY, vh - menuH - 8));
+  menu.style.left = `${clampedX}px`;
+  menu.style.top = `${clampedY}px`;
+}
+window.openGameContextMenu = openGameContextMenu;
 
 let cloudDiscoveryState = {
   status: "idle",
@@ -2653,6 +3609,9 @@ function getEffectiveSteamAndVaultDirs() {
 
 function matchesActiveGameFilters(game) {
   if (!game) return false;
+  if (typeof isSystemAppId === "function" && isSystemAppId(game.app_id)) return false;
+  if (isGameHidden(game.app_id)) return false;
+
   const hasCloudSource = Boolean(game.sources && game.sources.has("gdrive_cloud"));
   const hasLocalSource = Boolean(
     game.sources && (game.sources.has("local") || game.sources.has("local_vault"))
@@ -2660,6 +3619,14 @@ function matchesActiveGameFilters(game) {
   const matchesSelectedAccount =
     selectedCloudAccountFilter === "all" ||
     (Number(game.cloud_account_id || game.account_id) || 0) === Number(selectedCloudAccountFilter);
+
+  const isLocalTab =
+    activeGameFilter === "tools" ||
+    activeGameFilter === "official" ||
+    activeGameFilter === "all";
+  if (isLocalTab && !showAllGames && !game.is_installed) {
+    return false;
+  }
 
   if (activeGameFilter === "tools" && game.origin !== "tools") return false;
   if (activeGameFilter === "official" && game.origin !== "official") return false;
@@ -3772,6 +4739,7 @@ async function resolveSteamMediaForCatalog({ appIds = null, forceRefresh = false
     for (const g of all) {
       if (!g || !g.app_id) continue;
       if (typeof isSystemAppId === "function" && isSystemAppId(g.app_id)) continue;
+      if (!isGameEligibleForEnrichment(g)) continue;
       if (forceRefresh) {
         idSet.add(g.app_id);
       } else {
@@ -3886,6 +4854,8 @@ async function loadGamesCatalog({ force = false, silent = false, includeCloud = 
   }
 
   try {
+    await loadHiddenGames().catch(() => {});
+
     const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
     const res = await invokeBackend("discover_games_fast", {
       steamDir,
@@ -3914,6 +4884,7 @@ async function loadGamesCatalog({ force = false, silent = false, includeCloud = 
     gamesCatalog = gameCatalogStore.getAllGames();
 
     if (loadingEl) loadingEl.style.display = "none";
+    updateHiddenGamesButtonBadge();
     updateGamesCounts();
     renderCloudAccountFilterSelect();
     renderGamesCloudBanner();
@@ -3928,7 +4899,7 @@ async function loadGamesCatalog({ force = false, silent = false, includeCloud = 
     }
 
     const idsToEnrich = gamesCatalog
-      .filter((game) => force || !game.saves_loaded || !game.name_resolved)
+      .filter((game) => isGameEligibleForEnrichment(game) && (force || !game.saves_loaded || !game.name_resolved))
       .map((game) => game.app_id);
 
     if (idsToEnrich.length > 0) {
@@ -4003,6 +4974,7 @@ async function enrichSingleGameWorker(appId, genId, { forceIncludeHero = false }
     if (!gameCatalogStore.isGenerationCurrent(genId)) return;
     const game = gameCatalogStore.getGame(appId);
     if (!game) return;
+    if (!forceIncludeHero && !isGameEligibleForEnrichment(game)) return;
 
     const includeHero = Boolean(
       forceIncludeHero || (isGameDetailModalOpen() && selectedGame?.app_id === appId)
@@ -4180,7 +5152,7 @@ function upsertExternalGamesToCatalog(
     const pendingIds = [];
     for (const key of keysToCheck) {
       const g = gameCatalogStore.getGame(key);
-      if (g && (!g.name_resolved || !g.saves_loaded)) {
+      if (g && isGameEligibleForEnrichment(g) && (!g.name_resolved || !g.saves_loaded)) {
         pendingIds.push(g.app_id);
       }
     }
@@ -4205,6 +5177,8 @@ window.requestGamesEnrichment = requestGamesEnrichment;
 function updateGamesCounts() {
   const counts = gameCatalogStore.getCounts({
     cloudAccountFilter: selectedCloudAccountFilter,
+    showAllGames,
+    ignoredAppIds: getHiddenAppIdsSet(),
   });
 
   const countToolsEl = document.getElementById("games-count-tools");
@@ -4467,6 +5441,7 @@ function renderGamesCatalog() {
   const emptyEl = document.getElementById("games-empty-state");
   const emptyTitleEl = emptyEl ? emptyEl.querySelector("h3") : null;
   const emptyDescEl = document.getElementById("games-empty-desc");
+  const emptyActionsEl = document.getElementById("games-empty-actions");
 
   // Sync active view switcher buttons
   const btnGrid = document.getElementById("btn-view-grid");
@@ -4502,13 +5477,88 @@ function renderGamesCatalog() {
 
       if (hideEmptyBecauseCloudBanner) {
         emptyEl.style.display = "none";
+        if (emptyActionsEl) {
+          emptyActionsEl.style.display = "none";
+          emptyActionsEl.innerHTML = "";
+        }
       } else {
         emptyEl.style.display = "flex";
-        if (emptyTitleEl) {
-          emptyTitleEl.textContent = showCloudEmpty ? t("games.cloud_empty_title") : t("games.empty_title");
-        }
-        if (emptyDescEl) {
-          emptyDescEl.textContent = showCloudEmpty ? t("games.cloud_empty_desc") : t("games.empty_desc");
+        const isLocalTab =
+          activeGameFilter === "tools" ||
+          activeGameFilter === "official" ||
+          activeGameFilter === "all";
+        const summary = gameCatalogStore.getHiddenSummary({
+          activeFilter: activeGameFilter,
+          cloudAccountFilter: selectedCloudAccountFilter,
+          showAllGames,
+          ignoredAppIds: getHiddenAppIdsSet(),
+          searchQuery: gamesSearchQuery,
+        });
+
+        if (isLocalTab && !showAllGames && summary.uninstalledCountForTab > 0) {
+          if (emptyTitleEl) {
+            emptyTitleEl.textContent = t("games.empty_installed_title");
+          }
+          if (emptyDescEl) {
+            emptyDescEl.textContent =
+              summary.ignoredCountForTab > 0
+                ? t("games.empty_installed_and_ignored_desc", {
+                    uninstalled: summary.uninstalledCountForTab,
+                    ignored: summary.ignoredCountForTab,
+                  })
+                : t("games.empty_installed_desc", {
+                    count: summary.uninstalledCountForTab,
+                  });
+          }
+          if (emptyActionsEl) {
+            const manageBtnHtml =
+              summary.ignoredCountForTab > 0
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-empty-action="manage-hidden">${escapeHtml(
+                    t("games.empty_action_manage_hidden", { count: summary.ignoredCountForTab })
+                  )}</button>`
+                : "";
+            emptyActionsEl.innerHTML = `
+              <button type="button" class="btn btn-primary btn-sm" data-empty-action="show-all">${escapeHtml(
+                t("games.empty_action_show_all")
+              )}</button>
+              ${manageBtnHtml}
+            `;
+            const btnShowAll = emptyActionsEl.querySelector('[data-empty-action="show-all"]');
+            if (btnShowAll) btnShowAll.onclick = () => setShowAllGames(true);
+            const btnManage = emptyActionsEl.querySelector('[data-empty-action="manage-hidden"]');
+            if (btnManage) btnManage.onclick = () => openHiddenGamesModal();
+            emptyActionsEl.style.display = "flex";
+          }
+        } else if (summary.ignoredCountForTab > 0) {
+          if (emptyTitleEl) {
+            emptyTitleEl.textContent = t("games.empty_all_ignored_title");
+          }
+          if (emptyDescEl) {
+            emptyDescEl.textContent = t("games.empty_all_ignored_desc", {
+              count: summary.ignoredCountForTab,
+            });
+          }
+          if (emptyActionsEl) {
+            emptyActionsEl.innerHTML = `
+              <button type="button" class="btn btn-primary btn-sm" data-empty-action="manage-hidden">${escapeHtml(
+                t("games.empty_action_manage_hidden", { count: summary.ignoredCountForTab })
+              )}</button>
+            `;
+            const btnManage = emptyActionsEl.querySelector('[data-empty-action="manage-hidden"]');
+            if (btnManage) btnManage.onclick = () => openHiddenGamesModal();
+            emptyActionsEl.style.display = "flex";
+          }
+        } else {
+          if (emptyTitleEl) {
+            emptyTitleEl.textContent = showCloudEmpty ? t("games.cloud_empty_title") : t("games.empty_title");
+          }
+          if (emptyDescEl) {
+            emptyDescEl.textContent = showCloudEmpty ? t("games.cloud_empty_desc") : t("games.empty_desc");
+          }
+          if (emptyActionsEl) {
+            emptyActionsEl.style.display = "none";
+            emptyActionsEl.innerHTML = "";
+          }
         }
       }
     }
@@ -4518,6 +5568,10 @@ function renderGamesCatalog() {
   }
 
   if (emptyEl) emptyEl.style.display = "none";
+  if (emptyActionsEl) {
+    emptyActionsEl.style.display = "none";
+    emptyActionsEl.innerHTML = "";
+  }
 
   if (currentGamesViewMode === "grid") {
     if (gridEl) gridEl.style.display = "grid";
@@ -4567,20 +5621,30 @@ function renderGamesGridView(filtered, gridEl) {
              onerror="handleCoverError(this, ${Number(game.app_id)})" />
       </div>
       <div class="game-card-info">
-        <span class="game-card-title select-text" title="${escapedName}">${buildTitleInnerHtml(game)}</span>
+        <div class="game-card-title-row">
+          <span class="game-card-title select-text" title="${escapedName}">${buildTitleInnerHtml(game)}</span>
+          <button type="button" class="game-card-hide-btn"
+                  onclick="event.stopPropagation(); hideGameFromCatalog(${Number(game.app_id)})"
+                  title="${escapeHtml(t("games.btn_hide_game_title"))}"
+                  aria-label="${escapeHtml(t("games.btn_hide_game"))}">
+            ${HIDE_GAME_ICON_SVG}
+          </button>
+        </div>
         <div class="game-card-sub">
-          <button class="copy-badge-pill" style="padding: 1px 6px; font-size: 10px;"
+          <button class="copy-badge-pill appid-badge" style="padding: 1px 6px; font-size: 10px;"
                   onclick="event.stopPropagation(); copyTextToClipboard('${game.app_id}', t('games.toast_appid_copied', { id: '${game.app_id}' }))"
                   title="${escapeHtml(t("common.copy_appid"))}">
             AppID ${game.app_id}
           </button>
-          ${playtimeStr ? `<span class="select-text">${escapeHtml(playtimeStr)}</span>` : ""}
+          ${playtimeStr ? `<span class="game-card-playtime select-text">${escapeHtml(playtimeStr)}</span>` : ""}
         </div>
+        ${showAllGames && !game.is_installed && activeGameFilter !== "cloud" ? `<div class="game-card-status-row"><span class="game-not-installed-pill game-status-not-installed">${escapeHtml(t("games.badge_not_installed"))}</span></div>` : ""}
         <div class="game-card-cloud-meta-slot">${cloudMetaHtml}</div>
       </div>
     `;
 
     card.addEventListener("click", () => openGameDetailModal(catalogKey));
+    card.addEventListener("contextmenu", (e) => openGameContextMenu(e, catalogKey));
     gridEl.appendChild(card);
 
     const imgEl = card.querySelector("img.game-card-cover");
@@ -4667,11 +5731,15 @@ function renderGamesListView(filtered, tableBody) {
               <path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.005.105.005.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 12-5.373 12-12s-5.373-12-12-12zM8.54 18.067c-.266.907-1.099 1.567-2.086 1.567-1.206 0-2.184-.979-2.184-2.184 0-.356.087-.691.239-.988l3.606 1.491c.14.041.282.079.425.114zm7.4-6.848c-1.261 0-2.284-1.023-2.284-2.284 0-1.261 1.023-2.284 2.284-2.284 1.261 0 2.284 1.023 2.284 2.284 0 1.261-1.023 2.284-2.284 2.284zm-7.398 6.095c-.804 0-1.455-.651-1.455-1.455 0-.804.651-1.455 1.455-1.455.19 0 .368.037.534.103l-1.029 1.492c-.035.051-.06.108-.073.169l.568.235v-.544zm7.398-7.551c-.804 0-1.455-.651-1.455-1.455 0-.804.651-1.455 1.455-1.455.804 0 1.455.651 1.455 1.455 0 .804-.651 1.455-1.455 1.455z"/>
             </svg>
           </button>
+          <button type="button" class="btn btn-icon btn-sm btn-hide-game" onclick="event.stopPropagation(); hideGameFromCatalog(${Number(game.app_id)})" title="${escapeHtml(t("games.btn_hide_game_title"))}" aria-label="${escapeHtml(t("games.btn_hide_game"))}">
+            ${HIDE_GAME_ICON_SVG}
+          </button>
         </div>
       </td>
     `;
 
     tr.addEventListener("click", () => openGameDetailModal(catalogKey));
+    tr.addEventListener("contextmenu", (e) => openGameContextMenu(e, catalogKey));
     tableBody.appendChild(tr);
 
     const thumbEl = tr.querySelector("img.game-list-thumb");
@@ -5589,6 +6657,34 @@ async function executeCloudGameDownload(game) {
   }
 }
 
+let detailOriginalSaveReqId = 0;
+let detailOriginalSaveLastResult = null;
+
+function updateDetailOriginalSaveButton(btn, locResult) {
+  if (!btn) return;
+  if (locResult && locResult.exists) {
+    btn.disabled = false;
+    if (btn.classList && typeof btn.classList.remove === "function") {
+      btn.classList.remove("btn-save-location-unavailable");
+    }
+    btn.title = locResult.path
+      ? t("games.btn_open_original_save_path_title", { path: locResult.path })
+      : t("games.btn_open_original_save_title");
+  } else if (locResult && locResult.exists === false) {
+    btn.disabled = true;
+    if (btn.classList && typeof btn.classList.add === "function") {
+      btn.classList.add("btn-save-location-unavailable");
+    }
+    btn.title = locResult.message || t("games.btn_open_original_save_unavailable");
+  } else {
+    btn.disabled = false;
+    if (btn.classList && typeof btn.classList.remove === "function") {
+      btn.classList.remove("btn-save-location-unavailable");
+    }
+    btn.title = t("games.btn_open_original_save_title");
+  }
+}
+
 function openGameDetailModal(gameOrKey) {
   const game = (typeof gameOrKey === "string" || typeof gameOrKey === "number")
     ? gameCatalogStore.getGame(gameOrKey)
@@ -5597,6 +6693,7 @@ function openGameDetailModal(gameOrKey) {
 
   selectedGame = game;
   currentDetailSaveDetails = null;
+  detailOriginalSaveLastResult = null;
   lastLoadedDetailHeroKey = "";
   const modal = document.getElementById("modal-game-detail");
   if (!modal) return;
@@ -5608,6 +6705,62 @@ function openGameDetailModal(gameOrKey) {
   }
 
   refreshOpenGameDetailModal(game);
+
+  // Actions: Original Save Location & Local Vault (explicitly separate)
+  const btnOrigSave = document.getElementById("btn-detail-open-original-save");
+  if (btnOrigSave) {
+    if (typeof game.original_save_exists === "boolean") {
+      detailOriginalSaveLastResult = {
+        exists: game.original_save_exists,
+        path: game.original_save_path || null,
+        kind: game.original_save_kind || "unknown",
+        message: "",
+      };
+      updateDetailOriginalSaveButton(btnOrigSave, detailOriginalSaveLastResult);
+    } else {
+      updateDetailOriginalSaveButton(btnOrigSave, null);
+    }
+
+    btnOrigSave.onclick = () => {
+      if (btnOrigSave.disabled) return;
+      const cur = selectedGame || game;
+      openOriginalSaveLocation(
+        cur.app_id,
+        cur.cloud_account_id || cur.account_id || null,
+        { strictAccount: false, triggerBtn: btnOrigSave }
+      );
+    };
+
+    const origReqId = ++detailOriginalSaveReqId;
+    const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+    invokeBackend("resolve_original_save_location", {
+      appId: game.app_id,
+      accountId: game.cloud_account_id || game.account_id || null,
+      steamDir: steamDir || null,
+      vaultDir: vaultDir || null,
+      strictAccount: false,
+    })
+      .then((loc) => {
+        if (origReqId !== detailOriginalSaveReqId) return;
+        if (!isGameDetailModalOpen() || !selectedGame || selectedGame.catalog_key !== game.catalog_key) {
+          return;
+        }
+        if (!loc || typeof loc !== "object") return;
+        detailOriginalSaveLastResult = loc;
+        updateDetailOriginalSaveButton(btnOrigSave, loc);
+        game.original_save_exists = Boolean(loc.exists);
+        game.original_save_path = loc.path || null;
+        game.original_save_kind = loc.kind || null;
+      })
+      .catch(() => {});
+  }
+
+  const btnOpenVault = document.getElementById("btn-detail-open-vault");
+  if (btnOpenVault) {
+    btnOpenVault.onclick = () => {
+      openGameVaultFolder(selectedGame || game);
+    };
+  }
 
   // Actions
   const btnSteam = document.getElementById("btn-detail-open-steam");
@@ -5621,6 +6774,13 @@ function openGameDetailModal(gameOrKey) {
   if (btnSteamDb) {
     btnSteamDb.onclick = () => {
       invokeBackend("open_url", { url: `https://steamdb.info/app/${(selectedGame || game).app_id}/` });
+    };
+  }
+
+  const btnHideGame = document.getElementById("btn-detail-hide-game");
+  if (btnHideGame) {
+    btnHideGame.onclick = () => {
+      hideGameFromCatalog((selectedGame || game).app_id, { closeDetailModal: true });
     };
   }
 
@@ -6059,6 +7219,31 @@ function setupGamesToolbarAndModals() {
       setCloudAccountFilter(e.target.value, { userInitiated: true });
     });
   }
+
+  // Show all games toggle (always starts OFF per session)
+  const checkShowAll = document.getElementById("check-games-show-all");
+  if (checkShowAll) {
+    checkShowAll.addEventListener("change", (e) => {
+      setShowAllGames(e.target.checked);
+    });
+  }
+  syncShowAllGamesToggleUI();
+
+  // Hidden games management button & modal
+  document.getElementById("btn-manage-hidden-games")?.addEventListener("click", () => {
+    openHiddenGamesModal();
+  });
+  document.getElementById("btn-close-hidden-games-modal")?.addEventListener("click", closeHiddenGamesModal);
+  document.getElementById("btn-close-hidden-games-footer")?.addEventListener("click", closeHiddenGamesModal);
+  document.getElementById("modal-hidden-games")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-hidden-games") closeHiddenGamesModal();
+  });
+  bindHiddenGamesModalEscapeListener();
+  document.getElementById("btn-restore-all-hidden-games")?.addEventListener("click", () => {
+    unhideAllGamesFromCatalog();
+  });
+  updateHiddenGamesButtonBadge();
+  bindGameContextMenuGlobalListeners();
 
   // View mode switcher (Grid vs List)
   const btnGrid = document.getElementById("btn-view-grid");
@@ -6789,6 +7974,12 @@ async function updateAllComponents() {
 // Logs Loader & Syntax Highlighter
 // --------------------------------------------------------------------------
 let currentRawLogText = "";
+let currentLogTarget = "";
+let currentLogLines = [];
+const selectedLogLineIndices = new Set();
+let lastSelectedLogLineIndex = null;
+let copySelectedLogFeedbackTimer = null;
+let logSelectionHandlersBound = false;
 
 function updateLogAutoRefreshState() {
   const checkLogAuto = document.getElementById("check-log-auto-refresh");
@@ -6803,11 +7994,27 @@ function updateLogAutoRefreshState() {
   }
 }
 
-function formatLogSyntax(rawText) {
+function splitLogLines(rawText) {
+  if (!rawText) return [];
+  const normalized = String(rawText).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  if (normalized.endsWith("\n")) {
+    lines.pop();
+  }
+  return lines;
+}
+
+function formatLogSyntax(rawText, selectedIndices = null) {
   if (!rawText) return "";
-  const lines = rawText.split("\n");
+  const lines = splitLogLines(rawText);
+  const selectedSet =
+    selectedIndices instanceof Set
+      ? selectedIndices
+      : Array.isArray(selectedIndices)
+        ? new Set(selectedIndices)
+        : null;
   return lines
-    .map((line) => {
+    .map((line, idx) => {
       let escaped = escapeHtml(line);
       // Format timestamp: [YYYY-MM-DD HH:MM:SS]
       escaped = escaped.replace(
@@ -6824,9 +8031,275 @@ function formatLogSyntax(rawText) {
         /\b(app|acct|port|req|resp)=(\d+)\b/g,
         '<span class="log-param-key">$1=</span><span class="log-param-val">$2</span>'
       );
-      return `<span class="log-line">${escaped}</span>`;
+      const isSelected = Boolean(selectedSet && selectedSet.has(idx));
+      return `<span class="log-line${isSelected ? " selected" : ""}" data-line-index="${idx}" aria-selected="${isSelected ? "true" : "false"}">${escaped}</span>`;
     })
     .join("");
+}
+
+function getActiveLogNativeSelectionText() {
+  if (typeof window.getSelection !== "function") return "";
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) return "";
+  const text = typeof sel.toString === "function" ? sel.toString() : String(sel || "");
+  if (!text) return "";
+  const output = document.getElementById("log-output");
+  if (output && typeof output.contains === "function" && (sel.anchorNode || sel.focusNode)) {
+    const anchorInside = sel.anchorNode ? output.contains(sel.anchorNode) : false;
+    const focusInside = sel.focusNode ? output.contains(sel.focusNode) : false;
+    if (!anchorInside && !focusInside) return "";
+  }
+  return text;
+}
+
+function syncLogLineSelectionDom() {
+  const output = document.getElementById("log-output");
+  if (!output || typeof output.querySelectorAll !== "function") return;
+  const lineEls = output.querySelectorAll(".log-line");
+  for (const el of lineEls) {
+    const rawIdx =
+      el.dataset && el.dataset.lineIndex !== undefined
+        ? el.dataset.lineIndex
+        : typeof el.getAttribute === "function"
+          ? el.getAttribute("data-line-index")
+          : null;
+    const idx = Number(rawIdx);
+    const isSelected = Number.isInteger(idx) && selectedLogLineIndices.has(idx);
+    if (el.classList && typeof el.classList.toggle === "function") {
+      el.classList.toggle("selected", isSelected);
+    }
+    if (typeof el.setAttribute === "function") {
+      el.setAttribute("aria-selected", isSelected ? "true" : "false");
+    }
+  }
+}
+
+function updateLogSelectionUI() {
+  const count = selectedLogLineIndices.size;
+  if (copySelectedLogFeedbackTimer) {
+    clearTimeout(copySelectedLogFeedbackTimer);
+    copySelectedLogFeedbackTimer = null;
+  }
+
+  const btnCopySelected = document.getElementById("btn-copy-selected-log");
+  if (btnCopySelected) {
+    btnCopySelected.disabled = count === 0;
+    btnCopySelected.classList.toggle("has-selection", count > 0);
+    btnCopySelected.textContent =
+      count > 0
+        ? t("logs.btn_copy_selected_count", { count })
+        : t("logs.btn_copy_selected");
+  }
+
+  const btnClearSelection = document.getElementById("btn-clear-log-selection");
+  if (btnClearSelection) {
+    btnClearSelection.style.display = count > 0 ? "inline-flex" : "none";
+    btnClearSelection.textContent = t("logs.btn_clear_selection");
+  }
+
+  const hintEl = document.getElementById("log-selection-hint");
+  if (hintEl) {
+    hintEl.style.display = count > 0 ? "none" : "inline";
+    hintEl.textContent = t("logs.selection_hint");
+  }
+}
+
+function clearLogLineSelection() {
+  selectedLogLineIndices.clear();
+  lastSelectedLogLineIndex = null;
+  syncLogLineSelectionDom();
+  updateLogSelectionUI();
+}
+
+function handleLogLineClick(lineIndex, modifiers = {}) {
+  if (!Number.isInteger(lineIndex) || lineIndex < 0 || lineIndex >= currentLogLines.length) {
+    return;
+  }
+
+  const shiftKey = Boolean(modifiers && modifiers.shiftKey);
+  const ctrlOrMeta = Boolean(modifiers && (modifiers.ctrlKey || modifiers.metaKey));
+
+  if (shiftKey) {
+    if (
+      lastSelectedLogLineIndex !== null &&
+      lastSelectedLogLineIndex >= 0 &&
+      lastSelectedLogLineIndex < currentLogLines.length
+    ) {
+      const start = Math.min(lastSelectedLogLineIndex, lineIndex);
+      const end = Math.max(lastSelectedLogLineIndex, lineIndex);
+      if (!ctrlOrMeta) {
+        selectedLogLineIndices.clear();
+      }
+      for (let i = start; i <= end; i++) {
+        selectedLogLineIndices.add(i);
+      }
+    } else {
+      selectedLogLineIndices.clear();
+      selectedLogLineIndices.add(lineIndex);
+      lastSelectedLogLineIndex = lineIndex;
+    }
+  } else if (ctrlOrMeta) {
+    if (selectedLogLineIndices.has(lineIndex)) {
+      selectedLogLineIndices.delete(lineIndex);
+    } else {
+      selectedLogLineIndices.add(lineIndex);
+    }
+    lastSelectedLogLineIndex = selectedLogLineIndices.size > 0 ? lineIndex : null;
+  } else {
+    if (selectedLogLineIndices.size === 1 && selectedLogLineIndices.has(lineIndex)) {
+      selectedLogLineIndices.clear();
+      lastSelectedLogLineIndex = null;
+    } else {
+      selectedLogLineIndices.clear();
+      selectedLogLineIndices.add(lineIndex);
+      lastSelectedLogLineIndex = lineIndex;
+    }
+  }
+
+  syncLogLineSelectionDom();
+  updateLogSelectionUI();
+}
+
+function getSelectedLogLinesPayload() {
+  const indices = Array.from(selectedLogLineIndices)
+    .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < currentLogLines.length)
+    .sort((a, b) => a - b);
+  const lines = indices.map((idx) => currentLogLines[idx]);
+  return {
+    indices,
+    lines,
+    count: lines.length,
+    text: lines.join("\n"),
+  };
+}
+
+async function copySelectedLogLines() {
+  const payload = getSelectedLogLinesPayload();
+  if (payload.count === 0) return false;
+
+  const toastMsg =
+    payload.count === 1
+      ? t("logs.toast_copied_line_one")
+      : t("logs.toast_copied_lines_many", { count: payload.count });
+
+  if (payload.text.length > 0) {
+    await copyTextToClipboard(payload.text, toastMsg);
+  } else {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText("");
+      }
+    } catch (_) {}
+    showToast(toastMsg);
+  }
+
+  const btnCopySelected = document.getElementById("btn-copy-selected-log");
+  if (btnCopySelected) {
+    btnCopySelected.textContent = t("logs.btn_copied");
+    if (copySelectedLogFeedbackTimer) {
+      clearTimeout(copySelectedLogFeedbackTimer);
+    }
+    copySelectedLogFeedbackTimer = setTimeout(() => {
+      copySelectedLogFeedbackTimer = null;
+      updateLogSelectionUI();
+    }, 1800);
+  }
+
+  return true;
+}
+
+function getSelectedLogLinesState() {
+  return {
+    target: currentLogTarget,
+    lineCount: currentLogLines.length,
+    selectedIndices: Array.from(selectedLogLineIndices).sort((a, b) => a - b),
+    anchorIndex: lastSelectedLogLineIndex,
+  };
+}
+
+function setupLogSelectionHandlers() {
+  if (logSelectionHandlersBound) return;
+  logSelectionHandlersBound = true;
+
+  const output = document.getElementById("log-output");
+  const btnCopySelected = document.getElementById("btn-copy-selected-log");
+  const btnClearSelection = document.getElementById("btn-clear-log-selection");
+
+  output?.addEventListener("mousedown", (e) => {
+    if (!e || !e.shiftKey) return;
+    const lineEl =
+      e.target && typeof e.target.closest === "function" ? e.target.closest(".log-line") : null;
+    if (lineEl) {
+      e.preventDefault();
+    }
+  });
+
+  output?.addEventListener("click", (e) => {
+    if (!e) return;
+    const lineEl =
+      e.target && typeof e.target.closest === "function" ? e.target.closest(".log-line") : null;
+    if (!lineEl) return;
+    if (!e.shiftKey && getActiveLogNativeSelectionText().length > 0) {
+      return;
+    }
+    const rawIdx =
+      lineEl.dataset && lineEl.dataset.lineIndex !== undefined
+        ? lineEl.dataset.lineIndex
+        : typeof lineEl.getAttribute === "function"
+          ? lineEl.getAttribute("data-line-index")
+          : null;
+    const idx = Number(rawIdx);
+    handleLogLineClick(idx, {
+      shiftKey: Boolean(e.shiftKey),
+      ctrlKey: Boolean(e.ctrlKey),
+      metaKey: Boolean(e.metaKey),
+    });
+  });
+
+  btnCopySelected?.addEventListener("click", () => {
+    copySelectedLogLines();
+  });
+
+  btnClearSelection?.addEventListener("click", () => {
+    clearLogLineSelection();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!e) return;
+    const pageLogs = document.getElementById("page-logs");
+    if (!pageLogs || !pageLogs.classList.contains("active")) return;
+    if (isHigherModalOpen()) return;
+    if (onboardingWizard && onboardingWizard.getState().isOpen) return;
+
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== output) {
+      const tag = String(activeEl.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl.isContentEditable) {
+        return;
+      }
+    }
+
+    const keyLower = String(e.key || "").toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === "c") {
+      const nativeSelText =
+        typeof window.getSelection === "function"
+          ? String(window.getSelection()?.toString() || "")
+          : "";
+      if (nativeSelText.length > 0) {
+        return;
+      }
+      if (selectedLogLineIndices.size > 0) {
+        e.preventDefault();
+        copySelectedLogLines();
+      }
+      return;
+    }
+
+    if (e.key === "Escape" && selectedLogLineIndices.size > 0) {
+      e.preventDefault();
+      clearLogLineSelection();
+    }
+  });
 }
 
 async function loadLogs(isSilentAutoRefresh = false) {
@@ -6837,6 +8310,11 @@ async function loadLogs(isSilentAutoRefresh = false) {
   const statUpdated = document.getElementById("terminal-last-updated");
 
   if (!output) return;
+
+  if (target !== currentLogTarget) {
+    clearLogLineSelection();
+    currentLogTarget = target;
+  }
 
   const fileName = target === "bridge" ? "chronokeep_bridge.log" : "chrono_daemon.log";
   if (badge) badge.textContent = fileName;
@@ -6854,24 +8332,56 @@ async function loadLogs(isSilentAutoRefresh = false) {
       steamDir: steamDir || null,
     });
 
-    currentRawLogText = content || "";
-    const lines = (content || "").split("\n").filter((l) => l.trim().length > 0);
+    const normalizedContent = content || "";
+    const newLines = splitLogLines(normalizedContent);
+    const nonEmptyCount = newLines.filter((l) => l.trim().length > 0).length;
 
     if (statLines) {
-      statLines.textContent = t("logs.lines_count", { count: lines.length });
+      statLines.textContent = t("logs.lines_count", { count: nonEmptyCount });
     }
     if (statUpdated) {
       const now = new Date();
       statUpdated.textContent = t("logs.updated_at", { time: now.toLocaleTimeString() });
     }
 
-    if (!content || content.trim().length === 0) {
+    if (!normalizedContent || normalizedContent.trim().length === 0) {
+      currentRawLogText = "";
+      currentLogLines = [];
+      clearLogLineSelection();
       output.textContent = t("logs.empty_file");
       return;
     }
 
+    if (
+      isSilentAutoRefresh &&
+      normalizedContent === currentRawLogText &&
+      currentLogLines.length > 0 &&
+      output.innerHTML.includes("log-line")
+    ) {
+      return;
+    }
+
+    const previousLines = currentLogLines;
+    if (selectedLogLineIndices.size > 0) {
+      let allPreserved = true;
+      for (const idx of selectedLogLineIndices) {
+        if (idx < 0 || idx >= newLines.length || newLines[idx] !== previousLines[idx]) {
+          allPreserved = false;
+          break;
+        }
+      }
+      if (!allPreserved) {
+        selectedLogLineIndices.clear();
+        lastSelectedLogLineIndex = null;
+      }
+    }
+
+    currentRawLogText = normalizedContent;
+    currentLogLines = newLines;
+
     const isNearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 60;
-    output.innerHTML = formatLogSyntax(content);
+    output.innerHTML = formatLogSyntax(normalizedContent, selectedLogLineIndices);
+    updateLogSelectionUI();
 
     if (!isSilentAutoRefresh || isNearBottom) {
       output.scrollTop = output.scrollHeight;
@@ -6880,6 +8390,14 @@ async function loadLogs(isSilentAutoRefresh = false) {
     output.textContent = t("logs.error_loading", { error: e });
   }
 }
+
+window.formatLogSyntax = formatLogSyntax;
+window.loadLogs = loadLogs;
+window.handleLogLineClick = handleLogLineClick;
+window.clearLogLineSelection = clearLogLineSelection;
+window.copySelectedLogLines = copySelectedLogLines;
+window.getSelectedLogLinesState = getSelectedLogLinesState;
+window.getSelectedLogLinesPayload = getSelectedLogLinesPayload;
 
 // --------------------------------------------------------------------------
 // First-Run Onboarding Wizard Integration
@@ -7721,6 +9239,16 @@ function registerWindowRevealListeners() {
         showToast(t("toast.already_running"), 3500);
       })
       .catch(() => {});
+
+    window.__TAURI__.event
+      .listen("chronokeep://tray-notice-consumed", () => {
+        appConfig.notify_close_to_tray = false;
+        const checkNotifyClose = document.getElementById("check-notify-close-to-tray");
+        if (checkNotifyClose) {
+          checkNotifyClose.checked = false;
+        }
+      })
+      .catch(() => {});
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -7732,6 +9260,10 @@ function registerWindowRevealListeners() {
   window.addEventListener("focus", () => {
     if (pendingMinimizedOnboardingCheck && document.visibilityState === "visible") {
       onWindowRevealed();
+    }
+    const pageSettings = document.getElementById("page-settings");
+    if (pageSettings && pageSettings.classList && pageSettings.classList.contains("active")) {
+      refreshWindowsAutostartState();
     }
   });
 }
