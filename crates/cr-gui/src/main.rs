@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod cloud_discovery;
 mod commands;
 pub mod embedded;
@@ -9,8 +10,10 @@ mod installer;
 mod oauth_flow;
 mod onboarding;
 mod orphans;
+mod save_location;
 mod service_mgr;
 mod single_instance;
+mod tray_policy;
 mod updater;
 mod win32;
 
@@ -18,6 +21,7 @@ use commands::*;
 use installer::run_silent_install;
 use std::env;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,38 +29,35 @@ use tauri::{Emitter, Manager};
 
 pub(crate) const MAIN_TRAY_ID: &str = "chronokeep-main-tray";
 
-fn tray_tooltip(lang: crate::i18n::Lang) -> &'static str {
-    if lang.is_pt() {
-        "ChronoKeep — Guardião Steam Cloud"
-    } else {
-        "ChronoKeep — Steam Cloud Guardian"
+static RESTORING_FROM_TRAY: AtomicBool = AtomicBool::new(false);
+
+struct RestoreTrayGuard;
+
+impl RestoreTrayGuard {
+    fn enter() -> Self {
+        RESTORING_FROM_TRAY.store(true, Ordering::Release);
+        Self
     }
+}
+
+impl Drop for RestoreTrayGuard {
+    fn drop(&mut self) {
+        RESTORING_FROM_TRAY.store(false, Ordering::Release);
+    }
+}
+
+fn tray_tooltip(lang: crate::i18n::Lang) -> &'static str {
+    crate::tray_policy::tray_menu_labels(lang).tooltip
 }
 
 fn build_tray_menu(
     app_handle: &tauri::AppHandle,
     lang: crate::i18n::Lang,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let is_pt = lang.is_pt();
-    let open_label = if is_pt {
-        "Abrir ChronoKeep"
-    } else {
-        "Open ChronoKeep"
-    };
-    let heal_label = if is_pt {
-        "Verificar / Restaurar Proteção Steam"
-    } else {
-        "Verify / Restore Steam Protection"
-    };
-    let quit_label = if is_pt {
-        "Sair Completamente"
-    } else {
-        "Quit Completely"
-    };
-
-    let open_i = MenuItem::with_id(app_handle, "open", open_label, true, None::<&str>)?;
-    let heal_i = MenuItem::with_id(app_handle, "heal", heal_label, true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app_handle, "quit", quit_label, true, None::<&str>)?;
+    let labels = crate::tray_policy::tray_menu_labels(lang);
+    let open_i = MenuItem::with_id(app_handle, "open", labels.open, true, None::<&str>)?;
+    let heal_i = MenuItem::with_id(app_handle, "heal", labels.heal, true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app_handle, "quit", labels.quit, true, None::<&str>)?;
     Menu::with_items(app_handle, &[&open_i, &heal_i, &quit_i])
 }
 
@@ -84,6 +85,7 @@ pub(crate) fn prepare_clean_exit(app_handle: &tauri::AppHandle) {
 fn reveal_main_window(app_handle: &tauri::AppHandle, notify_already_running: bool) {
     crate::onboarding::mark_window_revealed();
     if let Some(window) = app_handle.get_webview_window("main") {
+        let _restore_guard = RestoreTrayGuard::enter();
         let _ = window.unminimize();
         let _ = window.show();
 
@@ -161,6 +163,9 @@ fn main() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+            } else if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
             }
 
             if use_single_instance {
@@ -176,6 +181,7 @@ fn main() {
             if enable_tray_and_guardian {
                 // Configura o ícone na Bandeja do Sistema (System Tray)
                 let s_dir_init = load_preferred_steam_dir();
+                persist_current_gui_exe_path(Path::new(&s_dir_init));
                 let lang = crate::i18n::current_lang(Some(Path::new(&s_dir_init)));
 
                 if let Ok(menu) = build_tray_menu(app.handle(), lang) {
@@ -307,22 +313,61 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let is_uninstall = get_launch_mode() == "uninstall";
                 let s_dir = load_preferred_steam_dir();
-                if !is_uninstall
-                    && cr_common::config::load_guardian_enabled(Some(Path::new(&s_dir)))
+                let s_path = Path::new(&s_dir);
+                let minimize_to_tray = load_effective_minimize_to_tray(Some(s_path));
+                let notify_close = load_effective_notify_close_to_tray(Some(s_path));
+
+                match tray_policy::decide_close_action(is_uninstall, minimize_to_tray, notify_close)
                 {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    tray_policy::CloseAction::ExitImmediately => {
+                        prepare_clean_exit(window.app_handle());
+                    }
+                    tray_policy::CloseAction::HideToTray { show_notification } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if show_notification {
+                            save_notify_close_to_tray_pref(false);
+                            let _ = window.emit("chronokeep://tray-notice-consumed", ());
+                            let lang = crate::i18n::current_lang(Some(s_path));
+                            let (title, body) = tray_policy::close_to_tray_notification_text(lang);
+                            cr_common::notify::show_balloon_notification(title, body, false);
+                        }
+                    }
                 }
             }
+            tauri::WindowEvent::Resized(size) => {
+                if size.width == 0 && size.height == 0 {
+                    let is_uninstall = get_launch_mode() == "uninstall";
+                    let s_dir = load_preferred_steam_dir();
+                    let minimize_to_tray = load_effective_minimize_to_tray(Some(Path::new(&s_dir)));
+                    let is_minimized = window.is_minimized().unwrap_or(false);
+                    let is_visible = window.is_visible().unwrap_or(true);
+                    let restoring = RESTORING_FROM_TRAY.load(Ordering::Acquire);
+
+                    if tray_policy::should_hide_on_minimize(
+                        is_uninstall,
+                        minimize_to_tray,
+                        size.width,
+                        size.height,
+                        is_minimized,
+                        is_visible,
+                        restoring,
+                    ) {
+                        let _ = window.hide();
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_system_info,
             set_onboarding_completed,
             get_config,
+            get_windows_autostart_state,
             save_config,
             set_language,
             set_update_channel,
@@ -335,6 +380,8 @@ fn main() {
             start_google_login,
             disconnect_google,
             scan_saves,
+            save_location::resolve_original_save_location,
+            save_location::open_original_save_location,
             upload_game_save,
             sync_game_stats,
             get_logs,
@@ -353,6 +400,10 @@ fn main() {
             games_catalog::discover_games_fast,
             games_catalog::enrich_game_item,
             games_catalog::resolve_steam_media_batch,
+            games_catalog::get_hidden_games,
+            games_catalog::hide_game,
+            games_catalog::unhide_game,
+            games_catalog::unhide_all_games,
             cloud_discovery::load_cached_cloud_catalog,
             cloud_discovery::discover_cloud_game_folders,
             cloud_discovery::inspect_cloud_game_item,

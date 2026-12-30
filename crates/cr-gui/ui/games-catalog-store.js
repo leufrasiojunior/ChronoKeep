@@ -50,6 +50,25 @@
     return typeof url === "string" && url.startsWith("data:image/");
   }
 
+  function normalizeIgnoredAppIdSet(ignoredAppIds) {
+    const out = new Set();
+    if (!ignoredAppIds) return out;
+    if (ignoredAppIds instanceof Set) {
+      for (const raw of ignoredAppIds) {
+        const id = Number(raw);
+        if (Number.isFinite(id) && id > 0) out.add(id);
+      }
+      return out;
+    }
+    if (Array.isArray(ignoredAppIds)) {
+      for (const raw of ignoredAppIds) {
+        const id = Number(raw && typeof raw === "object" ? raw.app_id : raw);
+        if (Number.isFinite(id) && id > 0) out.add(id);
+      }
+    }
+    return out;
+  }
+
   function entryMatchesCloudAccount(entry, cloudAccountFilter) {
     if (!entry) return false;
     if (!cloudAccountFilter || cloudAccountFilter === "all") return true;
@@ -180,26 +199,89 @@
 
     function getCounts(options) {
       const cloudAccountFilter = (options && options.cloudAccountFilter) || "all";
+      const showAllGames =
+        options && options.showAllGames !== undefined ? Boolean(options.showAllGames) : true;
+      const ignoredSet = normalizeIgnoredAppIdSet(options && options.ignoredAppIds);
       let tools = 0;
       let official = 0;
       let cloud = 0;
       let all = 0;
       for (const entry of entriesByKey.values()) {
+        if (ignoredSet.has(entry.app_id)) {
+          continue;
+        }
         const hasLocal = entry.sources.has("local") || entry.sources.has("local_vault");
         const matchesCloudAcct = entryMatchesCloudAccount(entry, cloudAccountFilter);
-        if (entry.origin === "tools") {
+        const matchesInstalledGate = showAllGames || Boolean(entry.is_installed);
+        if (entry.origin === "tools" && matchesInstalledGate) {
           tools++;
-        } else if (entry.origin === "official") {
+        } else if (entry.origin === "official" && matchesInstalledGate) {
           official++;
         }
         if (entry.sources.has("gdrive_cloud") && matchesCloudAcct) {
           cloud++;
         }
-        if (hasLocal || matchesCloudAcct) {
+        if (matchesInstalledGate && (hasLocal || matchesCloudAcct)) {
           all++;
         }
       }
       return { tools, official, cloud, all };
+    }
+
+    function getHiddenSummary(options) {
+      const opts = options || {};
+      const activeFilter = opts.activeFilter || "tools";
+      const cloudAccountFilter = opts.cloudAccountFilter || "all";
+      const showAllGames = Boolean(opts.showAllGames);
+      const ignoredSet = normalizeIgnoredAppIdSet(opts.ignoredAppIds);
+      const query =
+        typeof opts.searchQuery === "string" ? opts.searchQuery.trim().toLowerCase() : "";
+
+      let uninstalledCountForTab = 0;
+      let ignoredCountForTab = 0;
+
+      for (const entry of entriesByKey.values()) {
+        if (query) {
+          const matchesName = (entry.name || "").toLowerCase().includes(query);
+          const matchesId = String(entry.app_id).includes(query);
+          if (!matchesName && !matchesId) {
+            continue;
+          }
+        }
+
+        const hasLocal = entry.sources.has("local") || entry.sources.has("local_vault");
+        const hasCloud = entry.sources.has("gdrive_cloud");
+        const matchesCloudAcct = entryMatchesCloudAccount(entry, cloudAccountFilter);
+
+        let matchesTab = false;
+        if (activeFilter === "tools") {
+          matchesTab = entry.origin === "tools";
+        } else if (activeFilter === "official") {
+          matchesTab = entry.origin === "official";
+        } else if (activeFilter === "cloud") {
+          matchesTab = hasCloud && matchesCloudAcct;
+        } else {
+          matchesTab = hasLocal || matchesCloudAcct;
+        }
+
+        if (!matchesTab) {
+          continue;
+        }
+
+        if (ignoredSet.has(entry.app_id)) {
+          if (activeFilter === "cloud" || showAllGames || Boolean(entry.is_installed)) {
+            ignoredCountForTab++;
+          }
+        } else if (activeFilter !== "cloud" && !showAllGames && !entry.is_installed) {
+          uninstalledCountForTab++;
+        }
+      }
+
+      return {
+        uninstalledCountForTab,
+        ignoredCountForTab,
+        totalIgnoredCount: ignoredSet.size,
+      };
     }
 
     function rebuildOrder() {
@@ -342,6 +424,10 @@
         header_url: headerUrl,
         saves_loaded: isCloudSource ? true : Boolean(raw.saves_loaded),
         has_save_hint: Boolean(raw.has_save_hint || isCloudSource || raw.in_cloud || rawFileCount > 0),
+        is_installed: typeof raw.is_installed === "boolean" ? raw.is_installed : false,
+        original_save_exists: typeof raw.original_save_exists === "boolean" ? raw.original_save_exists : null,
+        original_save_path: typeof raw.original_save_path === "string" && raw.original_save_path ? raw.original_save_path : null,
+        original_save_kind: typeof raw.original_save_kind === "string" && raw.original_save_kind ? raw.original_save_kind : null,
         sources,
         enrichment_state: (isCloudSource || Boolean(raw.saves_loaded)) && nameResolved ? "ready" : "pending",
         metadata_fallback: Boolean(raw.metadata_fallback),
@@ -410,6 +496,26 @@
         Number(existing.last_played_ts) || 0,
         Number(raw.last_played_ts) || 0
       );
+
+      // Installation status: authoritative from local discovery; cloud source never alters it
+      if (!isCloudSource && typeof raw.is_installed === "boolean") {
+        existing.is_installed = raw.is_installed;
+      }
+
+      // Original save location metadata: authoritative from local discovery/enrichment
+      if (!isCloudSource) {
+        if (typeof raw.original_save_exists === "boolean") {
+          existing.original_save_exists = raw.original_save_exists;
+        }
+        if (typeof raw.original_save_path === "string" && raw.original_save_path) {
+          existing.original_save_path = raw.original_save_path;
+        } else if (raw.original_save_exists === false) {
+          existing.original_save_path = null;
+        }
+        if (typeof raw.original_save_kind === "string" && raw.original_save_kind) {
+          existing.original_save_kind = raw.original_save_kind;
+        }
+      }
 
       // Save hint
       existing.has_save_hint = Boolean(
@@ -650,6 +756,9 @@
                 removeFromQueueArray(normalQueue, entry.app_id);
               }
             } else {
+              if (source === "local") {
+                entry.is_installed = false;
+              }
               const prevOrigin = entry.origin;
               if (!entry.sources.has("local") && !entry.sources.has("local_vault") && entry.sources.has("gdrive_cloud") && entry.origin !== "cloud") {
                 entry.origin = "cloud";
@@ -1124,6 +1233,17 @@
           if (patch.last_sync_ts !== undefined) {
             entry._local_sync_ts = patch.last_sync_ts != null ? Number(patch.last_sync_ts) : null;
           }
+          if (typeof patch.original_save_exists === "boolean") {
+            entry.original_save_exists = patch.original_save_exists;
+            entry.original_save_path =
+              typeof patch.original_save_path === "string" && patch.original_save_path
+                ? patch.original_save_path
+                : null;
+            entry.original_save_kind =
+              typeof patch.original_save_kind === "string" && patch.original_save_kind
+                ? patch.original_save_kind
+                : null;
+          }
           entry.saves_loaded = true;
 
           if (!entry.sources.has("gdrive_cloud")) {
@@ -1363,6 +1483,23 @@
       return queuedSet.size;
     }
 
+    function pruneEnrichmentQueue(shouldKeepFn) {
+      if (typeof shouldKeepFn !== "function") return 0;
+      let removed = 0;
+      for (const appId of Array.from(queuedSet)) {
+        if (!shouldKeepFn(appId)) {
+          removeFromQueueArray(highPriorityQueue, appId);
+          removeFromQueueArray(normalQueue, appId);
+          queuedSet.delete(appId);
+          if (!inFlightSet.has(appId) && !cycleDoneSet.has(appId)) {
+            cycleTrackedSet.delete(appId);
+          }
+          removed++;
+        }
+      }
+      return removed;
+    }
+
     function getEnrichmentProgress() {
       const pending = queuedSet.size;
       const inFlight = inFlightSet.size;
@@ -1387,11 +1524,13 @@
       getGamesByAppId,
       getAllGames,
       getCounts,
+      getHiddenSummary,
       enqueueEnrichment,
       dequeueNextEnrichment,
       markEnrichmentInFlight,
       getPendingEnrichmentCount,
       getEnrichmentProgress,
+      pruneEnrichmentQueue,
       clearEnrichmentQueue,
       enqueueCloudInspect,
       dequeueNextCloudInspect,

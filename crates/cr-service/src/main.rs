@@ -11,7 +11,7 @@ mod server;
 mod vault;
 
 use config::{bind_first_available_port, update_ini_port, ServiceConfig};
-use lifecycle::{ensure_parent_watcher, log_msg};
+use lifecycle::{ensure_parent_watcher, log_msg, maybe_launch_gui_for_steam};
 use rpc_engine::RpcEngine;
 use server::{handle_connection, run_self_test};
 use std::env;
@@ -152,6 +152,9 @@ fn main() {
 
     if parent_pid > 0 {
         ensure_parent_watcher(parent_pid, Arc::clone(&log_path));
+        if let Some(ref d) = exe_dir {
+            maybe_launch_gui_for_steam(d.clone(), parent_pid, Arc::clone(&log_path));
+        }
     }
 
     let max_upload_mb = cfg.max_upload_mb;

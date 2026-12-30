@@ -2,8 +2,7 @@
 //! and atomic on-demand restore to the Local Vault.
 
 use crate::commands::{
-    get_steam_library_folders, is_system_app_id, load_app_names_cache, load_preferred_steam_dir,
-    read_game_name_from_manifest, resolve_target_steam_account,
+    is_system_app_id, load_app_names_cache, load_preferred_steam_dir, resolve_target_steam_account,
 };
 use crate::games_catalog::is_placeholder_app_name;
 use cr_common::config::detect_default_vault_dir;
@@ -1787,31 +1786,10 @@ fn inspect_cloud_app_folder(
 }
 
 fn build_local_acf_names_map(steam_path: &Path) -> HashMap<u32, String> {
-    let mut names = HashMap::new();
-    for lib in get_steam_library_folders(steam_path) {
-        let steamapps = lib.join("steamapps");
-        if let Ok(entries) = fs::read_dir(&steamapps) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let s = fname.to_string_lossy();
-                if let Some(id_str) = s
-                    .strip_prefix("appmanifest_")
-                    .and_then(|v| v.strip_suffix(".acf"))
-                {
-                    if let Ok(app_id) = id_str.parse::<u32>() {
-                        if !is_system_app_id(app_id) && !names.contains_key(&app_id) {
-                            if let Some(game_name) = read_game_name_from_manifest(&entry.path()) {
-                                if !is_placeholder_app_name(app_id, &game_name) {
-                                    names.insert(app_id, game_name);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    names
+    crate::games_catalog::scan_installed_steam_apps(steam_path)
+        .into_iter()
+        .filter_map(|(id, name_opt)| name_opt.map(|n| (id, n)))
+        .collect()
 }
 
 fn empty_folders_discovery_result(

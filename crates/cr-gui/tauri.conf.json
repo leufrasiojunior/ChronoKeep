@@ -27,7 +27,8 @@
         "resizable": true,
         "fullscreen": false,
         "transparent": true,
-        "decorations": true
+        "decorations": true,
+        "visible": false
       }
     ],
     "security": {

@@ -532,6 +532,85 @@ fn load_max_upload_mb(steam_dir: &Path) -> u64 {
     512
 }
 
+/// Collects uploadable save files for `(account_id, app_id)` using an injectable `OsFolderEnv`.
+/// Strictly read-only on original files and enforces AutoCloud isolation (R04):
+/// - AutoCloud games read from their resolved OS AutoCloud directory + Local Vault, NEVER from `userdata/remote`.
+/// - Standard Steam games read from `userdata/remote`, `userdata/files`, and Local Vault.
+pub(crate) fn collect_uploadable_save_files_with_env(
+    steam_dir: &Path,
+    vault_dir: &Path,
+    app_id: u32,
+    account_id: u32,
+    env: &crate::save_location::OsFolderEnv,
+) -> Vec<(String, PathBuf)> {
+    let mut files_to_sync: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_clean_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_unique = |rel_with_opt_token: String, path: PathBuf| {
+        let (_, clean) = split_root_token(&rel_with_opt_token);
+        if clean.is_empty() || crate::save_location::is_ignored_orphan_rel_path(&clean) {
+            return;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen_clean_rel.insert(key) {
+            files_to_sync.push((rel_with_opt_token, path));
+        }
+    };
+
+    let (is_autocloud, autocloud_files) =
+        crate::save_location::collect_autocloud_files_for_app_with_env(
+            account_id, app_id, steam_dir, vault_dir, env,
+        );
+
+    if is_autocloud {
+        // Strict R04: AutoCloud games NEVER read stale copies from userdata/<acct>/<app>/remote
+        for (root_token, clean_rel, full_path) in autocloud_files {
+            push_unique(format!("{}{}", root_token, clean_rel), full_path);
+        }
+    } else {
+        let userdata_app = steam_dir
+            .join("userdata")
+            .join(account_id.to_string())
+            .join(app_id.to_string());
+
+        if userdata_app.exists() {
+            let remote_dir = userdata_app.join("remote");
+            if remote_dir.exists() {
+                let mut found = Vec::new();
+                collect_files_recursive(&remote_dir, &remote_dir, &mut found);
+                for (rel, p) in found {
+                    let norm = rel.replace('\\', "/");
+                    push_unique(norm, p);
+                }
+            }
+            let files_dir = userdata_app.join("files");
+            if files_dir.exists() {
+                let mut found = Vec::new();
+                collect_files_recursive(&files_dir, &files_dir, &mut found);
+                for (rel, p) in found {
+                    let norm = rel.replace('\\', "/");
+                    push_unique(norm, p);
+                }
+            }
+        }
+    }
+
+    let vault_app_files = vault_dir
+        .join(account_id.to_string())
+        .join(app_id.to_string())
+        .join("files");
+    if vault_app_files.exists() {
+        let mut found = Vec::new();
+        collect_files_recursive(&vault_app_files, &vault_app_files, &mut found);
+        for (rel, p) in found {
+            let norm = rel.replace('\\', "/");
+            push_unique(norm, p);
+        }
+    }
+
+    files_to_sync
+}
+
 pub fn upload_single_game_save(
     steam_dir: &Path,
     vault_dir: &Path,
@@ -556,60 +635,14 @@ pub fn upload_single_game_save(
         }
     })?;
 
-    let mut files_to_sync: Vec<(String, PathBuf)> = Vec::new();
-
-    let userdata_app = steam_dir
-        .join("userdata")
-        .join(account_id.to_string())
-        .join(app_id.to_string());
-
-    if userdata_app.exists() {
-        let remote_dir = userdata_app.join("remote");
-        if remote_dir.exists() {
-            let mut found = Vec::new();
-            collect_files_recursive(&remote_dir, &remote_dir, &mut found);
-            for (rel, p) in found {
-                let norm = rel.replace('\\', "/");
-                if !files_to_sync.iter().any(|(r, _)| r == &norm) {
-                    files_to_sync.push((norm, p));
-                }
-            }
-        }
-        let files_dir = userdata_app.join("files");
-        if files_dir.exists() {
-            let mut found = Vec::new();
-            collect_files_recursive(&files_dir, &files_dir, &mut found);
-            for (rel, p) in found {
-                let norm = rel.replace('\\', "/");
-                if !files_to_sync.iter().any(|(r, _)| r == &norm) {
-                    files_to_sync.push((norm, p));
-                }
-            }
-        }
-    }
+    let os_env = crate::save_location::OsFolderEnv::from_system();
+    let valid_files =
+        collect_uploadable_save_files_with_env(steam_dir, vault_dir, app_id, account_id, &os_env);
 
     let vault_app_files = vault_dir
         .join(account_id.to_string())
         .join(app_id.to_string())
         .join("files");
-    if vault_app_files.exists() {
-        let mut found = Vec::new();
-        collect_files_recursive(&vault_app_files, &vault_app_files, &mut found);
-        for (rel, p) in found {
-            let norm = rel.replace('\\', "/");
-            if !files_to_sync.iter().any(|(r, _)| r == &norm) {
-                files_to_sync.push((norm, p));
-            }
-        }
-    }
-
-    let valid_files: Vec<(String, PathBuf)> = files_to_sync
-        .into_iter()
-        .filter(|(rel, _)| {
-            let l = rel.to_lowercase();
-            !l.starts_with('.') && !l.ends_with(".tmp") && !l.contains(".cloudredirect") && l != "manifest.tsv"
-        })
-        .collect();
 
     if valid_files.is_empty() {
         if sync_stats && sync_game_stats_single(steam_dir, vault_dir, app_id, account_id, Some(&token)) {
@@ -886,4 +919,80 @@ pub fn sync_game_stats_single(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save_location::OsFolderEnv;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // S-12 (AC-04, AC-10): AutoCloud upload collection respects R04 and leaves original files intact
+    #[test]
+    fn test_collect_uploadable_files_autocloud_respects_r04_and_preserves_originals() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "chronokeep_orphans_s12_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let steam_dir = root.join("steam");
+        let vault_dir = root.join("vault");
+        let docs_dir = root.join("profile").join("Documents");
+        let my_game_dir = docs_dir.join("MyGame");
+        fs::create_dir_all(&my_game_dir).unwrap();
+
+        let original_save = my_game_dir.join("slot1.sav");
+        let original_bytes = b"AUTOCLOUD_ORIGINAL_PROGRESS_V1";
+        fs::write(&original_save, original_bytes).unwrap();
+
+        let acct = 777111u32;
+        let app_id = 600001u32;
+
+        // remotecache.vdf registers MyGame/slot1.sav under root "2" (%WinMyDocuments%)
+        let ud_app = steam_dir
+            .join("userdata")
+            .join(acct.to_string())
+            .join(app_id.to_string());
+        fs::create_dir_all(&ud_app).unwrap();
+        fs::write(
+            ud_app.join("remotecache.vdf"),
+            format!(
+                "\"{}\"\n{{\n\t\"ChangeNumber\"\t\t\"1\"\n\t\"MyGame/slot1.sav\"\n\t{{\n\t\t\"root\"\t\t\"2\"\n\t\t\"size\"\t\t\"{}\"\n\t}}\n}}\n",
+                app_id,
+                original_bytes.len()
+            ),
+        )
+        .unwrap();
+
+        // Stale file in userdata/remote MUST be excluded (R04)
+        let stale_remote = ud_app.join("remote");
+        fs::create_dir_all(&stale_remote).unwrap();
+        fs::write(stale_remote.join("stale.sav"), b"STALE_USERDATA_COPY").unwrap();
+
+        let env = OsFolderEnv {
+            user_profile: Some(root.join("profile")),
+            documents_dir: Some(docs_dir),
+            ..OsFolderEnv::default()
+        };
+
+        let collected =
+            collect_uploadable_save_files_with_env(&steam_dir, &vault_dir, app_id, acct, &env);
+
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].0, "%WinMyDocuments%MyGame/slot1.sav");
+        assert_eq!(collected[0].1, original_save);
+        assert!(
+            !collected.iter().any(|(rel, _)| rel.contains("stale.sav")),
+            "stale userdata/remote file must NEVER be collected for AutoCloud games (R04)"
+        );
+
+        // Original file on disk must remain byte-for-byte untouched
+        assert_eq!(fs::read(&original_save).unwrap(), original_bytes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

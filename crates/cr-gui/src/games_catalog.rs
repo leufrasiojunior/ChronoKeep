@@ -27,6 +27,22 @@ const STORE_BROWSE_TIMEOUT_MS: u32 = 6_000;
 static STORE_API_BACKOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
 static APP_NAMES_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static APP_MEDIA_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static HIDDEN_GAMES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+const HIDDEN_GAMES_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HiddenGameEntryDto {
+    pub app_id: u32,
+    pub name: Option<String>,
+    pub hidden_at_ts: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct HiddenGamesFile {
+    version: u32,
+    games: Vec<HiddenGameEntryDto>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppMediaCacheEntry {
@@ -60,6 +76,12 @@ pub struct GameEnrichmentPatchDto {
     pub hero_url: Option<String>,
     pub saves_loaded: bool,
     pub metadata_fallback: bool,
+    #[serde(default)]
+    pub original_save_exists: Option<bool>,
+    #[serde(default)]
+    pub original_save_path: Option<String>,
+    #[serde(default)]
+    pub original_save_kind: Option<String>,
 }
 
 fn current_unix_secs() -> u64 {
@@ -581,6 +603,224 @@ pub(crate) fn resolve_single_app_media_url(app_id: u32, kind: &str) -> Option<St
     }
 }
 
+pub(crate) fn scan_installed_steam_apps(steam_path: &Path) -> HashMap<u32, Option<String>> {
+    let libraries = get_steam_library_folders(steam_path);
+    let mut installed: HashMap<u32, Option<String>> = HashMap::new();
+
+    for lib in &libraries {
+        let steamapps = lib.join("steamapps");
+        if let Ok(entries) = fs::read_dir(&steamapps) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("appmanifest_") && name_str.ends_with(".acf") {
+                    if let Some(id_str) = name_str
+                        .strip_prefix("appmanifest_")
+                        .and_then(|s| s.strip_suffix(".acf"))
+                    {
+                        if let Ok(app_id) = id_str.parse::<u32>() {
+                            if is_system_app_id(app_id) {
+                                continue;
+                            }
+                            let parsed_name = read_game_name_from_manifest(&entry.path())
+                                .map(|n| n.trim().to_string())
+                                .filter(|n| !is_placeholder_app_name(app_id, n));
+
+                            installed
+                                .entry(app_id)
+                                .and_modify(|existing| {
+                                    if existing.is_none() && parsed_name.is_some() {
+                                        *existing = parsed_name.clone();
+                                    }
+                                })
+                                .or_insert(parsed_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    installed
+}
+
+pub(crate) fn get_hidden_games_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata).join("ChronoKeep");
+        let _ = fs::create_dir_all(&p);
+        return p.join("hidden_games.json");
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            return parent.join("hidden_games.json");
+        }
+    }
+    PathBuf::from("hidden_games.json")
+}
+
+fn clean_hidden_game_name(app_id: u32, name: Option<String>) -> Option<String> {
+    name.and_then(|n| {
+        let trimmed = n.trim();
+        if is_placeholder_app_name(app_id, trimmed) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn sanitize_hidden_games(games: Vec<HiddenGameEntryDto>) -> Vec<HiddenGameEntryDto> {
+    let mut by_id: HashMap<u32, HiddenGameEntryDto> = HashMap::new();
+    for entry in games {
+        if is_system_app_id(entry.app_id) {
+            continue;
+        }
+        let clean_name = clean_hidden_game_name(entry.app_id, entry.name);
+        by_id
+            .entry(entry.app_id)
+            .and_modify(|existing| {
+                if entry.hidden_at_ts >= existing.hidden_at_ts {
+                    existing.hidden_at_ts = entry.hidden_at_ts;
+                    if clean_name.is_some() {
+                        existing.name = clean_name.clone();
+                    }
+                } else if existing.name.is_none() && clean_name.is_some() {
+                    existing.name = clean_name.clone();
+                }
+            })
+            .or_insert(HiddenGameEntryDto {
+                app_id: entry.app_id,
+                name: clean_name,
+                hidden_at_ts: entry.hidden_at_ts,
+            });
+    }
+
+    let mut list: Vec<HiddenGameEntryDto> = by_id.into_values().collect();
+    list.sort_by(|a, b| {
+        b.hidden_at_ts
+            .cmp(&a.hidden_at_ts)
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    list
+}
+
+pub(crate) fn load_hidden_games_from_path(path: &Path) -> Vec<HiddenGameEntryDto> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(file) = serde_json::from_str::<HiddenGamesFile>(&content) {
+        return sanitize_hidden_games(file.games);
+    }
+    if let Ok(arr) = serde_json::from_str::<Vec<HiddenGameEntryDto>>(&content) {
+        return sanitize_hidden_games(arr);
+    }
+    Vec::new()
+}
+
+pub(crate) fn save_hidden_games_to_path(
+    path: &Path,
+    games: &[HiddenGameEntryDto],
+) -> std::io::Result<()> {
+    let sanitized = sanitize_hidden_games(games.to_vec());
+    let payload = HiddenGamesFile {
+        version: HIDDEN_GAMES_SCHEMA_VERSION,
+        games: sanitized,
+    };
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let content = serde_json::to_string_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+
+    match fs::write(&tmp_path, &content) {
+        Ok(()) => {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                fs::write(path, &content)?;
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(path, &content)
+        }
+    }
+}
+
+fn format_hidden_games_io_error(err: &std::io::Error) -> String {
+    let lang = crate::i18n::current_lang(None);
+    if lang.is_pt() {
+        format!("Falha ao salvar a lista de jogos ignorados: {}", err)
+    } else {
+        format!("Failed to save hidden games list: {}", err)
+    }
+}
+
+pub(crate) fn hide_game_in_path(
+    path: &Path,
+    app_id: u32,
+    name: Option<String>,
+    now_ts: u64,
+) -> Result<Vec<HiddenGameEntryDto>, String> {
+    if is_system_app_id(app_id) {
+        let lang = crate::i18n::current_lang(None);
+        return Err(if lang.is_pt() {
+            format!(
+                "Não é possível ocultar o AppID de sistema da Steam ({}).",
+                app_id
+            )
+        } else {
+            format!("Cannot hide internal Steam system AppID ({}).", app_id)
+        });
+    }
+
+    let mut games = load_hidden_games_from_path(path);
+    let clean_name = clean_hidden_game_name(app_id, name);
+
+    if let Some(existing) = games.iter_mut().find(|g| g.app_id == app_id) {
+        if let Some(valid) = clean_name {
+            existing.name = Some(valid);
+        }
+        if now_ts > existing.hidden_at_ts {
+            existing.hidden_at_ts = now_ts;
+        }
+    } else {
+        games.push(HiddenGameEntryDto {
+            app_id,
+            name: clean_name,
+            hidden_at_ts: now_ts,
+        });
+    }
+
+    let sanitized = sanitize_hidden_games(games);
+    save_hidden_games_to_path(path, &sanitized).map_err(|e| format_hidden_games_io_error(&e))?;
+    Ok(sanitized)
+}
+
+pub(crate) fn unhide_game_in_path(
+    path: &Path,
+    app_id: u32,
+) -> Result<Vec<HiddenGameEntryDto>, String> {
+    let mut games = load_hidden_games_from_path(path);
+    games.retain(|g| g.app_id != app_id);
+    let sanitized = sanitize_hidden_games(games);
+    save_hidden_games_to_path(path, &sanitized).map_err(|e| format_hidden_games_io_error(&e))?;
+    Ok(sanitized)
+}
+
+pub(crate) fn unhide_all_games_in_path(path: &Path) -> Result<Vec<HiddenGameEntryDto>, String> {
+    save_hidden_games_to_path(path, &[]).map_err(|e| format_hidden_games_io_error(&e))?;
+    Ok(Vec::new())
+}
+
 pub fn sort_catalog_items(catalog: &mut [GameCatalogItemDto]) {
     catalog.sort_by(|a, b| {
         let a_is_tool = a.origin == "tools";
@@ -609,40 +849,8 @@ fn discover_games_fast_impl(
     // 1. Managed tools apps (stplug-in, lua, AppList)
     let tool_apps = scan_local_tool_apps(steam_path);
 
-    // 2. Installed Steam games via appmanifest_*.acf (extracting name in same pass)
-    let libraries = get_steam_library_folders(steam_path);
-    let mut official_installed: HashSet<u32> = HashSet::new();
-    let mut acf_names: HashMap<u32, String> = HashMap::new();
-    for lib in &libraries {
-        let steamapps = lib.join("steamapps");
-        if let Ok(entries) = fs::read_dir(&steamapps) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str.starts_with("appmanifest_") && name_str.ends_with(".acf") {
-                    if let Some(id_str) = name_str
-                        .strip_prefix("appmanifest_")
-                        .and_then(|s| s.strip_suffix(".acf"))
-                    {
-                        if let Ok(app_id) = id_str.parse::<u32>() {
-                            if is_system_app_id(app_id) {
-                                continue;
-                            }
-                            official_installed.insert(app_id);
-                            if !acf_names.contains_key(&app_id) {
-                                if let Some(game_name) = read_game_name_from_manifest(&entry.path())
-                                {
-                                    if !is_placeholder_app_name(app_id, &game_name) {
-                                        acf_names.insert(app_id, game_name);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 2. Installed Steam games via appmanifest_*.acf across all Steam libraries
+    let installed_apps = scan_installed_steam_apps(steam_path);
 
     // 3. Shallow O(1) save hint scan (first directory level only — no recursive walk)
     let mut save_hint_apps: HashSet<u32> = HashSet::new();
@@ -722,7 +930,7 @@ fn discover_games_fast_impl(
             all_app_ids.insert(app_id);
         }
     }
-    for &app_id in &official_installed {
+    for &app_id in installed_apps.keys() {
         if !is_system_app_id(app_id) {
             all_app_ids.insert(app_id);
         }
@@ -746,8 +954,10 @@ fn discover_games_fast_impl(
     let mut catalog: Vec<GameCatalogItemDto> = Vec::with_capacity(all_app_ids.len());
     for app_id in all_app_ids {
         let media_entry = media_cache.get(&app_id);
-        let name = acf_names
+        let is_installed = installed_apps.contains_key(&app_id);
+        let name = installed_apps
             .get(&app_id)
+            .and_then(|n| n.as_ref())
             .cloned()
             .or_else(|| {
                 cache
@@ -766,7 +976,7 @@ fn discover_games_fast_impl(
 
         let (origin, origin_label) = if let Some(&tool_name) = tool_apps.get(&app_id) {
             ("tools".to_string(), tool_name.to_string())
-        } else if vault_apps.contains(&app_id) && !official_installed.contains(&app_id) {
+        } else if vault_apps.contains(&app_id) && !is_installed {
             (
                 "tools".to_string(),
                 if lang.is_pt() {
@@ -838,6 +1048,10 @@ fn discover_games_fast_impl(
             saves_loaded: false,
             has_save_hint: save_hint_apps.contains(&app_id),
             sources: vec!["local".to_string()],
+            is_installed,
+            original_save_exists: None,
+            original_save_path: None,
+            original_save_kind: None,
         });
     }
 
@@ -873,6 +1087,9 @@ fn enrich_game_item_impl(
             hero_url: None,
             saves_loaded: true,
             metadata_fallback: true,
+            original_save_exists: Some(false),
+            original_save_path: None,
+            original_save_kind: Some("unknown".to_string()),
         };
     }
 
@@ -1075,6 +1292,19 @@ fn enrich_game_item_impl(
         None
     };
 
+    let orig_loc = crate::save_location::resolve_original_save_location_with_env(
+        app_id,
+        if effective_account > 0 {
+            Some(effective_account)
+        } else {
+            None
+        },
+        steam_path,
+        vault_path,
+        &crate::save_location::OsFolderEnv::from_system(),
+        false,
+    );
+
     GameEnrichmentPatchDto {
         app_id,
         name: resolved_name,
@@ -1090,6 +1320,9 @@ fn enrich_game_item_impl(
         hero_url,
         saves_loaded: true,
         metadata_fallback,
+        original_save_exists: Some(orig_loc.exists),
+        original_save_path: orig_loc.path,
+        original_save_kind: Some(orig_loc.kind),
     }
 }
 
@@ -1150,6 +1383,9 @@ pub async fn enrich_game_item(
         hero_url: None,
         saves_loaded: true,
         metadata_fallback: true,
+        original_save_exists: Some(false),
+        original_save_path: None,
+        original_save_kind: Some("unknown".to_string()),
     })
 }
 
@@ -1163,6 +1399,57 @@ pub async fn resolve_steam_media_batch(
     })
     .await
     .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn get_hidden_games() -> Vec<HiddenGameEntryDto> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let lock = HIDDEN_GAMES_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = get_hidden_games_path();
+        load_hidden_games_from_path(&path)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn hide_game(
+    app_id: u32,
+    name: Option<String>,
+) -> Result<Vec<HiddenGameEntryDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lock = HIDDEN_GAMES_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = get_hidden_games_path();
+        hide_game_in_path(&path, app_id, name, current_unix_secs())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn unhide_game(app_id: u32) -> Result<Vec<HiddenGameEntryDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lock = HIDDEN_GAMES_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = get_hidden_games_path();
+        unhide_game_in_path(&path, app_id)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn unhide_all_games() -> Result<Vec<HiddenGameEntryDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let lock = HIDDEN_GAMES_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = get_hidden_games_path();
+        unhide_all_games_in_path(&path)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1221,6 +1508,10 @@ mod tests {
             saves_loaded: false,
             has_save_hint,
             sources: vec!["local".to_string()],
+            is_installed: true,
+            original_save_exists: None,
+            original_save_path: None,
+            original_save_kind: None,
         }
     }
 
@@ -1309,12 +1600,14 @@ mod tests {
         assert_eq!(managed.cloud_status, "loading");
         assert!(!managed.saves_loaded);
         assert!(managed.has_save_hint);
+        assert!(!managed.is_installed);
 
         let official = res.games.iter().find(|g| g.app_id == 292030).unwrap();
         assert_eq!(official.origin, "official");
         assert_eq!(official.name, "The Witcher 3");
         assert!(official.name_resolved);
         assert!(!official.saves_loaded);
+        assert!(official.is_installed);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1430,12 +1723,14 @@ mod tests {
             restored.origin_label
         );
         assert!(restored.has_save_hint);
+        assert!(!restored.is_installed);
 
         let official = res.games.iter().find(|g| g.app_id == 292030).unwrap();
         assert_eq!(
             official.origin, "official",
             "installed official Steam game with appmanifest_*.acf must remain official"
         );
+        assert!(official.is_installed);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1626,6 +1921,318 @@ mod tests {
             updated_names.get(&100001).map(String::as_str),
             Some("Game 100001 v2")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scan_installed_steam_apps_reads_primary_and_secondary_libraries_and_filters_system_ids()
+    {
+        let root = make_temp_test_dir("scan_installed_libs");
+        let steam_dir = root.join("steam");
+        let secondary_a = root.join("lib_secondary_a");
+        let secondary_b = root.join("lib_secondary_b");
+
+        fs::create_dir_all(steam_dir.join("steamapps")).unwrap();
+        fs::create_dir_all(steam_dir.join("config")).unwrap();
+        fs::create_dir_all(secondary_a.join("steamapps")).unwrap();
+        fs::create_dir_all(secondary_b.join("steamapps")).unwrap();
+
+        let escaped_a = secondary_a.to_string_lossy().replace('\\', "\\\\");
+        let escaped_b = secondary_b.to_string_lossy().replace('\\', "\\\\");
+
+        // Primary libraryfolders.vdf in steamapps/
+        fs::write(
+            steam_dir.join("steamapps").join("libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+                escaped_a
+            ),
+        )
+        .unwrap();
+
+        // Secondary libraryfolders.vdf in config/ (also includes duplicate of secondary_a to verify dedup)
+        fs::write(
+            steam_dir.join("config").join("libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"2\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+                escaped_a, escaped_b
+            ),
+        )
+        .unwrap();
+
+        // Primary library: valid named game + system AppID 7
+        fs::write(
+            steam_dir.join("steamapps").join("appmanifest_292030.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"292030\"\n\t\"name\"\t\"The Witcher 3\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            steam_dir.join("steamapps").join("appmanifest_7.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"7\"\n\t\"name\"\t\"Steam Client\"\n}\n",
+        )
+        .unwrap();
+
+        // Secondary A: valid named game + system AppID 241100
+        fs::write(
+            secondary_a.join("steamapps").join("appmanifest_1245620.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"1245620\"\n\t\"name\"\t\"ELDEN RING\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            secondary_a.join("steamapps").join("appmanifest_241100.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"241100\"\n\t\"name\"\t\"Steam Controller\"\n}\n",
+        )
+        .unwrap();
+
+        // Secondary B: valid installed .acf WITHOUT "name" field
+        fs::write(
+            secondary_b.join("steamapps").join("appmanifest_814380.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"814380\"\n\t\"StateFlags\"\t\"4\"\n}\n",
+        )
+        .unwrap();
+
+        let installed = scan_installed_steam_apps(&steam_dir);
+
+        assert_eq!(installed.len(), 3);
+        assert_eq!(
+            installed.get(&292030).and_then(|o| o.as_deref()),
+            Some("The Witcher 3")
+        );
+        assert_eq!(
+            installed.get(&1245620).and_then(|o| o.as_deref()),
+            Some("ELDEN RING")
+        );
+        assert_eq!(installed.get(&814380), Some(&None));
+        assert!(!installed.contains_key(&7));
+        assert!(!installed.contains_key(&241100));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_discover_games_fast_sets_is_installed_true_only_for_acf_installed_games() {
+        let root = make_temp_test_dir("discover_is_installed");
+        let steam_dir = root.join("steam");
+        let secondary_lib = root.join("steam_lib_d");
+        let vault_dir = root.join("vault");
+        let acct_id: u32 = 777888;
+
+        fs::create_dir_all(steam_dir.join("steamapps")).unwrap();
+        fs::create_dir_all(secondary_lib.join("steamapps")).unwrap();
+        fs::create_dir_all(steam_dir.join("config").join("stplug-in")).unwrap();
+
+        let escaped_lib = secondary_lib.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            steam_dir.join("steamapps").join("libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+                escaped_lib
+            ),
+        )
+        .unwrap();
+
+        // (a) Tools installed (stplug-in/1245620.lua + appmanifest_1245620.acf in secondary library)
+        fs::write(
+            steam_dir.join("config").join("stplug-in").join("1245620.lua"),
+            "-- elden ring",
+        )
+        .unwrap();
+        fs::write(
+            secondary_lib
+                .join("steamapps")
+                .join("appmanifest_1245620.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"1245620\"\n\t\"name\"\t\"ELDEN RING\"\n}\n",
+        )
+        .unwrap();
+
+        // (b) Tools NOT installed (stplug-in/1091500.lua without .acf)
+        fs::write(
+            steam_dir.join("config").join("stplug-in").join("1091500.lua"),
+            "-- cyberpunk",
+        )
+        .unwrap();
+
+        // (c) Official installed (appmanifest_292030.acf in primary library)
+        fs::write(
+            steam_dir.join("steamapps").join("appmanifest_292030.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"292030\"\n\t\"name\"\t\"The Witcher 3\"\n}\n",
+        )
+        .unwrap();
+
+        // (d) Historical game only in userdata/remote without .acf (570)
+        let remote_570 = steam_dir
+            .join("userdata")
+            .join(acct_id.to_string())
+            .join("570")
+            .join("remote");
+        fs::create_dir_all(&remote_570).unwrap();
+        fs::write(remote_570.join("cfg.dat"), b"dota").unwrap();
+
+        // (e) Game only in Vault without .acf (413150)
+        let vault_413150 = vault_dir
+            .join(acct_id.to_string())
+            .join("413150")
+            .join("files");
+        fs::create_dir_all(&vault_413150).unwrap();
+        fs::write(vault_413150.join("farm.sav"), b"stardew").unwrap();
+
+        let res = discover_games_fast_impl(&steam_dir, &vault_dir, Some(acct_id));
+
+        let by_id = |id: u32| {
+            res.games
+                .iter()
+                .find(|g| g.app_id == id)
+                .unwrap_or_else(|| panic!("expected app_id {} in catalog", id))
+        };
+
+        assert!(by_id(1245620).is_installed);
+        assert_eq!(by_id(1245620).origin, "tools");
+        assert!(by_id(292030).is_installed);
+        assert_eq!(by_id(292030).origin, "official");
+        assert!(!by_id(1091500).is_installed);
+        assert!(!by_id(570).is_installed);
+        assert!(!by_id(413150).is_installed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_hidden_games_hide_unhide_and_unhide_all_persist_atomically() {
+        let root = make_temp_test_dir("hidden_persist");
+        let hidden_path = root.join("hidden_games.json");
+        let tmp_path = root.join("hidden_games.json.tmp");
+
+        // 1. Hide with placeholder name -> stored with name: None
+        let after_first =
+            hide_game_in_path(&hidden_path, 1245620, Some("AppID 1245620".to_string()), 1000)
+                .unwrap();
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].app_id, 1245620);
+        assert_eq!(after_first[0].name, None);
+        assert!(!tmp_path.exists(), "no residual .tmp file must remain");
+
+        // 2. Idempotent hide with real name -> updates name without duplicating entry
+        let after_update =
+            hide_game_in_path(&hidden_path, 1245620, Some("ELDEN RING".to_string()), 1050).unwrap();
+        assert_eq!(after_update.len(), 1);
+        assert_eq!(after_update[0].name.as_deref(), Some("ELDEN RING"));
+
+        // 3. Idempotent hide with None -> preserves existing valid name
+        let after_keep = hide_game_in_path(&hidden_path, 1245620, None, 1060).unwrap();
+        assert_eq!(after_keep.len(), 1);
+        assert_eq!(after_keep[0].name.as_deref(), Some("ELDEN RING"));
+
+        // 4. Hide second game & reload from disk
+        let _ = hide_game_in_path(&hidden_path, 292030, Some("The Witcher 3".to_string()), 2000)
+            .unwrap();
+        let reloaded = load_hidden_games_from_path(&hidden_path);
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].app_id, 292030);
+        assert_eq!(reloaded[1].app_id, 1245620);
+        assert!(!tmp_path.exists());
+
+        // 5. Unhide individual
+        let after_unhide = unhide_game_in_path(&hidden_path, 1245620).unwrap();
+        assert_eq!(after_unhide.len(), 1);
+        assert_eq!(after_unhide[0].app_id, 292030);
+        assert_eq!(load_hidden_games_from_path(&hidden_path).len(), 1);
+        assert!(!tmp_path.exists());
+
+        // 6. Unhide all
+        let after_all = unhide_all_games_in_path(&hidden_path).unwrap();
+        assert!(after_all.is_empty());
+        assert!(load_hidden_games_from_path(&hidden_path).is_empty());
+        assert!(!tmp_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_hidden_games_rejects_system_app_ids_and_recovers_from_corrupted_json() {
+        let root = make_temp_test_dir("hidden_sys_corrupt");
+        let hidden_path = root.join("hidden_games.json");
+
+        // Missing file recovers safely to empty list
+        assert!(load_hidden_games_from_path(&hidden_path).is_empty());
+
+        // System AppIDs must be rejected
+        for sys_id in [0u32, 7, 760, 241100, 241300] {
+            let res = hide_game_in_path(&hidden_path, sys_id, Some("System".to_string()), 1000);
+            assert!(
+                res.is_err(),
+                "system AppID {} must be rejected by hide_game_in_path",
+                sys_id
+            );
+        }
+
+        // Corrupted JSON recovers safely to empty list
+        fs::write(&hidden_path, "{ not valid json !!!").unwrap();
+        assert!(load_hidden_games_from_path(&hidden_path).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_hidden_games_persistence_never_touches_chronokeep_ini() {
+        let root = make_temp_test_dir("hidden_ini_isolation");
+        let ini_path = root.join("chronokeep.ini");
+        let hidden_path = root.join("hidden_games.json");
+        let original_ini = b"[general]\nlanguage = pt-BR\n[sync]\nenabled = true\n";
+
+        fs::write(&ini_path, original_ini).unwrap();
+
+        let _ = hide_game_in_path(&hidden_path, 1245620, Some("ELDEN RING".to_string()), 1000)
+            .unwrap();
+        let _ = hide_game_in_path(&hidden_path, 292030, Some("The Witcher 3".to_string()), 2000)
+            .unwrap();
+        let _ = unhide_game_in_path(&hidden_path, 1245620).unwrap();
+        let _ = unhide_all_games_in_path(&hidden_path).unwrap();
+
+        let current_ini = fs::read(&ini_path).unwrap();
+        assert_eq!(
+            current_ini.as_slice(),
+            original_ini,
+            "chronokeep.ini must remain byte-for-byte untouched"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-11 (AC-05, AC-06, AC-09): enrich_game_item_impl populates original_save_exists / path / kind
+    #[test]
+    fn test_enrich_game_item_populates_original_save_location() {
+        let root = make_temp_test_dir("enrich_orig_save");
+        let steam_dir = root.join("steam");
+        let vault_dir = root.join("vault");
+        let acct = 123456u32;
+
+        // Game with existing userdata/remote folder
+        let remote_existing = steam_dir
+            .join("userdata")
+            .join(acct.to_string())
+            .join("550001")
+            .join("remote");
+        fs::create_dir_all(&remote_existing).unwrap();
+        fs::write(remote_existing.join("slot.sav"), b"save_data").unwrap();
+
+        let patch_existing =
+            enrich_game_item_impl(550001, acct, false, false, &steam_dir, &vault_dir);
+        assert_eq!(patch_existing.original_save_exists, Some(true));
+        assert_eq!(
+            patch_existing.original_save_path.as_deref(),
+            Some(remote_existing.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            patch_existing.original_save_kind.as_deref(),
+            Some("steam_userdata")
+        );
+
+        // Game without original save folder on disk
+        let patch_missing =
+            enrich_game_item_impl(550002, acct, false, false, &steam_dir, &vault_dir);
+        assert_eq!(patch_missing.original_save_exists, Some(false));
+        assert_eq!(patch_missing.original_save_path, None);
 
         let _ = fs::remove_dir_all(&root);
     }
