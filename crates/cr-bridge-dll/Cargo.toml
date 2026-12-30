@@ -1,6 +1,6 @@
 [package]
 name = "cr-bridge-dll"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 
 [lib]
@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 cr-proto = { path = "../cr-proto" }
 cr-common = { path = "../cr-common" }
+
 
 
 
