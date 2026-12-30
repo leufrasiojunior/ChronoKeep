@@ -610,49 +610,7 @@
             <div class="card-right">
               <label class="toggle-switch">
                 <input type="checkbox" id="check-notifications" checked>
-                <span class="toggle-slider"></span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Guardian Mode (Auto-Heal & System Tray) -->
-          <div class="settings-card">
-            <div class="card-left">
-              <div class="card-icon-box teal">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                </svg>
-              </div>
-              <div class="card-text">
-                <div class="card-name" data-i18n="settings.guardian_title">Modo Guardião (Auto-Cura e Bandeja)</div>
-                <div class="card-desc" data-i18n="settings.guardian_desc">Minimiza para a bandeja ao fechar e restaura automaticamente a DLL e o opensteamtool.toml caso apps externos (ex: LuaTools) os sobrescrevam</div>
-              </div>
-            </div>
-            <div class="card-right">
-              <label class="toggle-switch">
-                <input type="checkbox" id="check-guardian" checked>
-                <span class="toggle-slider"></span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Windows Autostart -->
-          <div class="settings-card">
-            <div class="card-left">
-              <div class="card-icon-box purple">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                </svg>
-              </div>
-              <div class="card-text">
-                <div class="card-name" data-i18n="settings.autostart_title">Iniciar com o Windows (Minimizado)</div>
-                <div class="card-desc" data-i18n="settings.autostart_desc">Inicia o Guardião silenciosamente na bandeja do sistema junto com o Windows</div>
-              </div>
-            </div>
-            <div class="card-right">
-              <label class="toggle-switch">
-                <input type="checkbox" id="check-autostart">
-                <span class="toggle-slider"></span>
+                <span class="slider"></span>
               </label>
             </div>
           </div>
@@ -712,6 +670,116 @@
               <span data-i18n="common.save_settings">Salvar Configurações</span>
             </button>
             <span class="action-feedback" id="config-feedback"></span>
+          </div>
+        </div>
+
+        <!-- Settings Group: Comportamento e Inicialização -->
+        <div class="settings-group" id="settings-behavior-group" style="margin-top: 24px;">
+          <h2 class="group-title" data-i18n="settings.behavior_group">Comportamento e Inicialização</h2>
+
+          <!-- Card 1 (Compound): Minimize / Close to System Tray + Close Notification -->
+          <div class="settings-card-compound">
+            <div class="settings-card-compound-main" id="card-minimize-to-tray">
+              <div class="card-left">
+                <div class="card-icon-box blue">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                    <line x1="8" y1="21" x2="16" y2="21"></line>
+                    <line x1="12" y1="17" x2="12" y2="21"></line>
+                    <polyline points="9 10 12 13 15 10"></polyline>
+                  </svg>
+                </div>
+                <div class="card-text">
+                  <div class="card-name" data-i18n="settings.minimize_to_tray_title">Minimizar / Fechar para a bandeja do sistema</div>
+                  <div class="card-desc" data-i18n="settings.minimize_to_tray_desc">Ao clicar em Minimizar (_) ou Fechar (X), oculta o ChronoKeep na bandeja do sistema em vez de minimizar na barra de tarefas ou encerrar o aplicativo</div>
+                </div>
+              </div>
+              <div class="card-right">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="check-minimize-to-tray" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-subrow" id="row-notify-close-to-tray">
+              <div class="card-left">
+                <div class="card-text">
+                  <div class="card-name" data-i18n="settings.notify_close_to_tray_title">Notificação ao fechar para a bandeja</div>
+                  <div class="card-desc" data-i18n="settings.notify_close_to_tray_desc">Exibir um aviso único do Windows na primeira vez que você clicar em Fechar (X) informando que o ChronoKeep continua rodando na bandeja (pode ser reativado a qualquer momento)</div>
+                </div>
+              </div>
+              <div class="card-right">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="check-notify-close-to-tray" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: Open ChronoKeep when Steam starts -->
+          <div class="settings-card" id="card-launch-with-steam">
+            <div class="card-left">
+              <div class="card-icon-box cyan">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10"></circle>
+                  <polygon points="10 8 16 12 10 16 10 8"></polygon>
+                </svg>
+              </div>
+              <div class="card-text">
+                <div class="card-name" data-i18n="settings.launch_with_steam_title">Abrir ChronoKeep ao iniciar a Steam</div>
+                <div class="card-desc" data-i18n="settings.launch_with_steam_desc">Inicia o ChronoKeep silenciosamente na bandeja do sistema ao abrir a Steam, sem roubar foco nem duplicar instâncias (fechar a Steam não fecha o aplicativo)</div>
+              </div>
+            </div>
+            <div class="card-right">
+              <label class="toggle-switch">
+                <input type="checkbox" id="check-launch-gui-with-steam" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Card 3: Start with Windows -->
+          <div class="settings-card" id="card-autostart">
+            <div class="card-left">
+              <div class="card-icon-box purple">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                </svg>
+              </div>
+              <div class="card-text">
+                <div class="card-name" data-i18n="settings.autostart_title">Iniciar com o Windows</div>
+                <div class="card-desc" data-i18n="settings.autostart_desc">Inicia o ChronoKeep silenciosamente minimizado na bandeja do sistema ao ligar o Windows (sincronizado com Aplicativos de Inicialização do Windows)</div>
+              </div>
+            </div>
+            <div class="card-right">
+              <label class="toggle-switch">
+                <input type="checkbox" id="check-autostart">
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Card 4: Guardian Mode (Steam Cloud Auto-Heal) -->
+          <div class="settings-card" id="card-guardian">
+            <div class="card-left">
+              <div class="card-icon-box teal">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+              </div>
+              <div class="card-text">
+                <div class="card-name" data-i18n="settings.guardian_title">Modo Guardião (Auto-Cura Steam Cloud)</div>
+                <div class="card-desc" data-i18n="settings.guardian_desc">Monitora e restaura automaticamente a DLL oficial e o opensteamtool.toml caso apps externos (ex: LuaTools) os sobrescrevam. Independente da bandeja do sistema.</div>
+              </div>
+            </div>
+            <div class="card-right">
+              <label class="toggle-switch">
+                <input type="checkbox" id="check-guardian" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -914,23 +982,27 @@
         </div>
 
         <div class="sub-header-desc" data-i18n="saves.subtitle">
-          Varre os diretórios locais do Steam userdata e do Cofre para catalogar saves existentes que ainda não foram sincronizados com o Google Drive.
+          Varre pastas locais da Steam (userdata), Cofre Local e diretórios AutoCloud para identificar saves de jogos não instalados e saves legados pendentes de migração para o Google Drive.
         </div>
 
-        <!-- Barra de Abas: Tools (Padrão), Steam Oficial, Todos -->
+        <!-- Barra de Abas: Todos (Padrão), Não Instalados, Tools, Steam Oficial -->
         <div class="saves-tabs-bar">
           <div class="saves-tab-buttons">
-            <button class="saves-tab-btn active" id="tab-btn-tools" data-tab="tools">
+            <button class="saves-tab-btn active" id="tab-btn-all" data-tab="all">
+              <span data-i18n="saves.tab_all">📂 Todos</span>
+              <span class="tab-badge" id="count-all">0</span>
+            </button>
+            <button class="saves-tab-btn" id="tab-btn-uninstalled" data-tab="uninstalled">
+              <span data-i18n="saves.tab_uninstalled">📦 Não Instalados</span>
+              <span class="tab-badge" id="count-uninstalled">0</span>
+            </button>
+            <button class="saves-tab-btn" id="tab-btn-tools" data-tab="tools">
               <span data-i18n="saves.tab_tools">🎮 Tools</span>
               <span class="tab-badge" id="count-tools">0</span>
             </button>
             <button class="saves-tab-btn" id="tab-btn-official" data-tab="official">
               <span data-i18n="saves.tab_official">🛡️ Steam Oficial</span>
               <span class="tab-badge" id="count-official">0</span>
-            </button>
-            <button class="saves-tab-btn" id="tab-btn-all" data-tab="all">
-              <span data-i18n="saves.tab_all">📂 Todos</span>
-              <span class="tab-badge" id="count-all">0</span>
             </button>
           </div>
 
@@ -949,6 +1021,10 @@
             <strong data-i18n="saves.legend_title">Entenda as origens dos jogos e o papel do ChronoKeep:</strong>
           </div>
           <div class="legend-grid">
+            <div class="legend-item">
+              <span class="badge badge-orphan-uninstalled" data-i18n="saves.legend_badge_uninstalled">Não Instalado</span>
+              <span class="legend-desc" data-i18n-html="saves.legend_uninstalled_html"><strong>Jogo não instalado no PC:</strong> Saves locais residuais (pasta Steam, AutoCloud ou Cofre Local) de títulos que não estão instalados em nenhuma biblioteca Steam. Diferem de saves <em>Pendentes de migração</em> de jogos ainda instalados.</span>
+            </div>
             <div class="legend-item">
               <span class="badge badge-tools" data-i18n="saves.legend_badge_tools">Tools</span>
               <span class="legend-desc" data-i18n-html="saves.legend_tools_html"><strong>SteamTools / GreenLuma:</strong> A nuvem da Valve não suporta esses títulos. O ChronoKeep é a <em>nuvem principal</em> e sincroniza seus saves com o Google Drive e Cofre local.</span>
@@ -991,7 +1067,7 @@
                 <th style="width: 110px;" data-i18n="saves.col_size">Tamanho</th>
                 <th style="width: 150px;" data-i18n="saves.col_local">No Cofre / Local</th>
                 <th style="width: 130px;" data-i18n="saves.col_cloud">Na Nuvem</th>
-                <th style="width: 120px; text-align: center;" data-i18n="saves.col_actions">Ações</th>
+                <th style="width: 165px; text-align: center;" data-i18n="saves.col_actions">Ações</th>
               </tr>
             </thead>
             <tbody id="tbody-saves">
@@ -1036,59 +1112,85 @@
 
         <!-- Filter & Search Toolbar -->
         <div class="games-toolbar">
-          <div class="games-filters-group">
-            <button class="filter-chip active" data-filter="tools">
-              <span data-i18n="games.filter_tools">Tools (stplug-in / AppList)</span>
-              <span class="chip-count" id="games-count-tools">0</span>
-            </button>
-            <button class="filter-chip" data-filter="official">
-              <span data-i18n="games.filter_official">Oficiais</span>
-              <span class="chip-count" id="games-count-official">0</span>
-            </button>
-            <button class="filter-chip" data-filter="cloud">
-              <span data-i18n="games.filter_cloud">Na Nuvem</span>
-              <span class="chip-count" id="games-count-cloud">0</span>
-            </button>
-            <button class="filter-chip" data-filter="all">
-              <span data-i18n="games.filter_all">Todos</span>
-              <span class="chip-count" id="games-count-all">0</span>
-            </button>
+          <div class="games-toolbar-primary">
+            <div class="games-filters-group">
+              <button class="filter-chip active" data-filter="tools">
+                <span data-i18n="games.filter_tools">Tools (stplug-in / AppList)</span>
+                <span class="chip-count" id="games-count-tools">0</span>
+              </button>
+              <button class="filter-chip" data-filter="official">
+                <span data-i18n="games.filter_official">Oficiais</span>
+                <span class="chip-count" id="games-count-official">0</span>
+              </button>
+              <button class="filter-chip" data-filter="cloud">
+                <span data-i18n="games.filter_cloud">Na Nuvem</span>
+                <span class="chip-count" id="games-count-cloud">0</span>
+              </button>
+              <button class="filter-chip" data-filter="all">
+                <span data-i18n="games.filter_all">Todos</span>
+                <span class="chip-count" id="games-count-all">0</span>
+              </button>
+            </div>
+
+            <div class="games-toolbar-primary-right">
+              <div class="games-search-box games-search-wrap">
+                <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="text" id="games-search-input" class="text-input games-search-input" placeholder="Buscar por título ou AppID..." data-i18n-placeholder="games.search_placeholder" />
+                <button id="btn-clear-games-search" class="search-clear-btn" style="display: none;" title="Limpar busca">&times;</button>
+              </div>
+
+              <!-- View Mode Switcher (Grid vs List) -->
+              <div class="games-view-switcher games-view-toggle">
+                <button class="view-switch-btn active" id="btn-view-grid" data-i18n-title="games.view_grid" title="Visualização em grade" aria-label="Visualização em grade">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="14" width="7" height="7"></rect>
+                    <rect x="3" y="14" width="7" height="7"></rect>
+                  </svg>
+                </button>
+                <button class="view-switch-btn" id="btn-view-list" data-i18n-title="games.view_list" title="Visualização em lista" aria-label="Visualização em lista">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="8" y1="6" x2="21" y2="6"></line>
+                    <line x1="8" y1="12" x2="21" y2="12"></line>
+                    <line x1="8" y1="18" x2="21" y2="18"></line>
+                    <line x1="3" y1="6" x2="3.01" y2="6"></line>
+                    <line x1="3" y1="12" x2="3.01" y2="12"></line>
+                    <line x1="3" y1="18" x2="3.01" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div class="games-cloud-account-filter-wrap" id="games-cloud-account-filter-wrap" style="display: none;">
-            <label class="games-cloud-account-label" for="games-cloud-account-select" data-i18n="games.cloud_account_filter_label">Conta:</label>
-            <select id="games-cloud-account-select" class="select-input games-cloud-account-select" aria-label="Filtrar conta Steam da nuvem"></select>
-          </div>
+          <div class="games-toolbar-secondary">
+            <div class="games-visibility-controls">
+              <div class="games-show-all-toggle" id="games-show-all-wrap" data-i18n-title="games.toggle_show_all_title" title="Incluir jogos não instalados (histórico da conta e saves residuais) nas abas locais. A aba Na Nuvem sempre exibe todos os backups na nuvem.">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="check-games-show-all">
+                  <span class="slider"></span>
+                </label>
+                <label class="games-toggle-label" for="check-games-show-all" data-i18n="games.toggle_show_all">Mostrar todos os jogos</label>
+              </div>
 
-          <div class="games-search-box">
-            <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="11" cy="11" r="8"></circle>
-              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-            </svg>
-            <input type="text" id="games-search-input" class="text-input games-search-input" placeholder="Buscar por título ou AppID..." data-i18n-placeholder="games.search_placeholder" />
-            <button id="btn-clear-games-search" class="search-clear-btn" style="display: none;" title="Limpar busca">&times;</button>
-          </div>
+              <button type="button" class="btn-hidden-games-pill" id="btn-manage-hidden-games" data-i18n-title="games.btn_hidden_games_title" title="Visualizar e restaurar jogos ocultos da lista de Jogos">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+                <span data-i18n="games.btn_hidden_games">Ignorados</span>
+                <span class="chip-count hidden-count-badge" id="games-hidden-count-badge" style="display: none;">0</span>
+              </button>
+            </div>
 
-          <!-- View Mode Switcher (Grid vs List) -->
-          <div class="games-view-switcher">
-            <button class="view-switch-btn active" id="btn-view-grid" data-i18n-title="games.view_grid" title="Visualização em grade" aria-label="Visualização em grade">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="3" width="7" height="7"></rect>
-                <rect x="14" y="3" width="7" height="7"></rect>
-                <rect x="14" y="14" width="7" height="7"></rect>
-                <rect x="3" y="14" width="7" height="7"></rect>
-              </svg>
-            </button>
-            <button class="view-switch-btn" id="btn-view-list" data-i18n-title="games.view_list" title="Visualização em lista" aria-label="Visualização em lista">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="8" y1="6" x2="21" y2="6"></line>
-                <line x1="8" y1="12" x2="21" y2="12"></line>
-                <line x1="8" y1="18" x2="21" y2="18"></line>
-                <line x1="3" y1="6" x2="3.01" y2="6"></line>
-                <line x1="3" y1="12" x2="3.01" y2="12"></line>
-                <line x1="3" y1="18" x2="3.01" y2="18"></line>
-              </svg>
-            </button>
+            <div class="games-cloud-account-filter-wrap" id="games-cloud-account-filter-wrap" style="display: none;">
+              <label class="games-cloud-account-label" for="games-cloud-account-select" data-i18n="games.cloud_account_filter_label">Conta:</label>
+              <select id="games-cloud-account-select" class="select-input games-cloud-account-select" aria-label="Filtrar conta Steam da nuvem"></select>
+            </div>
           </div>
         </div>
 
@@ -1108,6 +1210,7 @@
             <div class="empty-icon">🎮</div>
             <h3 data-i18n="games.empty_title">Nenhum jogo encontrado</h3>
             <p id="games-empty-desc" data-i18n="games.empty_desc">Nenhum jogo corresponde ao filtro ou busca selecionada.</p>
+            <div id="games-empty-actions" class="games-empty-actions" style="display: none;"></div>
           </div>
 
           <!-- Responsive Grid View -->
@@ -1173,10 +1276,15 @@
               <span class="terminal-stat" id="terminal-lines-count">0 linhas</span>
             </div>
             <div class="terminal-header-right">
+              <div class="terminal-selection-actions" id="log-selection-actions">
+                <span class="terminal-selection-hint" id="log-selection-hint" data-i18n="logs.selection_hint">Clique para selecionar linhas • Ctrl/Shift+clique para várias • Arraste para texto</span>
+                <button type="button" class="btn-terminal-action btn-terminal-copy" id="btn-copy-selected-log" disabled data-i18n="logs.btn_copy_selected">Copiar selecionadas</button>
+                <button type="button" class="btn-terminal-action btn-terminal-clear" id="btn-clear-log-selection" style="display: none;" data-i18n="logs.btn_clear_selection">Limpar seleção</button>
+              </div>
               <span class="terminal-timestamp" id="terminal-last-updated">-</span>
             </div>
           </div>
-          <pre id="log-output" class="terminal-body" data-i18n="logs.loading">Carregando logs...</pre>
+          <pre id="log-output" class="terminal-body" tabindex="0" aria-multiselectable="true" data-i18n="logs.loading">Carregando logs...</pre>
         </div>
       </section>
 
@@ -1613,6 +1721,23 @@
 
         <!-- Actions / Navigation Links Bar -->
         <div class="detail-actions-row">
+          <button type="button" class="btn btn-secondary" id="btn-detail-open-original-save" data-i18n-title="games.btn_open_original_save_title" title="Abrir a pasta original onde este jogo grava saves neste PC (antes do Cofre Local)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+              <circle cx="12" cy="13" r="2.5"></circle>
+            </svg>
+            <span data-i18n="games.btn_open_original_save">Pasta original do save</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary" id="btn-detail-open-vault" data-i18n-title="games.btn_open_vault_title" title="Abrir a cópia gerenciada no Cofre Local do ChronoKeep">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+              <path d="M3 10h18"></path>
+              <path d="M9 15h6"></path>
+            </svg>
+            <span data-i18n="games.btn_open_vault">Abrir Cofre Local</span>
+          </button>
+
           <button class="btn btn-secondary" id="btn-detail-open-steam">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
               <path d="M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.005.105.005.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 12-5.373 12-12s-5.373-12-12-12zM8.54 18.067c-.266.907-1.099 1.567-2.086 1.567-1.206 0-2.184-.979-2.184-2.184 0-.356.087-.691.239-.988l3.606 1.491c.14.041.282.079.425.114zm7.4-6.848c-1.261 0-2.284-1.023-2.284-2.284 0-1.261 1.023-2.284 2.284-2.284 1.261 0 2.284 1.023 2.284 2.284 0 1.261-1.023 2.284-2.284 2.284zm-7.398 6.095c-.804 0-1.455-.651-1.455-1.455 0-.804.651-1.455 1.455-1.455.19 0 .368.037.534.103l-1.029 1.492c-.035.051-.06.108-.073.169l.568.235v-.544zm7.398-7.551c-.804 0-1.455-.651-1.455-1.455 0-.804.651-1.455 1.455-1.455.804 0 1.455.651 1.455 1.455 0 .804-.651 1.455-1.455 1.455z"/>
@@ -1627,6 +1752,15 @@
               <line x1="10" y1="14" x2="21" y2="3"></line>
             </svg>
             <span>SteamDB</span>
+          </button>
+
+          <button type="button" class="btn btn-secondary btn-detail-hide-game" id="btn-detail-hide-game" data-i18n-title="games.btn_hide_game_title" title="Ocultar este jogo da lista de Jogos (saves e sincronização automática continuam intactos)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+              <line x1="1" y1="1" x2="23" y2="23"></line>
+            </svg>
+            <span data-i18n="games.btn_hide_game">Ocultar da lista</span>
           </button>
         </div>
       </div>
@@ -1865,6 +1999,37 @@
       </div>
     </div>
   </div>
+
+  <!-- MODAL: JOGOS IGNORADOS -->
+  <div id="modal-hidden-games" class="fluent-dialog-overlay" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="modal-hidden-games-title">
+    <div class="fluent-dialog hidden-games-dialog">
+      <div class="dialog-header">
+        <div>
+          <h2 id="modal-hidden-games-title" class="dialog-title" data-i18n="games.hidden_modal_title">Jogos Ignorados</h2>
+          <p class="dialog-subtitle" data-i18n="games.hidden_modal_subtitle">Jogos ocultados da listagem da tela Jogos</p>
+        </div>
+        <button type="button" class="dialog-close-btn" id="btn-close-hidden-games-modal" data-i18n-title="common.close" title="Fechar">&times;</button>
+      </div>
+
+      <div class="dialog-body">
+        <div class="dialog-callout info" data-i18n="games.hidden_modal_notice">Ocultar um jogo apenas remove-o da lista da tela Jogos. Seus saves locais, backups no Google Drive e a sincronização automática em segundo plano continuam funcionando normalmente.</div>
+        <div id="hidden-games-empty" class="hidden-games-empty" data-i18n="games.hidden_modal_empty">Nenhum jogo ignorado. Use a opção de ocultar em qualquer card, linha da lista ou modal de detalhes para manter seu catálogo limpo.</div>
+        <div id="hidden-games-list" class="hidden-games-list" style="display: none;"></div>
+      </div>
+
+      <div class="dialog-footer footer-actions-split">
+        <div class="dialog-footer-left">
+          <button type="button" class="btn btn-secondary" id="btn-restore-all-hidden-games" style="display: none;" data-i18n="games.btn_restore_all">Restaurar todos</button>
+        </div>
+        <div class="dialog-footer-right">
+          <button type="button" class="btn btn-secondary" id="btn-close-hidden-games-footer" data-i18n="common.close">Fechar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONTEXT MENU: AÇÕES DO JOGO (BOTÃO DIREITO) -->
+  <div id="game-context-menu" class="fluent-context-menu" role="menu" aria-hidden="true" style="display: none;"></div>
 
   <script src="i18n.js"></script>
   <script src="games-catalog-store.js"></script>

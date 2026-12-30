@@ -457,22 +457,53 @@ pub fn unlock_file_readonly(path: &Path) {
     }
 }
 
-pub fn load_guardian_enabled(steam_dir: Option<&Path>) -> bool {
+pub fn load_bool_key_from_ini(ini_path: &Path, key: &str) -> Option<bool> {
+    let content = fs::read_to_string(ini_path).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.trim();
+                if val.eq_ignore_ascii_case("true") || val == "1" {
+                    return Some(true);
+                }
+                if val.eq_ignore_ascii_case("false") || val == "0" {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_string_key_from_ini(ini_path: &Path, key: &str) -> Option<String> {
+    let content = fs::read_to_string(ini_path).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_bool_with_fallback(steam_dir: Option<&Path>, keys: &[&str], default: bool) -> bool {
     let check_dir = |dir: &Path| -> Option<bool> {
         let ini_path = dir.join("chronokeep.ini");
-        if let Ok(content) = fs::read_to_string(&ini_path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let k = k.trim().to_ascii_lowercase();
-                    if k == "guardian" || k == "minimize_to_tray" {
-                        let val = v.trim();
-                        return Some(val.eq_ignore_ascii_case("true") || val == "1");
-                    }
-                }
+        for key in keys {
+            if let Some(val) = load_bool_key_from_ini(&ini_path, key) {
+                return Some(val);
             }
         }
         None
@@ -490,7 +521,106 @@ pub fn load_guardian_enabled(steam_dir: Option<&Path>) -> bool {
             }
         }
     }
-    true
+    default
+}
+
+pub fn load_guardian_enabled(steam_dir: Option<&Path>) -> bool {
+    load_bool_with_fallback(steam_dir, &["guardian"], true)
+}
+
+pub fn load_minimize_to_tray_enabled(steam_dir: Option<&Path>) -> bool {
+    load_bool_with_fallback(steam_dir, &["minimize_to_tray"], true)
+}
+
+pub fn load_notify_close_to_tray_enabled(steam_dir: Option<&Path>) -> bool {
+    load_bool_with_fallback(steam_dir, &["notify_close_to_tray"], true)
+}
+
+pub fn load_launch_gui_with_steam(steam_dir: Option<&Path>) -> bool {
+    load_bool_with_fallback(steam_dir, &["launch_gui_with_steam"], true)
+}
+
+pub fn load_gui_exe_path(steam_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = steam_dir {
+        if let Some(val) = load_string_key_from_ini(&dir.join("chronokeep.ini"), "gui_exe_path") {
+            return Some(PathBuf::from(val));
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            if let Some(val) =
+                load_string_key_from_ini(&parent.join("chronokeep.ini"), "gui_exe_path")
+            {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
+pub fn save_bool_key_to_ini(ini_path: &Path, key: &str, value: bool) -> Result<(), std::io::Error> {
+    if let Some(parent) = ini_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let content = fs::read_to_string(ini_path).unwrap_or_default();
+    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut found = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                *line = format!("{}={}", key, value);
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        lines.push(format!("{}={}", key, value));
+    }
+    let updated = lines.join("\r\n") + "\r\n";
+    fs::write(ini_path, updated)
+}
+
+pub fn save_gui_exe_path(steam_dir: &Path, exe_path: &Path) -> Result<bool, std::io::Error> {
+    let exe_str = exe_path.to_string_lossy().trim().to_string();
+    if exe_str.is_empty() {
+        return Ok(false);
+    }
+
+    let ini_path = steam_dir.join("chronokeep.ini");
+    if let Some(existing) = load_string_key_from_ini(&ini_path, "gui_exe_path") {
+        if existing == exe_str {
+            return Ok(false);
+        }
+    }
+
+    let content = fs::read_to_string(&ini_path).unwrap_or_default();
+    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut found = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("gui_exe_path") {
+                *line = format!("gui_exe_path={}", exe_str);
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        lines.push(format!("gui_exe_path={}", exe_str));
+    }
+
+    let updated = lines.join("\r\n") + "\r\n";
+    fs::write(&ini_path, updated)?;
+    Ok(true)
 }
 
 pub fn load_autostart_enabled(steam_dir: Option<&Path>) -> bool {
@@ -815,6 +945,144 @@ mod tests {
         let disabled = fs::read_to_string(&toml_path).unwrap();
         assert!(disabled.contains("enabled = false"));
         assert!(!disabled.contains("library = \"chronokeep.dll\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ck_test_cfg_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_guardian_and_minimize_to_tray_are_decoupled_and_retrocompatible() {
+        let dir = make_temp_dir("s1_decoupled");
+        let ini_path = dir.join("chronokeep.ini");
+
+        // Legacy INI with only guardian=false -> guardian=false, new keys default to true
+        fs::write(&ini_path, "# Legacy config\r\nguardian=false\r\n").unwrap();
+        assert!(!load_guardian_enabled(Some(&dir)));
+        assert!(load_minimize_to_tray_enabled(Some(&dir)));
+        assert!(load_notify_close_to_tray_enabled(Some(&dir)));
+        assert!(load_launch_gui_with_steam(Some(&dir)));
+
+        // guardian=true and minimize_to_tray=false -> strictly independent
+        fs::write(&ini_path, "guardian=true\r\nminimize_to_tray=false\r\n").unwrap();
+        assert!(load_guardian_enabled(Some(&dir)));
+        assert!(!load_minimize_to_tray_enabled(Some(&dir)));
+
+        // guardian=false and minimize_to_tray=true -> strictly independent
+        fs::write(&ini_path, "guardian=false\r\nminimize_to_tray=true\r\n").unwrap();
+        assert!(!load_guardian_enabled(Some(&dir)));
+        assert!(load_minimize_to_tray_enabled(Some(&dir)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tray_notification_and_steam_autolaunch_ini_parsing() {
+        let dir = make_temp_dir("s2_parsing");
+        let ini_path = dir.join("chronokeep.ini");
+
+        // Missing file -> defaults true
+        assert!(load_minimize_to_tray_enabled(Some(&dir)));
+        assert!(load_notify_close_to_tray_enabled(Some(&dir)));
+        assert!(load_launch_gui_with_steam(Some(&dir)));
+
+        // Comments (# and ;) ignored, false/0 and true/1 parsed cleanly
+        fs::write(
+            &ini_path,
+            "# notify_close_to_tray=true\r\n\
+             ; launch_gui_with_steam=true\r\n\
+             notify_close_to_tray=false\r\n\
+             launch_gui_with_steam=0\r\n",
+        )
+        .unwrap();
+        assert!(!load_notify_close_to_tray_enabled(Some(&dir)));
+        assert!(!load_launch_gui_with_steam(Some(&dir)));
+        assert_eq!(
+            load_bool_key_from_ini(&ini_path, "notify_close_to_tray"),
+            Some(false)
+        );
+        assert_eq!(
+            load_bool_key_from_ini(&ini_path, "launch_gui_with_steam"),
+            Some(false)
+        );
+
+        fs::write(
+            &ini_path,
+            "notify_close_to_tray=1\r\nlaunch_gui_with_steam=true\r\n",
+        )
+        .unwrap();
+        assert!(load_notify_close_to_tray_enabled(Some(&dir)));
+        assert!(load_launch_gui_with_steam(Some(&dir)));
+
+        // Invalid boolean values ignored -> returns None from helper and falls back to default
+        fs::write(
+            &ini_path,
+            "notify_close_to_tray=maybe\r\nlaunch_gui_with_steam=invalid\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_bool_key_from_ini(&ini_path, "notify_close_to_tray"),
+            None
+        );
+        assert!(load_notify_close_to_tray_enabled(Some(&dir)));
+        assert!(load_launch_gui_with_steam(Some(&dir)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_and_load_gui_exe_path_is_idempotent_and_preserves_keys() {
+        let dir = make_temp_dir("s3_gui_exe_path");
+        let ini_path = dir.join("chronokeep.ini");
+
+        fs::write(
+            &ini_path,
+            "# ChronoKeep Configuration\r\n\
+             port=39771\r\n\
+             guardian=false\r\n\
+             gdrive_refresh_token=secret-token-123\r\n",
+        )
+        .unwrap();
+
+        let first_path = PathBuf::from(r"C:\Tools\ChronoKeep\ChronoKeep.exe");
+        // First write returns Ok(true)
+        assert_eq!(save_gui_exe_path(&dir, &first_path).unwrap(), true);
+        assert_eq!(load_gui_exe_path(Some(&dir)), Some(first_path.clone()));
+
+        // Second call with identical path is a no-op -> Ok(false)
+        assert_eq!(save_gui_exe_path(&dir, &first_path).unwrap(), false);
+
+        // Relocation to a new portable path updates and returns Ok(true)
+        let moved_path = PathBuf::from(r"D:\PortableApps\ChronoKeep\ChronoKeep.exe");
+        assert_eq!(save_gui_exe_path(&dir, &moved_path).unwrap(), true);
+        assert_eq!(load_gui_exe_path(Some(&dir)), Some(moved_path));
+
+        // Other keys & comments must remain intact
+        let content = fs::read_to_string(&ini_path).unwrap();
+        assert!(content.contains("# ChronoKeep Configuration"));
+        assert!(content.contains("port=39771"));
+        assert!(content.contains("guardian=false"));
+        assert!(content.contains("gdrive_refresh_token=secret-token-123"));
+        assert_eq!(
+            content
+                .lines()
+                .filter(|l| l.trim().to_ascii_lowercase().starts_with("gui_exe_path="))
+                .count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
