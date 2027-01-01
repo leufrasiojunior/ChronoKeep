@@ -111,6 +111,32 @@ impl GameStatsData {
             self.librarycache_achievements_b64 = other.librarycache_achievements_b64.clone();
         }
     }
+
+    /// Computes a deterministic SHA-256 hex digest of the meaningful stats content,
+    /// normalizing `achievements` (sorted by `id`) and `stats` (sorted by `stat_id`)
+    /// and excluding the volatile `updated_at` timestamp.
+    pub fn canonical_content_sha256(&self) -> String {
+        let mut normalized = self.clone();
+        normalized.updated_at = 0;
+        normalized.achievements.sort_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then_with(|| a.stat_id.cmp(&b.stat_id))
+                .then_with(|| a.bit.cmp(&b.bit))
+                .then_with(|| a.unlocked.cmp(&b.unlocked))
+                .then_with(|| a.unlock_time.cmp(&b.unlock_time))
+        });
+        normalized
+            .stats
+            .sort_by(|a, b| a.stat_id.cmp(&b.stat_id).then_with(|| a.value.cmp(&b.value)));
+        let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+        cr_proto::sha256::sha256_hex(&bytes)
+    }
+
+    /// Returns `true` when two `GameStatsData` records carry identical canonical content
+    /// (ignoring `updated_at` and vector ordering).
+    pub fn has_same_canonical_content(&self, other: &GameStatsData) -> bool {
+        self.canonical_content_sha256() == other.canonical_content_sha256()
+    }
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
@@ -799,5 +825,80 @@ mod tests {
         assert!(updated.contains("\"bAchieved\":true"));
         assert!(updated.contains("1730500000"));
         assert!(updated.contains("\"nAchieved\":1"));
+    }
+
+    #[test]
+    fn test_s5_canonical_content_sha256_ignores_updated_at_and_ordering_but_detects_real_changes() {
+        let base = GameStatsData {
+            app_id: 457140,
+            account_id: 182447275,
+            playtime_minutes: 320,
+            playtime_windows: 320,
+            last_played_ts: 1730500000,
+            stats: vec![
+                StatRecord { stat_id: 2, value: 10 },
+                StatRecord { stat_id: 1, value: 5 },
+            ],
+            achievements: vec![
+                AchievementUnlockRecord {
+                    id: "ACH_B".into(),
+                    stat_id: 1,
+                    bit: 1,
+                    unlocked: false,
+                    unlock_time: 0,
+                },
+                AchievementUnlockRecord {
+                    id: "ACH_A".into(),
+                    stat_id: 1,
+                    bit: 0,
+                    unlocked: true,
+                    unlock_time: 1730400000,
+                },
+            ],
+            schema_b64: Some("c2NoZW1h".into()),
+            raw_user_game_stats_b64: Some("cmF3".into()),
+            librarycache_achievements_b64: Some("bGli".into()),
+            updated_at: 1730500001,
+        };
+
+        let reordered_different_ts = GameStatsData {
+            updated_at: 1730999999,
+            stats: vec![
+                StatRecord { stat_id: 1, value: 5 },
+                StatRecord { stat_id: 2, value: 10 },
+            ],
+            achievements: vec![
+                base.achievements[1].clone(),
+                base.achievements[0].clone(),
+            ],
+            ..base.clone()
+        };
+
+        assert_eq!(
+            base.canonical_content_sha256(),
+            reordered_different_ts.canonical_content_sha256()
+        );
+        assert!(base.has_same_canonical_content(&reordered_different_ts));
+
+        // Changing playtime_minutes changes digest
+        let mut diff_playtime = base.clone();
+        diff_playtime.playtime_minutes += 1;
+        assert!(!base.has_same_canonical_content(&diff_playtime));
+
+        // Changing last_played_ts changes digest
+        let mut diff_last_played = base.clone();
+        diff_last_played.last_played_ts += 60;
+        assert!(!base.has_same_canonical_content(&diff_last_played));
+
+        // Changing a stat value changes digest
+        let mut diff_stat = base.clone();
+        diff_stat.stats[0].value += 1;
+        assert!(!base.has_same_canonical_content(&diff_stat));
+
+        // Unlocking an achievement changes digest
+        let mut diff_ach = base.clone();
+        diff_ach.achievements[0].unlocked = true;
+        diff_ach.achievements[0].unlock_time = 1730600000;
+        assert!(!base.has_same_canonical_content(&diff_ach));
     }
 }

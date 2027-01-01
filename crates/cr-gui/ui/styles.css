@@ -3934,6 +3934,44 @@ input:checked + .slider:before {
   line-height: 1.4;
 }
 
+.games-cloud-banner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.games-cloud-banner-pending-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.games-cloud-banner-empty-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.btn-cloud-rate-limit-disabled,
+#btn-refresh-games.is-rate-limit-disabled,
+[data-games-cloud-action="retry"]:disabled,
+[data-detail-saves-action="retry"]:disabled,
+[data-cloud-banner-action="retry"]:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+  pointer-events: auto;
+  border-color: var(--card-border);
+}
+
 .games-cloud-banner-actions {
   display: flex;
   align-items: center;

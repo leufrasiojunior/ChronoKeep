@@ -281,11 +281,14 @@ test("app.js and i18n.js parse with valid JavaScript syntax", () => {
   assert.doesNotThrow(() => new vm.Script(appSource, { filename: "app.js" }));
 });
 
-// S-18: tauri.conf.json sets main window visible: false and preserves version
-test("S-18: tauri.conf.json defines visible:false on main window and preserves version", () => {
+// S-18: tauri.conf.json sets main window visible: false and matches cr-gui Cargo.toml version
+test("S-18: tauri.conf.json defines visible:false on main window and matches Cargo.toml version", () => {
   const { tauriConfSource } = loadSources();
   const parsed = JSON.parse(tauriConfSource);
-  assert.equal(parsed.version, "1.1.0");
+  const cargoToml = fs.readFileSync(path.join(repoRoot, "crates", "cr-gui", "Cargo.toml"), "utf8");
+  const versionMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(versionMatch, "crates/cr-gui/Cargo.toml must declare a package version");
+  assert.equal(parsed.version, versionMatch[1]);
   assert.ok(Array.isArray(parsed.app?.windows) && parsed.app.windows.length >= 1);
   assert.equal(parsed.app.windows[0].title, "ChronoKeep");
   assert.equal(parsed.app.windows[0].visible, false);

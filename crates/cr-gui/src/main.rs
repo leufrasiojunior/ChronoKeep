@@ -110,6 +110,7 @@ fn reveal_main_window(app_handle: &tauri::AppHandle, notify_already_running: boo
 }
 
 fn main() {
+    cr_common::gdrive_rate_limit::set_process_source("gui");
     let args: Vec<String> = env::args().collect();
     let exe_name = std::env::current_exe()
         .ok()
@@ -384,6 +385,7 @@ fn main() {
             save_location::open_original_save_location,
             upload_game_save,
             sync_game_stats,
+            get_gdrive_rate_limit_status,
             get_logs,
             clear_log,
             set_debug_mode,

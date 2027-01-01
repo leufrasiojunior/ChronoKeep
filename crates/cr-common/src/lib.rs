@@ -3,6 +3,7 @@
 pub mod config;
 pub mod fs_utils;
 pub mod gdrive;
+pub mod gdrive_rate_limit;
 pub mod http;
 pub mod manifest;
 pub mod notify;

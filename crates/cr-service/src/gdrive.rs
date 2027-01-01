@@ -4,10 +4,13 @@
 //! resilient `manifest.tsv` publishing with atomic `pending_manifest.tsv` recovery,
 //! and unified graceful shutdown draining.
 
-use crate::vault::{AppManifest, VaultStorage};
+use crate::vault::{now_unix, AppManifest, PendingUploadIntent, VaultStorage};
 use cr_common::gdrive::{
     get_cached_folder_entry, invalidate_cached_file_entry, invalidate_cached_folder_by_id,
     invalidate_cached_folder_entry, DriveClient, DriveError, DriveFileItem, DriveRequestOptions,
+};
+use cr_common::gdrive_rate_limit::{
+    self, GdriveRateLimitStatusDto,
 };
 use cr_proto::sha1::{sha1_digest, to_hex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -30,14 +33,31 @@ struct ProbeWaiter {
 
 static INFLIGHT_PROBES: Mutex<Option<HashMap<(u32, u32), Arc<ProbeWaiter>>>> = Mutex::new(None);
 static PENDING_MANIFEST_PUBLISH: Mutex<Option<HashSet<(u32, u32)>>> = Mutex::new(None);
-static PENDING_RETRY_WORKERS: Mutex<Option<HashSet<(u32, u32)>>> = Mutex::new(None);
 static DRAIN_CONTEXT: Mutex<Option<(PathBuf, VaultStorage)>> = Mutex::new(None);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+struct PendingWorkerState {
+    running: bool,
+    steam_dir: Option<PathBuf>,
+    vault: Option<VaultStorage>,
+    log_path: Option<PathBuf>,
+}
+
+static PENDING_SYNC_WORKER: (Mutex<PendingWorkerState>, Condvar) = (
+    Mutex::new(PendingWorkerState {
+        running: false,
+        steam_dir: None,
+        vault: None,
+        log_path: None,
+    }),
+    Condvar::new(),
+);
 
 const PULL_COOLDOWN: Duration = Duration::from_secs(300);
 const SERVE_CACHE_TTL: Duration = Duration::from_secs(3);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(8);
-const MAX_BATCH_WORKERS: usize = 4;
+const MAX_BATCH_WORKERS: usize = 2;
 const MAX_INFLIGHT_UPLOAD_BYTES: usize = 24 * 1024 * 1024;
 
 fn is_system_app_id_local(app_id: u32) -> bool {
@@ -88,8 +108,30 @@ impl Drop for ActiveUploadGuard {
 }
 
 pub fn register_drain_context(steam_dir: PathBuf, vault: VaultStorage) {
+    gdrive_rate_limit::set_process_source("daemon");
+    let pending = count_pending_sync_items(&vault);
+    gdrive_rate_limit::update_shared_pending_count(pending, "daemon");
     let mut guard = DRAIN_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((steam_dir, vault));
+}
+
+pub fn request_shutdown_signal() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    PENDING_SYNC_WORKER.1.notify_all();
+}
+
+pub fn count_pending_sync_items(vault: &VaultStorage) -> usize {
+    let manifests = collect_pending_manifest_targets(vault).len();
+    let uploads = vault.list_pending_upload_apps(None).len();
+    let stats = vault.list_pending_stats_apps(None).len();
+    manifests + uploads + stats
+}
+
+pub fn current_daemon_gdrive_status(vault: &VaultStorage) -> GdriveRateLimitStatusDto {
+    let mut status = gdrive_rate_limit::current_rate_limit_status(true);
+    status.pending_count = count_pending_sync_items(vault);
+    status.daemon_online = true;
+    status
 }
 
 pub fn is_app_pull_active(account_id: u32, app_id: u32) -> bool {
@@ -133,10 +175,33 @@ pub fn wait_for_app_upload(account_id: u32, app_id: u32, timeout: Duration) -> b
     }
 }
 
-/// Drains all in-flight Google Drive uploads AND pending `manifest.tsv` publications
-/// before daemon shutdown (sharing the `timeout` budget).
+/// Drains in-flight Google Drive uploads and pending items before daemon shutdown.
+/// When global Google Drive rate-limit cooldown is active, caps shutdown wait to `<= 5s`,
+/// skips new Google Drive calls, and preserves all pending items in the Local Vault for
+/// automatic resumption on the next Steam session (`AC-14`).
 pub fn wait_for_all_uploads(timeout: Duration, log_path: Option<&PathBuf>) {
-    let deadline = Instant::now() + timeout;
+    request_shutdown_signal();
+
+    let rate_limited_at_start = gdrive_rate_limit::is_rate_limited_now();
+    let effective_timeout = if rate_limited_at_start {
+        timeout.min(Duration::from_secs(5))
+    } else {
+        timeout
+    };
+    let deadline = Instant::now() + effective_timeout;
+
+    if rate_limited_at_start {
+        if let Some(lp) = log_path {
+            crate::log_msg(
+                lp,
+                &format!(
+                    "[Lifecycle] Pausa de rate limit do Google Drive ativa no encerramento; limitando drenagem a {}s e preservando pendencias no Cofre Local.",
+                    effective_timeout.as_secs()
+                ),
+            );
+        }
+    }
+
     {
         let mut guard = UPLOAD_TRACKER.0.lock().unwrap_or_else(|e| e.into_inner());
         let initial = guard.as_ref().map(|t| t.total_active).unwrap_or(0);
@@ -147,7 +212,7 @@ pub fn wait_for_all_uploads(timeout: Duration, log_path: Option<&PathBuf>) {
                     &format!(
                         "[Lifecycle] Aguardando conclusao de {} upload(s) ativo(s) para o Google Drive (limite {}s)...",
                         initial,
-                        timeout.as_secs()
+                        effective_timeout.as_secs()
                     ),
                 );
             }
@@ -185,14 +250,33 @@ pub fn wait_for_all_uploads(timeout: Duration, log_path: Option<&PathBuf>) {
         }
     }
 
-    if Instant::now() >= deadline {
-        return;
-    }
-
     let drain_ctx = {
         let guard = DRAIN_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
         guard.clone()
     };
+
+    if gdrive_rate_limit::is_rate_limited_now() {
+        if let Some((_, ref vault)) = drain_ctx {
+            let pending_total = count_pending_sync_items(vault);
+            gdrive_rate_limit::update_shared_pending_count(pending_total, "daemon");
+            if pending_total > 0 {
+                if let Some(lp) = log_path {
+                    crate::log_msg(
+                        lp,
+                        &format!(
+                            "[Lifecycle] Encerramento limpo sob pausa do Google Drive: {} pendencia(s) preservada(s) no Cofre Local para a proxima sessao.",
+                            pending_total
+                        ),
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    if Instant::now() >= deadline {
+        return;
+    }
 
     if let Some((steam_dir, vault)) = drain_ctx {
         let pending_count = collect_pending_manifest_targets(&vault).len();
@@ -217,6 +301,30 @@ pub fn wait_for_all_uploads(timeout: Duration, log_path: Option<&PathBuf>) {
                 );
             }
         }
+
+        // Flush pending stats ONLY after saves/manifests if still within deadline and not rate-limited
+        if Instant::now() < deadline
+            && !gdrive_rate_limit::is_rate_limited_now()
+            && collect_pending_manifest_targets(&vault).is_empty()
+            && vault.list_pending_upload_apps(None).is_empty()
+        {
+            let client = DriveClient::with_source("daemon");
+            for (acct, app) in vault.list_pending_stats_apps(None) {
+                if Instant::now() >= deadline || gdrive_rate_limit::is_rate_limited_now() {
+                    break;
+                }
+                let _ = sync_game_stats_to_gdrive_with_client(
+                    &client,
+                    &steam_dir,
+                    acct,
+                    app,
+                    &vault,
+                    log_path,
+                );
+            }
+        }
+
+        gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(&vault), "daemon");
     }
 }
 
@@ -404,15 +512,16 @@ pub(crate) fn fetch_cloud_manifest_bounded_with_client(
     }
 
     if vault.pending_manifest_path(account_id, app_id).is_file() {
-        schedule_delayed_pending_manifest_retry(
-            client.clone(),
+        schedule_pending_sync_sweep(
             steam_dir.to_path_buf(),
             account_id,
-            app_id,
             vault.clone(),
             log_path.cloned(),
-            Duration::from_millis(0),
         );
+    }
+
+    if gdrive_rate_limit::is_rate_limited_now() {
+        return CloudManifestFetch::Inconclusive;
     }
 
     let Some(token_path) = resolve_token_path(steam_dir) else {
@@ -917,6 +1026,7 @@ pub fn download_app_file_on_demand(
 pub enum BatchUploadOutcome {
     Succeeded(AppManifest),
     PendingManifest(AppManifest),
+    Deferred,
     Failed,
     StillInProgress,
 }
@@ -982,7 +1092,39 @@ pub fn execute_batch_upload_bounded(
         let _active = upload_guard;
         let app_lock = get_app_upload_lock(account_id, app_id);
         let _lock_guard = app_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let client = DriveClient::new_default();
+        let Some(_xproc_lease) = gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+            account_id,
+            app_id,
+            "upload",
+            "daemon",
+        ) else {
+            let pending_files: Vec<String> = committed_files.iter().map(|(n, _)| n.clone()).collect();
+            persist_pending_upload_intent(
+                &vault,
+                &steam_dir,
+                account_id,
+                app_id,
+                base_cn,
+                assigned_cn,
+                app_build_id,
+                pending_files,
+                deleted_files,
+                log_path.as_ref(),
+                true,
+            );
+            if let Some(ref lp) = log_path {
+                crate::log_msg(
+                    lp,
+                    &format!(
+                        "[BatchUpload] Transferencia cross-process ja ativa na GUI para app={} acct={}; lote enfileirado em pending_upload.json.",
+                        app_id, account_id
+                    ),
+                );
+            }
+            let _ = done_tx.send(BatchUploadOutcome::Deferred);
+            return;
+        };
+        let client = DriveClient::with_source("daemon");
 
         let result = run_batch_upload_locked_with_client(
             &client,
@@ -1245,6 +1387,53 @@ fn publish_manifest_resilient(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn persist_pending_upload_intent(
+    vault: &VaultStorage,
+    steam_dir: &Path,
+    account_id: u32,
+    app_id: u32,
+    base_cn: u64,
+    assigned_cn: u64,
+    app_build_id: u64,
+    pending_files: Vec<String>,
+    deleted_files: Vec<String>,
+    log_path: Option<&PathBuf>,
+    schedule_bg_retry: bool,
+) {
+    if pending_files.is_empty() && deleted_files.is_empty() {
+        return;
+    }
+    let intent = PendingUploadIntent {
+        base_cn,
+        assigned_cn,
+        app_build_id,
+        pending_files,
+        deleted_files,
+        created_at_unix: now_unix(),
+    };
+    if let Err(err) = vault.save_pending_upload(account_id, app_id, &intent) {
+        if let Some(lp) = log_path {
+            crate::log_msg(
+                lp,
+                &format!(
+                    "[BatchUpload] [WARN] Falha ao gravar pending_upload.json para app={} acct={}: {}",
+                    app_id, account_id, err
+                ),
+            );
+        }
+    }
+    let total_pending = count_pending_sync_items(vault);
+    gdrive_rate_limit::update_shared_pending_count(total_pending, "daemon");
+    if schedule_bg_retry {
+        schedule_pending_sync_worker(
+            steam_dir.to_path_buf(),
+            vault.clone(),
+            log_path.cloned(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_batch_upload_locked_with_client(
     client: &DriveClient,
     steam_dir: &Path,
@@ -1276,6 +1465,35 @@ pub(crate) fn run_batch_upload_locked_with_client(
         return BatchUploadOutcome::Failed;
     };
 
+    // Short-circuit immediately when global Google Drive rate-limit cooldown is active (0 HTTP calls)
+    if gdrive_rate_limit::is_rate_limited_now() {
+        let pending_names: Vec<String> = committed_files.iter().map(|(n, _)| n.clone()).collect();
+        persist_pending_upload_intent(
+            vault,
+            steam_dir,
+            account_id,
+            app_id,
+            base_cn,
+            assigned_cn,
+            app_build_id,
+            pending_names,
+            deleted_files,
+            log_path,
+            schedule_bg_retry,
+        );
+        if let Some(lp) = log_path {
+            crate::log_msg(
+                lp,
+                &format!(
+                    "[BatchUpload] Pausa global de rate limit ativa para app={} acct={}; lote enfileirado sem abrir rede.",
+                    app_id, account_id
+                ),
+            );
+        }
+        return BatchUploadOutcome::Deferred;
+    }
+
+    let all_committed_names: Vec<String> = committed_files.iter().map(|(n, _)| n.clone()).collect();
     let meta_opts = DriveRequestOptions::background(25_000);
     let app_folder_id = match ensure_app_drive_folder_detailed(
         client,
@@ -1286,6 +1504,22 @@ pub(crate) fn run_batch_upload_locked_with_client(
     ) {
         Ok(id) => id,
         Err(e) => {
+            if e.is_rate_limited() {
+                persist_pending_upload_intent(
+                    vault,
+                    steam_dir,
+                    account_id,
+                    app_id,
+                    base_cn,
+                    assigned_cn,
+                    app_build_id,
+                    all_committed_names,
+                    deleted_files,
+                    log_path,
+                    schedule_bg_retry,
+                );
+                return BatchUploadOutcome::Deferred;
+            }
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -1328,6 +1562,22 @@ pub(crate) fn run_batch_upload_locked_with_client(
                         remote_manifest = Some(VaultStorage::parse_app_manifest_str(&s));
                     }
                     Err(e) => {
+                        if e.is_rate_limited() {
+                            persist_pending_upload_intent(
+                                vault,
+                                steam_dir,
+                                account_id,
+                                app_id,
+                                base_cn,
+                                assigned_cn,
+                                app_build_id,
+                                all_committed_names,
+                                deleted_files,
+                                log_path,
+                                schedule_bg_retry,
+                            );
+                            return BatchUploadOutcome::Deferred;
+                        }
                         if let Some(lp) = log_path {
                             crate::log_msg(
                                 lp,
@@ -1343,6 +1593,22 @@ pub(crate) fn run_batch_upload_locked_with_client(
             }
         }
         Err(e) => {
+            if e.is_rate_limited() {
+                persist_pending_upload_intent(
+                    vault,
+                    steam_dir,
+                    account_id,
+                    app_id,
+                    base_cn,
+                    assigned_cn,
+                    app_build_id,
+                    all_committed_names,
+                    deleted_files,
+                    log_path,
+                    schedule_bg_retry,
+                );
+                return BatchUploadOutcome::Deferred;
+            }
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -1356,17 +1622,98 @@ pub(crate) fn run_batch_upload_locked_with_client(
         }
     }
 
+    // AC-03: Filtrar arquivos inalterados que já existem no manifest.tsv remoto com mesmo tamanho e SHA-1
+    let deleted_lookup: HashSet<&str> = deleted_files.iter().map(|s| s.as_str()).collect();
+    let files_to_upload: Vec<(String, Vec<u8>)> = if let Some(ref rem) = remote_manifest {
+        committed_files
+            .into_iter()
+            .filter(|(rel_name, bytes)| {
+                if deleted_lookup.contains(rel_name.as_str()) {
+                    return true;
+                }
+                match rem.files.get(rel_name) {
+                    Some(rem_rec) => {
+                        !(rem_rec.raw_size == bytes.len() as u64
+                            && rem_rec.sha1 == sha1_digest(bytes))
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    } else {
+        committed_files
+    };
+
+    // Se delta efetivo for vazio e o manifest remoto já contiver todos os arquivos locais idênticos, 0 uploads!
+    if files_to_upload.is_empty() && deleted_files.is_empty() {
+        if let Some(ref rem) = remote_manifest {
+            let local_m = vault.load_and_reconcile_manifest(account_id, app_id);
+            let all_local_match_remote = local_m.files.iter().all(|(k, v)| {
+                rem.files
+                    .get(k)
+                    .map(|rv| rv.raw_size == v.raw_size && rv.sha1 == v.sha1)
+                    .unwrap_or(false)
+            });
+            if all_local_match_remote {
+                let mut synced_m = rem.clone();
+                if local_m.change_number > synced_m.change_number {
+                    synced_m.change_number = local_m.change_number;
+                }
+                let _ = vault.save_cloud_manifest(account_id, app_id, &synced_m);
+                vault.clear_pending_upload(account_id, app_id);
+                gdrive_rate_limit::update_shared_pending_count(
+                    count_pending_sync_items(vault),
+                    "daemon",
+                );
+                put_serve_cache(
+                    account_id,
+                    app_id,
+                    CloudManifestFetch::Manifest(synced_m.clone()),
+                );
+                if let Some(lp) = log_path {
+                    crate::log_msg(
+                        lp,
+                        &format!(
+                            "[BatchUpload] Delta vazio (todos os saves ja identicos na nuvem): app={} CN={} (0 uploads)",
+                            app_id, synced_m.change_number
+                        ),
+                    );
+                }
+                return BatchUploadOutcome::Succeeded(synced_m);
+            }
+        }
+    }
+
+    let remaining_names_before_bfs: Vec<String> =
+        files_to_upload.iter().map(|(n, _)| n.clone()).collect();
+
     // Preparação BFS deduplicada de subpastas profundas + pré-listagem de folhas
     let (dir_ids, leaf_snapshots) = match prepare_batch_directories_and_snapshots(
         client,
         &token_path,
         &app_folder_id,
-        &committed_files,
+        &files_to_upload,
         root_snapshot,
         meta_opts,
     ) {
         Ok(res) => res,
         Err(e) => {
+            if e.is_rate_limited() {
+                persist_pending_upload_intent(
+                    vault,
+                    steam_dir,
+                    account_id,
+                    app_id,
+                    base_cn,
+                    assigned_cn,
+                    app_build_id,
+                    remaining_names_before_bfs,
+                    deleted_files,
+                    log_path,
+                    schedule_bg_retry,
+                );
+                return BatchUploadOutcome::Deferred;
+            }
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -1382,8 +1729,8 @@ pub(crate) fn run_batch_upload_locked_with_client(
     };
 
     let mut prepared_uploads: VecDeque<(String, String, String, Vec<u8>, Option<Option<DriveFileItem>>)> =
-        VecDeque::with_capacity(committed_files.len());
-    for (rel_name, bytes) in committed_files {
+        VecDeque::with_capacity(files_to_upload.len());
+    for (rel_name, bytes) in files_to_upload {
         let normalized = rel_name.replace('\\', "/");
         let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
@@ -1410,6 +1757,9 @@ pub(crate) fn run_batch_upload_locked_with_client(
     }
 
     let any_failed = AtomicBool::new(false);
+    let rate_limited_hit = AtomicBool::new(false);
+    let uploaded_ok: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+
     if !prepared_uploads.is_empty() {
         let worker_count = prepared_uploads.len().min(MAX_BATCH_WORKERS).max(1);
         let queue = Mutex::new(prepared_uploads);
@@ -1420,9 +1770,16 @@ pub(crate) fn run_batch_upload_locked_with_client(
                 let q_ref = &queue;
                 let b_ref = &budget;
                 let failed_ref = &any_failed;
+                let rl_ref = &rate_limited_hit;
+                let ok_ref = &uploaded_ok;
                 let tp_ref = token_path.as_path();
                 s.spawn(move || loop {
-                    if failed_ref.load(Ordering::Acquire) {
+                    if failed_ref.load(Ordering::Acquire) || gdrive_rate_limit::is_rate_limited_now()
+                    {
+                        if gdrive_rate_limit::is_rate_limited_now() {
+                            rl_ref.store(true, Ordering::Release);
+                            failed_ref.store(true, Ordering::Release);
+                        }
                         break;
                     }
                     let next_item = {
@@ -1452,6 +1809,10 @@ pub(crate) fn run_batch_upload_locked_with_client(
 
                     match upload_res {
                         Ok(_) => {
+                            ok_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(rel_name.clone());
                             if let Some(lp) = log_path {
                                 crate::log_msg(
                                     lp,
@@ -1463,6 +1824,9 @@ pub(crate) fn run_batch_upload_locked_with_client(
                             }
                         }
                         Err(err) => {
+                            if err.is_rate_limited() {
+                                rl_ref.store(true, Ordering::Release);
+                            }
                             failed_ref.store(true, Ordering::Release);
                             if let Some(lp) = log_path {
                                 crate::log_msg(
@@ -1489,6 +1853,9 @@ pub(crate) fn run_batch_upload_locked_with_client(
             if let Err(err) =
                 delete_rel_path_on_drive_detailed(client, &token_path, &app_folder_id, del_rel)
             {
+                if err.is_rate_limited() {
+                    rate_limited_hit.store(true, Ordering::Release);
+                }
                 any_failed.store(true, Ordering::Release);
                 if let Some(lp) = log_path {
                     crate::log_msg(
@@ -1507,6 +1874,37 @@ pub(crate) fn run_batch_upload_locked_with_client(
     }
 
     if any_failed.load(Ordering::Acquire) {
+        if rate_limited_hit.load(Ordering::Acquire) {
+            let done_set = uploaded_ok.lock().unwrap_or_else(|e| e.into_inner());
+            let still_pending: Vec<String> = remaining_names_before_bfs
+                .into_iter()
+                .filter(|n| !done_set.contains(n))
+                .collect();
+            drop(done_set);
+            persist_pending_upload_intent(
+                vault,
+                steam_dir,
+                account_id,
+                app_id,
+                base_cn,
+                assigned_cn,
+                app_build_id,
+                still_pending,
+                deleted_files,
+                log_path,
+                schedule_bg_retry,
+            );
+            if let Some(lp) = log_path {
+                crate::log_msg(
+                    lp,
+                    &format!(
+                        "[BatchUpload] PAUSADO POR RATE LIMIT: Lote de app={} salvo em pending_upload.json; manifest.tsv NAO publicado (CN permanece {}).",
+                        app_id, base_cn
+                    ),
+                );
+            }
+            return BatchUploadOutcome::Deferred;
+        }
         if let Some(lp) = log_path {
             crate::log_msg(
                 lp,
@@ -1569,6 +1967,7 @@ pub(crate) fn run_batch_upload_locked_with_client(
             );
         }
         let _ = vault.save_manifest(account_id, app_id, &final_manifest);
+        vault.clear_pending_upload(account_id, app_id);
         if let Err(save_err) = vault.save_pending_manifest(account_id, app_id, &final_manifest) {
             if let Some(lp) = log_path {
                 crate::log_msg(
@@ -1581,15 +1980,12 @@ pub(crate) fn run_batch_upload_locked_with_client(
             }
         }
         mark_pending_manifest_in_memory(account_id, app_id);
+        gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(vault), "daemon");
         if schedule_bg_retry {
-            schedule_delayed_pending_manifest_retry(
-                client.clone(),
+            schedule_pending_sync_worker(
                 steam_dir.to_path_buf(),
-                account_id,
-                app_id,
                 vault.clone(),
                 log_path.cloned(),
-                Duration::from_secs(5),
             );
         }
         return BatchUploadOutcome::PendingManifest(final_manifest);
@@ -1598,10 +1994,11 @@ pub(crate) fn run_batch_upload_locked_with_client(
     let _ = vault.save_manifest(account_id, app_id, &final_manifest);
     let _ = vault.save_cloud_manifest(account_id, app_id, &final_manifest);
     vault.clear_pending_manifest(account_id, app_id);
+    vault.clear_pending_upload(account_id, app_id);
     clear_pending_manifest_in_memory(account_id, app_id);
+    gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(vault), "daemon");
 
-    // Sincroniza estatísticas e conquistas transparentemente se disponíveis
-    let _ = sync_game_stats_to_gdrive_with_client(client, steam_dir, account_id, app_id, vault, log_path);
+    // AC-04: stats.json NÃO é enviado durante gameplay / BatchUpload; apenas ao encerrar jogo/Steam ou ação manual.
 
     if let Ok(mut guard) = LAST_UPLOADED_MANIFEST.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
@@ -1628,57 +2025,339 @@ pub(crate) fn run_batch_upload_locked_with_client(
     BatchUploadOutcome::Succeeded(final_manifest)
 }
 
-fn schedule_delayed_pending_manifest_retry(
-    client: DriveClient,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatsSyncOutcome {
+    Uploaded,
+    SkippedUnchanged,
+    DeferredRateLimited,
+    NotConfiguredOrEmpty,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PendingCycleReport {
+    pub manifests_flushed: usize,
+    pub uploads_flushed: usize,
+    pub stats_flushed: usize,
+    pub stopped_by_rate_limit: bool,
+    pub remaining_pending: usize,
+    pub order_trace: Vec<String>,
+}
+
+fn schedule_pending_sync_worker(
+    steam_dir: PathBuf,
+    vault: VaultStorage,
+    log_path: Option<PathBuf>,
+) {
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+
+    let should_spawn = {
+        let mut st = PENDING_SYNC_WORKER
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.steam_dir = Some(steam_dir);
+        st.vault = Some(vault);
+        if log_path.is_some() {
+            st.log_path = log_path;
+        }
+        if st.running {
+            PENDING_SYNC_WORKER.1.notify_all();
+            false
+        } else {
+            st.running = true;
+            true
+        }
+    };
+
+    if !should_spawn {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        struct WorkerRunningGuard;
+        impl Drop for WorkerRunningGuard {
+            fn drop(&mut self) {
+                let mut st = PENDING_SYNC_WORKER
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.running = false;
+            }
+        }
+        let _guard = WorkerRunningGuard;
+        let client = DriveClient::with_source("daemon");
+
+        loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
+
+            let (sd, vault, lp) = {
+                let st = PENDING_SYNC_WORKER
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match (st.steam_dir.clone(), st.vault.clone()) {
+                    (Some(sd), Some(v)) => (sd, v, st.log_path.clone()),
+                    _ => break,
+                }
+            };
+
+            let pending_now = count_pending_sync_items(&vault);
+            gdrive_rate_limit::update_shared_pending_count(pending_now, "daemon");
+            if pending_now == 0 {
+                break;
+            }
+
+            let rem_ms = gdrive_rate_limit::remaining_pause_ms();
+            if rem_ms > 0 {
+                let wait_slice = Duration::from_millis(rem_ms.min(5_000));
+                let st = PENDING_SYNC_WORKER
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = PENDING_SYNC_WORKER
+                    .1
+                    .wait_timeout(st, wait_slice)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+
+            let report = process_pending_sync_cycle_with_client(
+                &client,
+                &sd,
+                &vault,
+                None,
+                lp.as_ref(),
+            );
+
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || report.remaining_pending == 0 {
+                break;
+            }
+
+            if report.stopped_by_rate_limit {
+                continue;
+            }
+
+            if report.manifests_flushed == 0
+                && report.uploads_flushed == 0
+                && report.stats_flushed == 0
+            {
+                // Transient non-rate-limit error (e.g. offline/503): back off gently
+                let st = PENDING_SYNC_WORKER
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let _ = PENDING_SYNC_WORKER
+                    .1
+                    .wait_timeout(st, Duration::from_secs(10))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    });
+}
+
+pub(crate) fn process_pending_sync_cycle_with_client(
+    client: &DriveClient,
+    steam_dir: &Path,
+    vault: &VaultStorage,
+    filter_account: Option<u32>,
+    log_path: Option<&PathBuf>,
+) -> PendingCycleReport {
+    let mut report = PendingCycleReport::default();
+
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        report.remaining_pending = count_pending_sync_items(vault);
+        return report;
+    }
+
+    if gdrive_rate_limit::is_rate_limited_now() {
+        report.stopped_by_rate_limit = true;
+        report.remaining_pending = count_pending_sync_items(vault);
+        gdrive_rate_limit::update_shared_pending_count(report.remaining_pending, "daemon");
+        return report;
+    }
+
+    // Priority 1: Pending manifests (`pending_manifest.tsv`) — closes CN quickly & monotonically
+    let manifest_targets: Vec<(u32, u32)> = collect_pending_manifest_targets(vault)
+        .into_iter()
+        .filter(|(acct, _)| filter_account.map(|fa| fa == *acct).unwrap_or(true))
+        .collect();
+    for (acct, app) in manifest_targets {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            break;
+        }
+        if gdrive_rate_limit::is_rate_limited_now() {
+            report.stopped_by_rate_limit = true;
+            break;
+        }
+        if flush_pending_manifest_for_app_with_client(
+            client,
+            steam_dir,
+            acct,
+            app,
+            vault,
+            DriveRequestOptions::background(20_000),
+            log_path,
+        ) {
+            report.manifests_flushed += 1;
+            report.order_trace.push(format!("manifest:{}:{}", acct, app));
+        } else if gdrive_rate_limit::is_rate_limited_now() {
+            report.stopped_by_rate_limit = true;
+            break;
+        }
+    }
+
+    // Priority 2: Pending save batch uploads (`pending_upload.json`)
+    if !report.stopped_by_rate_limit && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        for (acct, app) in vault.list_pending_upload_apps(filter_account) {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
+            if gdrive_rate_limit::is_rate_limited_now() {
+                report.stopped_by_rate_limit = true;
+                break;
+            }
+            let Some(intent) = vault.load_pending_upload(acct, app) else {
+                continue;
+            };
+            let app_lock = get_app_upload_lock(acct, app);
+            let _lock_guard = app_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(_xproc_lease) =
+                gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+                    acct,
+                    app,
+                    "upload",
+                    "daemon",
+                )
+            else {
+                continue;
+            };
+
+            let mut committed_files = Vec::new();
+            for rel in &intent.pending_files {
+                if let Some(bytes) = vault.read_save_file(acct, app, rel) {
+                    committed_files.push((rel.clone(), bytes));
+                }
+            }
+            if committed_files.is_empty() && intent.deleted_files.is_empty() {
+                vault.clear_pending_upload(acct, app);
+                continue;
+            }
+
+            let outcome = run_batch_upload_locked_with_client(
+                client,
+                steam_dir,
+                acct,
+                app,
+                intent.base_cn,
+                intent.assigned_cn,
+                intent.app_build_id,
+                committed_files,
+                intent.deleted_files.clone(),
+                vault,
+                log_path,
+                false,
+            );
+            match outcome {
+                BatchUploadOutcome::Succeeded(_) | BatchUploadOutcome::PendingManifest(_) => {
+                    vault.clear_pending_upload(acct, app);
+                    report.uploads_flushed += 1;
+                    report.order_trace.push(format!("upload:{}:{}", acct, app));
+                }
+                BatchUploadOutcome::Deferred => {
+                    report.stopped_by_rate_limit = true;
+                    break;
+                }
+                BatchUploadOutcome::Failed | BatchUploadOutcome::StillInProgress => {
+                    if gdrive_rate_limit::is_rate_limited_now() {
+                        report.stopped_by_rate_limit = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 3: Pending stats (`pending_stats.flag`) — STRICTLY ONLY when all saves & manifests are clear!
+    let has_any_pending_saves = !collect_pending_manifest_targets(vault)
+        .into_iter()
+        .filter(|(acct, _)| filter_account.map(|fa| fa == *acct).unwrap_or(true))
+        .collect::<Vec<_>>()
+        .is_empty()
+        || !vault.list_pending_upload_apps(filter_account).is_empty();
+
+    if !report.stopped_by_rate_limit
+        && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+        && !has_any_pending_saves
+    {
+        for (acct, app) in vault.list_pending_stats_apps(filter_account) {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
+            if gdrive_rate_limit::is_rate_limited_now() {
+                report.stopped_by_rate_limit = true;
+                break;
+            }
+            match sync_game_stats_to_gdrive_with_client(client, steam_dir, acct, app, vault, log_path)
+            {
+                StatsSyncOutcome::Uploaded => {
+                    report.stats_flushed += 1;
+                    report.order_trace.push(format!("stats:{}:{}", acct, app));
+                }
+                StatsSyncOutcome::SkippedUnchanged | StatsSyncOutcome::NotConfiguredOrEmpty => {
+                    vault.clear_pending_stats(acct, app);
+                }
+                StatsSyncOutcome::DeferredRateLimited => {
+                    report.stopped_by_rate_limit = true;
+                    break;
+                }
+                StatsSyncOutcome::Failed => {}
+            }
+        }
+    }
+
+    report.remaining_pending = count_pending_sync_items(vault);
+    gdrive_rate_limit::update_shared_pending_count(report.remaining_pending, "daemon");
+    report
+}
+
+pub fn schedule_pending_sync_sweep(
+    steam_dir: PathBuf,
+    account_id: u32,
+    vault: VaultStorage,
+    log_path: Option<PathBuf>,
+) {
+    if account_id == 0 {
+        return;
+    }
+    let total = count_pending_sync_items(&vault);
+    gdrive_rate_limit::update_shared_pending_count(total, "daemon");
+    if total == 0 {
+        return;
+    }
+    schedule_pending_sync_worker(steam_dir, vault, log_path);
+}
+
+pub fn enqueue_pending_stats_sync(
     steam_dir: PathBuf,
     account_id: u32,
     app_id: u32,
     vault: VaultStorage,
     log_path: Option<PathBuf>,
-    delay: Duration,
 ) {
-    if is_invalid_sync_target(account_id, app_id) {
+    if is_invalid_sync_target(account_id, app_id) || !is_gdrive_configured(&steam_dir) {
         return;
     }
-    let key = (account_id, app_id);
-    {
-        let mut guard = PENDING_RETRY_WORKERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let set = guard.get_or_insert_with(HashSet::new);
-        if !set.insert(key) {
-            return;
-        }
-    }
-
-    std::thread::spawn(move || {
-        struct WorkerGuard((u32, u32));
-        impl Drop for WorkerGuard {
-            fn drop(&mut self) {
-                let mut guard = PENDING_RETRY_WORKERS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(ref mut set) = *guard {
-                    set.remove(&self.0);
-                }
-            }
-        }
-        let _wg = WorkerGuard(key);
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        let _ = flush_pending_manifest_for_app_with_client(
-            &client,
-            &steam_dir,
-            account_id,
-            app_id,
-            &vault,
-            DriveRequestOptions::background(20_000),
-            log_path.as_ref(),
-        );
-    });
+    let _ = vault.mark_pending_stats(account_id, app_id);
+    gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(&vault), "daemon");
+    schedule_pending_sync_worker(steam_dir, vault, log_path);
 }
 
+#[allow(dead_code)]
 pub fn flush_pending_manifest_for_app(
     steam_dir: &Path,
     account_id: u32,
@@ -1752,24 +2431,43 @@ pub(crate) fn flush_pending_manifest_for_app_with_client(
         client.find_drive_file_in_folder_detailed(tok, &app_folder_id, "manifest.tsv", opts, false)
     }) {
         Ok(Some((m_item, _))) => {
-            if let Ok(remote_bytes) = client.run_with_auth_retry(&token_path, opts, |tok| {
+            match client.run_with_auth_retry(&token_path, opts, |tok| {
                 client.download_drive_file_detailed(tok, &m_item.id, opts)
             }) {
-                let remote_m =
-                    VaultStorage::parse_app_manifest_str(&String::from_utf8_lossy(&remote_bytes));
-                if remote_m.change_number > pending.change_number {
+                Ok(remote_bytes) => {
+                    let remote_m = VaultStorage::parse_app_manifest_str(&String::from_utf8_lossy(
+                        &remote_bytes,
+                    ));
+                    if remote_m.change_number > pending.change_number {
+                        if let Some(lp) = log_path {
+                            crate::log_msg(
+                                lp,
+                                &format!(
+                                    "[PendingManifest] Descartando pending_manifest.tsv obsoleto para app={} acct={} (pending_cn={} < remote_cn={}) por monotonicidade.",
+                                    app_id, account_id, pending.change_number, remote_m.change_number
+                                ),
+                            );
+                        }
+                        vault.clear_pending_manifest(account_id, app_id);
+                        clear_pending_manifest_in_memory(account_id, app_id);
+                        return true;
+                    }
+                }
+                Err(e) if e.is_not_found() => {
+                    invalidate_cached_file_entry(&app_folder_id, "manifest.tsv");
+                }
+                Err(e) => {
                     if let Some(lp) = log_path {
                         crate::log_msg(
                             lp,
                             &format!(
-                                "[PendingManifest] Descartando pending_manifest.tsv obsoleto para app={} acct={} (pending_cn={} < remote_cn={}) por monotonicidade.",
-                                app_id, account_id, pending.change_number, remote_m.change_number
+                                "[PendingManifest] AVISO: Nao foi possivel baixar manifest.tsv remoto para verificar monotonicidade (app={}): {}",
+                                app_id,
+                                e.diagnostic()
                             ),
                         );
                     }
-                    vault.clear_pending_manifest(account_id, app_id);
-                    clear_pending_manifest_in_memory(account_id, app_id);
-                    return true;
+                    return false;
                 }
             }
         }
@@ -1785,6 +2483,7 @@ pub(crate) fn flush_pending_manifest_for_app_with_client(
                     ),
                 );
             }
+            return false;
         }
     }
 
@@ -1885,32 +2584,17 @@ pub(crate) fn flush_all_pending_manifests_with_client(
     flushed
 }
 
+#[allow(dead_code)]
 pub fn schedule_pending_manifest_sweep(
     steam_dir: PathBuf,
     account_id: u32,
     vault: VaultStorage,
     log_path: Option<PathBuf>,
 ) {
-    if account_id == 0 {
-        return;
-    }
-    let pending = vault.list_pending_manifest_apps(Some(account_id));
-    if pending.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for (acct, app) in pending {
-            let _ = flush_pending_manifest_for_app(
-                &steam_dir,
-                acct,
-                app,
-                &vault,
-                log_path.as_ref(),
-            );
-        }
-    });
+    schedule_pending_sync_sweep(steam_dir, account_id, vault, log_path);
 }
 
+#[allow(dead_code)]
 pub fn sync_game_stats_to_gdrive(
     steam_dir: &Path,
     account_id: u32,
@@ -1918,33 +2602,48 @@ pub fn sync_game_stats_to_gdrive(
     vault: &VaultStorage,
     log_path: Option<&PathBuf>,
 ) -> bool {
-    let client = DriveClient::new_default();
-    sync_game_stats_to_gdrive_with_client(&client, steam_dir, account_id, app_id, vault, log_path)
+    let client = DriveClient::with_source("daemon");
+    matches!(
+        sync_game_stats_to_gdrive_with_client(
+            &client,
+            steam_dir,
+            account_id,
+            app_id,
+            vault,
+            log_path,
+        ),
+        StatsSyncOutcome::Uploaded | StatsSyncOutcome::SkippedUnchanged
+    )
 }
 
-fn sync_game_stats_to_gdrive_with_client(
+pub(crate) fn sync_game_stats_to_gdrive_with_client(
     client: &DriveClient,
     steam_dir: &Path,
     account_id: u32,
     app_id: u32,
     vault: &VaultStorage,
     log_path: Option<&PathBuf>,
-) -> bool {
+) -> StatsSyncOutcome {
     if is_invalid_sync_target(account_id, app_id) {
-        return false;
+        return StatsSyncOutcome::NotConfiguredOrEmpty;
     }
 
     let Some(local_stats) =
         cr_common::stats::capture_local_game_stats(steam_dir, account_id, app_id)
     else {
-        return false;
+        vault.clear_pending_stats(account_id, app_id);
+        return StatsSyncOutcome::NotConfiguredOrEmpty;
     };
 
     let existing_vault = vault.load_stats(account_id, app_id);
     let final_stats = match existing_vault {
         Some(ex) => {
-            let mut merged = ex;
+            let mut merged = ex.clone();
             merged.merge_with(&local_stats);
+            // Preserve previous updated_at when canonical content is unchanged to avoid churning MD5/disk
+            if ex.has_same_canonical_content(&merged) {
+                merged.updated_at = ex.updated_at;
+            }
             merged
         }
         None => local_stats,
@@ -1952,9 +2651,27 @@ fn sync_game_stats_to_gdrive_with_client(
 
     let _ = vault.save_stats(account_id, app_id, &final_stats);
 
+    let canonical_digest = final_stats.canonical_content_sha256();
+    if vault
+        .load_stats_synced_digest(account_id, app_id)
+        .as_deref()
+        == Some(canonical_digest.as_str())
+    {
+        vault.clear_pending_stats(account_id, app_id);
+        gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(vault), "daemon");
+        return StatsSyncOutcome::SkippedUnchanged;
+    }
+
     let Some(token_path) = resolve_token_path(steam_dir) else {
-        return false;
+        return StatsSyncOutcome::NotConfiguredOrEmpty;
     };
+
+    if gdrive_rate_limit::is_rate_limited_now() {
+        let _ = vault.mark_pending_stats(account_id, app_id);
+        gdrive_rate_limit::update_shared_pending_count(count_pending_sync_items(vault), "daemon");
+        return StatsSyncOutcome::DeferredRateLimited;
+    }
+
     let opts = DriveRequestOptions::background(25_000);
     let app_folder_id = match ensure_app_drive_folder_detailed(
         client,
@@ -1965,6 +2682,14 @@ fn sync_game_stats_to_gdrive_with_client(
     ) {
         Ok(id) => id,
         Err(e) => {
+            if e.is_rate_limited() {
+                let _ = vault.mark_pending_stats(account_id, app_id);
+                gdrive_rate_limit::update_shared_pending_count(
+                    count_pending_sync_items(vault),
+                    "daemon",
+                );
+                return StatsSyncOutcome::DeferredRateLimited;
+            }
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -1975,18 +2700,24 @@ fn sync_game_stats_to_gdrive_with_client(
                     ),
                 );
             }
-            return false;
+            return StatsSyncOutcome::Failed;
         }
     };
 
     let Ok(stats_bytes) = serde_json::to_vec_pretty(&final_stats) else {
-        return false;
+        return StatsSyncOutcome::Failed;
     };
 
     match client.run_with_auth_retry(&token_path, opts, |tok| {
         client.upload_file_detailed(tok, &app_folder_id, "stats.json", &stats_bytes, None)
     }) {
         Ok(_) => {
+            let _ = vault.save_stats_synced_digest(account_id, app_id, &canonical_digest);
+            vault.clear_pending_stats(account_id, app_id);
+            gdrive_rate_limit::update_shared_pending_count(
+                count_pending_sync_items(vault),
+                "daemon",
+            );
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -1998,9 +2729,17 @@ fn sync_game_stats_to_gdrive_with_client(
                     ),
                 );
             }
-            true
+            StatsSyncOutcome::Uploaded
         }
         Err(e) => {
+            if e.is_rate_limited() {
+                let _ = vault.mark_pending_stats(account_id, app_id);
+                gdrive_rate_limit::update_shared_pending_count(
+                    count_pending_sync_items(vault),
+                    "daemon",
+                );
+                return StatsSyncOutcome::DeferredRateLimited;
+            }
             if let Some(lp) = log_path {
                 crate::log_msg(
                     lp,
@@ -2011,7 +2750,7 @@ fn sync_game_stats_to_gdrive_with_client(
                     ),
                 );
             }
-            false
+            StatsSyncOutcome::Failed
         }
     }
 }
@@ -2251,6 +2990,185 @@ fn file_matches_remote(path: &Path, expected_size: u64, expected_md5: Option<&st
     }
 }
 
+fn compute_needed_pull_dirs_and_ensure_local_mirrors(
+    vault: &VaultStorage,
+    account_id: u32,
+    app_id: u32,
+    cloud_manifest: &AppManifest,
+    cloud_is_newer: bool,
+) -> (bool, HashSet<String>, HashSet<String>) {
+    let mut missing_files = HashSet::new();
+    let mut needed_dirs = HashSet::new();
+
+    for (rel_key, rec) in &cloud_manifest.files {
+        let vault_path = vault.resolve_file_disk_path(account_id, app_id, rel_key);
+        let vault_exists = vault_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let vault_matches_sha = vault
+            .read_save_file(account_id, app_id, rel_key)
+            .map(|b| b.len() as u64 == rec.raw_size && sha1_digest(&b) == rec.sha1)
+            .unwrap_or(false);
+
+        if vault_matches_sha {
+            // R04: Mirror from Vault to userdata/remote ONLY when root_token is empty
+            if rec.root_token.is_empty() {
+                if let (Some(sp), Some(vf)) = (vault.steam_path.as_ref(), vault_path.as_ref()) {
+                    let user_dest = sp
+                        .join("userdata")
+                        .join(account_id.to_string())
+                        .join(app_id.to_string())
+                        .join("remote")
+                        .join(rel_key);
+                    if !user_dest.exists() {
+                        if let Some(p) = user_dest.parent() {
+                            let _ = fs::create_dir_all(p);
+                        }
+                        let _ = fs::copy(vf, &user_dest);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Seed Vault from local game path if identical SHA-1 already exists locally (0 Drive calls)
+        let seeded_from_local = vault
+            .resolve_autocloud_local_path(account_id, app_id, &rec.root_token, rel_key)
+            .and_then(|lp| fs::read(lp).ok())
+            .filter(|b| b.len() as u64 == rec.raw_size && sha1_digest(b) == rec.sha1)
+            .and_then(|b| vault.write_save_file(account_id, app_id, rel_key, &b).ok())
+            .is_some();
+        if seeded_from_local {
+            continue;
+        }
+
+        // R03: Never overwrite existing local vault file when cloud_cn <= local_cn
+        if vault_exists && !cloud_is_newer {
+            continue;
+        }
+
+        missing_files.insert(rel_key.clone());
+        let norm = rel_key.replace('\\', "/");
+        let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() > 1 {
+            for depth in 1..segs.len() {
+                needed_dirs.insert(segs[..depth].join("/"));
+            }
+        }
+    }
+
+    let all_up_to_date = missing_files.is_empty();
+    (all_up_to_date, missing_files, needed_dirs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_stats_item_if_needed(
+    client: &DriveClient,
+    token_path: &Path,
+    item: &DriveFileItem,
+    account_id: u32,
+    app_id: u32,
+    vault: &VaultStorage,
+    cloud_is_newer: bool,
+    dl_opts: DriveRequestOptions,
+    rate_limited: &mut bool,
+    log_path: Option<&PathBuf>,
+) -> usize {
+    let vault_stats_path = vault.stats_path(account_id, app_id);
+    let matches = file_matches_remote(&vault_stats_path, item.size, item.md5_checksum.as_deref());
+    if !matches || cloud_is_newer {
+        match client.run_with_auth_retry(token_path, dl_opts, |tok| {
+            client.download_drive_file_detailed(tok, &item.id, dl_opts)
+        }) {
+            Ok(bytes) => {
+                if let Ok(cloud_stats) =
+                    serde_json::from_slice::<cr_common::stats::GameStatsData>(&bytes)
+                {
+                    let cloud_digest = cloud_stats.canonical_content_sha256();
+                    let final_stats = if let Some(ref sp) = vault.steam_path {
+                        if let Some(local_stats) =
+                            cr_common::stats::capture_local_game_stats(sp, account_id, app_id)
+                        {
+                            let mut merged = local_stats;
+                            merged.merge_with(&cloud_stats);
+                            merged
+                        } else {
+                            cloud_stats
+                        }
+                    } else {
+                        cloud_stats
+                    };
+
+                    let _ = vault.save_stats(account_id, app_id, &final_stats);
+                    if final_stats.canonical_content_sha256() == cloud_digest {
+                        let _ = vault.save_stats_synced_digest(account_id, app_id, &cloud_digest);
+                    }
+
+                    if let Some(ref sp) = vault.steam_path {
+                        if cr_common::stats::restore_local_game_stats(
+                            sp,
+                            account_id,
+                            app_id,
+                            &final_stats,
+                        )
+                        .is_ok()
+                        {
+                            if let Some(lp) = log_path {
+                                crate::log_msg(
+                                    lp,
+                                    &format!(
+                                        "[Google Drive] Conquistas e tempo de jogo restaurados com sucesso para app={}",
+                                        app_id
+                                    ),
+                                );
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if e.is_rate_limited() {
+                    *rate_limited = true;
+                }
+                if let Some(lp) = log_path {
+                    crate::log_msg(
+                        lp,
+                        &format!(
+                            "[Google Drive] AVISO: Falha ao baixar stats.json para app={}: {}",
+                            app_id,
+                            e.diagnostic()
+                        ),
+                    );
+                }
+            }
+        }
+    } else {
+        if let Some(vault_stats) = vault.load_stats(account_id, app_id) {
+            if vault.load_stats_synced_digest(account_id, app_id).is_none() {
+                let _ = vault.save_stats_synced_digest(
+                    account_id,
+                    app_id,
+                    &vault_stats.canonical_content_sha256(),
+                );
+            }
+            if let Some(ref sp) = vault.steam_path {
+                let bkv_path = sp
+                    .join("appcache")
+                    .join("stats")
+                    .join(format!("UserGameStats_{}_{}.bin", account_id, app_id));
+                if !bkv_path.exists() {
+                    let _ = cr_common::stats::restore_local_game_stats(
+                        sp,
+                        account_id,
+                        app_id,
+                        &vault_stats,
+                    );
+                }
+            }
+        }
+    }
+    0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pull_drive_folder_recursive(
     client: &DriveClient,
@@ -2261,10 +3179,19 @@ fn pull_drive_folder_recursive(
     app_id: u32,
     vault: &VaultStorage,
     cloud_manifest_ref: Option<&AppManifest>,
+    needed_dirs_ref: Option<&HashSet<String>>,
+    needed_files_ref: Option<&HashSet<String>>,
     cloud_is_newer: &mut bool,
     all_files_ok: &mut bool,
+    rate_limited: &mut bool,
     log_path: Option<&PathBuf>,
 ) -> usize {
+    if *rate_limited || gdrive_rate_limit::is_rate_limited_now() {
+        *rate_limited = true;
+        *all_files_ok = false;
+        return 0;
+    }
+
     let list_opts = DriveRequestOptions::background(30_000);
     let dl_opts = DriveRequestOptions::background(120_000);
     let items = match client.run_with_auth_retry(token_path, list_opts, |tok| {
@@ -2272,6 +3199,9 @@ fn pull_drive_folder_recursive(
     }) {
         Ok(it) => it,
         Err(e) => {
+            if e.is_rate_limited() {
+                *rate_limited = true;
+            }
             *all_files_ok = false;
             if let Some(lp) = log_path {
                 crate::log_msg(
@@ -2290,56 +3220,129 @@ fn pull_drive_folder_recursive(
 
     let mut synced_count = 0;
     let mut owned_cloud_manifest: Option<AppManifest> = None;
+    let mut owned_needed_dirs: Option<HashSet<String>> = None;
+    let mut owned_needed_files: Option<HashSet<String>> = None;
 
-    // Na raiz do app, lê manifest.tsv primeiro e persiste em cloud_manifest.tsv
-    // (sem sobrescrever manifest.tsv local antes de concluir e verificar os downloads!)
+    // Na raiz do app, lê manifest.tsv primeiro (reaproveitando cloud_manifest.tsv local se o MD5 bater!)
+    // para fazer short-circuit (0 listagens N+1) ou delta seletivo apenas nas subpastas modificadas.
     if rel_prefix.is_empty() {
         let mut parsed_opt = None;
         for item in &items {
             if item.mime_type != "application/vnd.google-apps.folder"
                 && item.name.eq_ignore_ascii_case("manifest.tsv")
             {
-                match client.run_with_auth_retry(token_path, dl_opts, |tok| {
-                    client.download_drive_file_detailed(tok, &item.id, dl_opts)
-                }) {
-                    Ok(bytes) => {
-                        let cloud_str = String::from_utf8_lossy(&bytes);
-                        let parsed = VaultStorage::parse_app_manifest_str(&cloud_str);
-                        let current_manifest = vault.load_and_reconcile_manifest(account_id, app_id);
-                        if parsed.change_number > current_manifest.change_number
-                            || !vault.manifest_path(account_id, app_id).exists()
-                        {
-                            *cloud_is_newer = parsed.change_number > current_manifest.change_number;
-                        }
-                        let _ = vault.save_cloud_manifest(account_id, app_id, &parsed);
-                        if let Ok(mut guard) = LAST_UPLOADED_MANIFEST.lock() {
-                            let map = guard.get_or_insert_with(HashMap::new);
-                            map.insert((account_id, app_id), sha1_digest(&bytes));
-                        }
-                        parsed_opt = Some(parsed);
+                let cloud_m_path = vault.cloud_manifest_path(account_id, app_id);
+                let reuse_local_cloud_m = file_matches_remote(
+                    &cloud_m_path,
+                    item.size,
+                    item.md5_checksum.as_deref(),
+                )
+                .then(|| vault.load_cloud_manifest(account_id, app_id))
+                .flatten();
+
+                if let Some(cached_parsed) = reuse_local_cloud_m {
+                    let current_manifest = vault.load_and_reconcile_manifest(account_id, app_id);
+                    if cached_parsed.change_number > current_manifest.change_number
+                        || !vault.manifest_path(account_id, app_id).exists()
+                    {
+                        *cloud_is_newer =
+                            cached_parsed.change_number > current_manifest.change_number;
                     }
-                    Err(e) => {
-                        *all_files_ok = false;
-                        if let Some(lp) = log_path {
-                            crate::log_msg(
-                                lp,
-                                &format!(
-                                    "[Google Drive] ERRO ao baixar manifest.tsv no pull de app={}: {}",
-                                    app_id,
-                                    e.diagnostic()
-                                ),
-                            );
+                    parsed_opt = Some(cached_parsed);
+                } else {
+                    match client.run_with_auth_retry(token_path, dl_opts, |tok| {
+                        client.download_drive_file_detailed(tok, &item.id, dl_opts)
+                    }) {
+                        Ok(bytes) => {
+                            let cloud_str = String::from_utf8_lossy(&bytes);
+                            let parsed = VaultStorage::parse_app_manifest_str(&cloud_str);
+                            let current_manifest =
+                                vault.load_and_reconcile_manifest(account_id, app_id);
+                            if parsed.change_number > current_manifest.change_number
+                                || !vault.manifest_path(account_id, app_id).exists()
+                            {
+                                *cloud_is_newer =
+                                    parsed.change_number > current_manifest.change_number;
+                            }
+                            let _ = vault.save_cloud_manifest(account_id, app_id, &parsed);
+                            if let Ok(mut guard) = LAST_UPLOADED_MANIFEST.lock() {
+                                let map = guard.get_or_insert_with(HashMap::new);
+                                map.insert((account_id, app_id), sha1_digest(&bytes));
+                            }
+                            parsed_opt = Some(parsed);
+                        }
+                        Err(e) => {
+                            if e.is_rate_limited() {
+                                *rate_limited = true;
+                            }
+                            *all_files_ok = false;
+                            if let Some(lp) = log_path {
+                                crate::log_msg(
+                                    lp,
+                                    &format!(
+                                        "[Google Drive] ERRO ao baixar manifest.tsv no pull de app={}: {}",
+                                        app_id,
+                                        e.diagnostic()
+                                    ),
+                                );
+                            }
+                            if *rate_limited {
+                                return 0;
+                            }
                         }
                     }
                 }
             }
         }
-        owned_cloud_manifest = parsed_opt;
+
+        if let Some(parsed) = parsed_opt {
+            let (all_up_to_date, missing_files, needed_dirs) =
+                compute_needed_pull_dirs_and_ensure_local_mirrors(
+                    vault,
+                    account_id,
+                    app_id,
+                    &parsed,
+                    *cloud_is_newer,
+                );
+            if all_up_to_date {
+                // Short-circuit: 0 subfolder listings, 0 save downloads! Process stats.json only if in root items.
+                for item in &items {
+                    if item.mime_type != "application/vnd.google-apps.folder"
+                        && item.name.eq_ignore_ascii_case("stats.json")
+                    {
+                        synced_count += pull_stats_item_if_needed(
+                            client,
+                            token_path,
+                            item,
+                            account_id,
+                            app_id,
+                            vault,
+                            *cloud_is_newer,
+                            dl_opts,
+                            rate_limited,
+                            log_path,
+                        );
+                    }
+                }
+                return synced_count;
+            }
+            owned_needed_dirs = Some(needed_dirs);
+            owned_needed_files = Some(missing_files);
+            owned_cloud_manifest = Some(parsed);
+        }
     }
 
     let active_cloud_manifest = owned_cloud_manifest.as_ref().or(cloud_manifest_ref);
+    let active_needed_dirs = owned_needed_dirs.as_ref().or(needed_dirs_ref);
+    let active_needed_files = owned_needed_files.as_ref().or(needed_files_ref);
 
     for item in items {
+        if *rate_limited || gdrive_rate_limit::is_rate_limited_now() {
+            *rate_limited = true;
+            *all_files_ok = false;
+            break;
+        }
+
         if item.mime_type == "application/vnd.google-apps.folder" {
             // Ignora pastas na nuvem cujo nome seja um token de raiz (ex: %WinMyDocuments%)
             if item.name.starts_with('%') && item.name.ends_with('%') {
@@ -2350,6 +3353,12 @@ fn pull_drive_folder_recursive(
             } else {
                 format!("{}/{}", rel_prefix, item.name)
             };
+            // Delta seletivo: se temos manifest.tsv, só descemos nas subpastas com arquivos faltantes/alterados!
+            if let Some(needed) = active_needed_dirs {
+                if !needed.contains(&next_prefix) {
+                    continue;
+                }
+            }
             synced_count += pull_drive_folder_recursive(
                 client,
                 token_path,
@@ -2359,8 +3368,11 @@ fn pull_drive_folder_recursive(
                 app_id,
                 vault,
                 active_cloud_manifest,
+                active_needed_dirs,
+                active_needed_files,
                 cloud_is_newer,
                 all_files_ok,
+                rate_limited,
                 log_path,
             );
         } else {
@@ -2381,88 +3393,25 @@ fn pull_drive_folder_recursive(
             }
 
             if rel_file.eq_ignore_ascii_case("stats.json") {
-                let vault_stats_path = vault.stats_path(account_id, app_id);
-                let matches =
-                    file_matches_remote(&vault_stats_path, item.size, item.md5_checksum.as_deref());
-                if !matches || *cloud_is_newer {
-                    match client.run_with_auth_retry(token_path, dl_opts, |tok| {
-                        client.download_drive_file_detailed(tok, &item.id, dl_opts)
-                    }) {
-                        Ok(bytes) => {
-                            if let Ok(cloud_stats) =
-                                serde_json::from_slice::<cr_common::stats::GameStatsData>(&bytes)
-                            {
-                                let final_stats = if let Some(ref sp) = vault.steam_path {
-                                    if let Some(local_stats) =
-                                        cr_common::stats::capture_local_game_stats(
-                                            sp, account_id, app_id,
-                                        )
-                                    {
-                                        let mut merged = local_stats;
-                                        merged.merge_with(&cloud_stats);
-                                        merged
-                                    } else {
-                                        cloud_stats
-                                    }
-                                } else {
-                                    cloud_stats
-                                };
-
-                                let _ = vault.save_stats(account_id, app_id, &final_stats);
-
-                                if let Some(ref sp) = vault.steam_path {
-                                    if cr_common::stats::restore_local_game_stats(
-                                        sp,
-                                        account_id,
-                                        app_id,
-                                        &final_stats,
-                                    )
-                                    .is_ok()
-                                    {
-                                        synced_count += 1;
-                                        if let Some(lp) = log_path {
-                                            crate::log_msg(
-                                                lp,
-                                                &format!(
-                                                    "[Google Drive] Conquistas e tempo de jogo restaurados com sucesso para app={}",
-                                                    app_id
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            if let Some(lp) = log_path {
-                                crate::log_msg(
-                                    lp,
-                                    &format!(
-                                        "[Google Drive] AVISO: Falha ao baixar stats.json para app={}: {}",
-                                        app_id,
-                                        e.diagnostic()
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(ref sp) = vault.steam_path {
-                    let bkv_path = sp
-                        .join("appcache")
-                        .join("stats")
-                        .join(format!("UserGameStats_{}_{}.bin", account_id, app_id));
-                    if !bkv_path.exists() {
-                        if let Some(vault_stats) = vault.load_stats(account_id, app_id) {
-                            let _ = cr_common::stats::restore_local_game_stats(
-                                sp,
-                                account_id,
-                                app_id,
-                                &vault_stats,
-                            );
-                        }
-                    }
-                }
+                synced_count += pull_stats_item_if_needed(
+                    client,
+                    token_path,
+                    &item,
+                    account_id,
+                    app_id,
+                    vault,
+                    *cloud_is_newer,
+                    dl_opts,
+                    rate_limited,
+                    log_path,
+                );
                 continue;
+            }
+
+            if let Some(needed_files) = active_needed_files {
+                if !needed_files.contains(&rel_file) {
+                    continue;
+                }
             }
 
             // Apenas arquivos sem root_token (root=0) pertencem a Steam\userdata\<acct>\<app>\remote.
@@ -2599,6 +3548,9 @@ fn pull_drive_folder_recursive(
                     }
                 }
                 Err(e) => {
+                    if e.is_rate_limited() {
+                        *rate_limited = true;
+                    }
                     *all_files_ok = false;
                     if let Some(lp) = log_path {
                         crate::log_msg(
@@ -2610,6 +3562,9 @@ fn pull_drive_folder_recursive(
                                 e.diagnostic()
                             ),
                         );
+                    }
+                    if *rate_limited {
+                        break;
                     }
                 }
             }
@@ -2626,6 +3581,18 @@ pub fn pull_app_from_gdrive(
     vault: &VaultStorage,
     log_path: Option<&PathBuf>,
 ) -> bool {
+    let client = DriveClient::with_source("daemon");
+    pull_app_from_gdrive_with_client(&client, steam_dir, account_id, app_id, vault, log_path)
+}
+
+pub(crate) fn pull_app_from_gdrive_with_client(
+    client: &DriveClient,
+    steam_dir: &Path,
+    account_id: u32,
+    app_id: u32,
+    vault: &VaultStorage,
+    log_path: Option<&PathBuf>,
+) -> bool {
     if is_invalid_sync_target(account_id, app_id) {
         return false;
     }
@@ -2634,8 +3601,29 @@ pub fn pull_app_from_gdrive(
         return false;
     }
 
+    if gdrive_rate_limit::is_rate_limited_now() {
+        return false;
+    }
+
+    let Some(_xproc_lease) = gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+        account_id,
+        app_id,
+        "pull",
+        "daemon",
+    ) else {
+        return false;
+    };
+
     if vault.pending_manifest_path(account_id, app_id).is_file() {
-        let _ = flush_pending_manifest_for_app(steam_dir, account_id, app_id, vault, log_path);
+        let _ = flush_pending_manifest_for_app_with_client(
+            client,
+            steam_dir,
+            account_id,
+            app_id,
+            vault,
+            DriveRequestOptions::background(20_000),
+            log_path,
+        );
     }
 
     let key = (account_id, app_id);
@@ -2665,7 +3653,6 @@ pub fn pull_app_from_gdrive(
     let Some(token_path) = resolve_token_path(steam_dir) else {
         return false;
     };
-    let client = DriveClient::new_default();
     let opts = DriveRequestOptions::background(20_000);
 
     let root_id = match client.run_with_auth_retry(&token_path, opts, |tok| {
@@ -2741,8 +3728,9 @@ pub fn pull_app_from_gdrive(
 
     let mut cloud_is_newer = false;
     let mut all_files_ok = true;
+    let mut rate_limited = false;
     let count = pull_drive_folder_recursive(
-        &client,
+        client,
         &token_path,
         &app_folder_id,
         "",
@@ -2750,8 +3738,11 @@ pub fn pull_app_from_gdrive(
         app_id,
         vault,
         None,
+        None,
+        None,
         &mut cloud_is_newer,
         &mut all_files_ok,
+        &mut rate_limited,
         log_path,
     );
 
@@ -2840,7 +3831,11 @@ pub fn start_background_pull_all(
             return;
         };
 
-        let client = DriveClient::new_default();
+        if gdrive_rate_limit::is_rate_limited_now() || SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return;
+        }
+
+        let client = DriveClient::with_source("daemon");
         let opts = DriveRequestOptions::background(25_000);
 
         let root_id = match client.run_with_auth_retry(&token_path, opts, |tok| {
@@ -2914,6 +3909,11 @@ pub fn start_background_pull_all(
         let now = Instant::now();
 
         for item in app_folders {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                || gdrive_rate_limit::is_rate_limited_now()
+            {
+                break;
+            }
             if item.mime_type != "application/vnd.google-apps.folder" {
                 continue;
             }
@@ -2923,6 +3923,11 @@ pub fn start_background_pull_all(
             if is_system_app_id_local(app_id)
                 || !managed_set.contains(&app_id)
                 || has_active_upload_for_app(account_id, app_id)
+                || gdrive_rate_limit::is_cross_process_transfer_active(
+                    account_id,
+                    app_id,
+                    Some("daemon"),
+                )
             {
                 continue;
             }
@@ -2941,6 +3946,15 @@ pub fn start_background_pull_all(
             if recently_pulled {
                 continue;
             }
+
+            let Some(_xproc_lease) = gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+                account_id,
+                app_id,
+                "pull",
+                "daemon",
+            ) else {
+                continue;
+            };
 
             let key = (account_id, app_id);
             let acquired = {
@@ -2978,6 +3992,7 @@ pub fn start_background_pull_all(
 
             let mut cloud_is_newer = false;
             let mut all_files_ok = true;
+            let mut rate_limited = false;
             let count = pull_drive_folder_recursive(
                 &client,
                 &token_path,
@@ -2987,10 +4002,17 @@ pub fn start_background_pull_all(
                 app_id,
                 &vault,
                 None,
+                None,
+                None,
                 &mut cloud_is_newer,
                 &mut all_files_ok,
+                &mut rate_limited,
                 log_path.as_ref(),
             );
+
+            if rate_limited {
+                break;
+            }
 
             if !vault.try_promote_cloud_manifest_if_complete(account_id, app_id) && all_files_ok {
                 let manifest = vault.load_and_reconcile_manifest(account_id, app_id);
@@ -3034,7 +4056,6 @@ mod tests {
     use cr_proto::md5::md5_hex;
     use std::sync::atomic::AtomicUsize;
 
-    static GDRIVE_MOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
     static MOCK_INSTANCE_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
     #[derive(Clone)]
@@ -3065,6 +4086,10 @@ mod tests {
         active_token: String,
         expire_token_after_uploads: Option<usize>,
         uploads_completed: usize,
+        // Rate-limit & telemetry fields for S-10..S-14
+        rate_limit_after_uploads: Option<usize>,
+        uploaded_file_names: Vec<String>,
+        listed_folder_ids: Vec<String>,
     }
 
     struct MockDriveTransport {
@@ -3287,8 +4312,10 @@ mod tests {
                 let mut st = self.state.lock().unwrap();
                 if name_filter.is_none() && only_folders {
                     st.folder_listings += 1;
+                    st.listed_folder_ids.push(parent.clone());
                 } else if name_filter.is_none() {
                     st.file_listings += 1;
+                    st.listed_folder_ids.push(parent.clone());
                 } else if only_files {
                     st.individual_file_searches += 1;
                 }
@@ -3378,6 +4405,17 @@ mod tests {
             {
                 let (name, parent_opt, payload) = parse_multipart_upload(body);
                 let mut st = self.state.lock().unwrap();
+                if let Some(rl_after) = st.rate_limit_after_uploads {
+                    if st.uploads_completed >= rl_after {
+                        return Ok(HttpResponse {
+                            status: 403,
+                            location: None,
+                            retry_after_secs: None,
+                            body: br#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}"#
+                                .to_vec(),
+                        });
+                    }
+                }
                 if name == "manifest.tsv" && st.fail_manifest_upload_503 {
                     return Ok(HttpResponse {
                         status: 503,
@@ -3402,6 +4440,7 @@ mod tests {
                     }
                 }
 
+                let uploaded_name = name.clone();
                 let file_id = if method == "PATCH" {
                     let rest = path.strip_prefix("/upload/drive/v3/files/").unwrap();
                     let fid = rest.split('?').next().unwrap_or("").to_string();
@@ -3434,6 +4473,7 @@ mod tests {
                     id
                 };
                 st.uploads_completed += 1;
+                st.uploaded_file_names.push(uploaded_name);
                 let md5 = md5_hex(&payload);
                 return Ok(HttpResponse {
                     status: 200,
@@ -3459,8 +4499,17 @@ mod tests {
     }
 
     fn setup_test_env(tag: &str) -> (PathBuf, PathBuf, VaultStorage, PathBuf) {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
         cr_common::gdrive::clear_folder_cache();
         cr_common::gdrive::clear_token_cache();
+        gdrive_rate_limit::set_shared_state_path_override(Some(
+            std::env::temp_dir().join(format!(
+                "ck_svc_rl_{}_{}.json",
+                tag,
+                std::process::id()
+            )),
+        ));
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
         record_cloud_probe_result(true);
         let base = std::env::temp_dir().join(format!(
             "ck_gdrive_svc_{}_{}",
@@ -3483,7 +4532,7 @@ mod tests {
 
     #[test]
     fn test_probe_partially_populated_folder_without_manifest_does_not_recurse() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("probe_partial_s1");
         let acct = 510001u32;
         let app = 610001u32;
@@ -3526,7 +4575,7 @@ mod tests {
 
     #[test]
     fn test_probe_respects_active_upload_and_coalesces_retries() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("probe_coalesce_s2");
         let acct = 510002u32;
         let app = 610002u32;
@@ -3601,7 +4650,7 @@ mod tests {
 
     #[test]
     fn test_batch_upload_deep_6_level_folders_hundreds_of_files_no_bursts() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("deep_batch_s3");
         let acct = 510003u32;
         let app = 610003u32;
@@ -3669,7 +4718,7 @@ mod tests {
 
     #[test]
     fn test_batch_upload_manifest_failure_queues_pending_and_recovers_with_diagnostics() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("pending_recover_s4");
         let acct = 510004u32;
         let app = 610004u32;
@@ -3731,7 +4780,7 @@ mod tests {
 
     #[test]
     fn test_pending_manifest_flush_respects_cn_monotonicity() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("pending_mono_s5");
         let acct = 510005u32;
         let app = 610005u32;
@@ -3777,7 +4826,7 @@ mod tests {
 
     #[test]
     fn test_shutdown_drain_flushes_pending_manifest_within_deadline() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("shutdown_drain_s6");
         let acct = 510006u32;
         let app = 610006u32;
@@ -3829,7 +4878,7 @@ mod tests {
 
     #[test]
     fn test_gdrive_rejects_account_id_zero_and_system_app_ids() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("reject_zero_sys_s7");
         let mock = Arc::new(MockDriveTransport::new());
         let client = DriveClient::with_transport_and_sleeper(mock.clone(), Arc::new(|_| {}));
@@ -3927,7 +4976,7 @@ mod tests {
 
     #[test]
     fn test_batch_upload_mid_batch_401_refreshes_and_completes_all_files() {
-        let _lock = GDRIVE_MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, steam_dir, vault, log_path) = setup_test_env("mid_batch_401_s8");
         let acct = 510008u32;
         let app = 610008u32;
@@ -3971,6 +5020,461 @@ mod tests {
         // All 12 save files + manifest.tsv uploaded
         assert_eq!(st.uploads_completed, 13);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s10_pull_short_circuits_35_subfolders_and_fetches_only_changed_delta() {
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, steam_dir, vault, log_path) = setup_test_env("s10_oni_35_dirs");
+        let acct = 510010u32;
+        let app = 457140u32;
+
+        let mock = Arc::new(MockDriveTransport::new());
+        let root_id = mock.add_folder("root", "ChronoKeep");
+        let acct_id = mock.add_folder(&root_id, &acct.to_string());
+        let app_fld = mock.add_folder(&acct_id, &app.to_string());
+
+        // Populate 35 subfolders x 3 files = 105 files in both Drive (v1.0.x-v1.2.0 layout) and local Vault
+        let mut cloud_manifest = AppManifest {
+            change_number: 10,
+            app_build_id: 500,
+            default_root_token: String::new(),
+            files: HashMap::new(),
+        };
+        let mut sub_folder_ids = Vec::new();
+        let mut target_sub_file_ids = Vec::new();
+        for d in 0..35 {
+            let sub_name = format!("colony_{:02}", d);
+            let sub_id = mock.add_folder(&app_fld, &sub_name);
+            sub_folder_ids.push((sub_name.clone(), sub_id.clone()));
+            for f in 0..3 {
+                let fname = format!("cycle_{}.sav", f);
+                let rel = format!("{}/{}", sub_name, fname);
+                let payload = format!("ONI_SAVE_D{}_F{}_V1", d, f).into_bytes();
+                let fid = mock.add_file(&sub_id, &fname, &payload);
+                if d == 17 && f < 2 {
+                    target_sub_file_ids.push((rel.clone(), fid));
+                }
+                let sha = vault.write_save_file(acct, app, &rel, &payload).unwrap();
+                cloud_manifest.files.insert(
+                    rel.clone(),
+                    cr_proto::cloud_messages::CloudFileRecord {
+                        filename: rel,
+                        root_token: String::new(),
+                        sha1: sha,
+                        timestamp: 1_700_000_000,
+                        raw_size: payload.len() as u64,
+                        persist_state: 0,
+                        platforms_to_sync: 0xFFFF_FFFF,
+                    },
+                );
+            }
+        }
+        let m_bytes = VaultStorage::serialize_app_manifest(&cloud_manifest).into_bytes();
+        let manifest_fid = mock.add_file(&app_fld, "manifest.tsv", &m_bytes);
+        vault.save_manifest(acct, app, &cloud_manifest).unwrap();
+        vault.save_cloud_manifest(acct, app, &cloud_manifest).unwrap();
+
+        let client = DriveClient::with_transport_and_sleeper(mock.clone(), Arc::new(|_| {}));
+
+        // 1) Up-to-date pull (cloud_cn == local_cn, all 105 files intact): 0 subfolder listings, 0 file downloads!
+        assert!(pull_app_from_gdrive_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            &vault,
+            Some(&log_path)
+        ));
+        {
+            let st = mock.state.lock().unwrap();
+            assert_eq!(
+                st.file_listings, 1,
+                "must list ONLY app root folder, 0 subfolder listings! listed={:?}",
+                st.listed_folder_ids
+            );
+            assert_eq!(
+                st.downloads, 0,
+                "manifest.tsv MD5 matches local cloud_manifest.tsv -> 0 downloads!"
+            );
+        }
+
+        // 2) Remote advances CN=11 modifying 2 files inside colony_17 only -> selective delta lists ONLY colony_17 and downloads ONLY those 2 files!
+        let mut updated_manifest = cloud_manifest.clone();
+        updated_manifest.change_number = 11;
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.file_listings = 0;
+            st.downloads = 0;
+            st.listed_folder_ids.clear();
+            for (idx, (rel, fid)) in target_sub_file_ids.iter().enumerate() {
+                let new_bytes = format!("ONI_SAVE_COLONY17_UPDATED_{}", idx).into_bytes();
+                st.entries.get_mut(fid).unwrap().content = new_bytes.clone();
+                let rec = updated_manifest.files.get_mut(rel).unwrap();
+                rec.sha1 = sha1_digest(&new_bytes);
+                rec.raw_size = new_bytes.len() as u64;
+            }
+            let new_m_bytes = VaultStorage::serialize_app_manifest(&updated_manifest).into_bytes();
+            st.entries.get_mut(&manifest_fid).unwrap().content = new_m_bytes;
+        }
+
+        assert!(pull_app_from_gdrive_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            &vault,
+            Some(&log_path)
+        ));
+        {
+            let st = mock.state.lock().unwrap();
+            // Root listing + ONLY colony_17 listing = 2 total (NOT 36!)
+            assert_eq!(
+                st.file_listings, 2,
+                "selective delta must list ONLY root + 1 changed subfolder, got {}",
+                st.file_listings
+            );
+            // manifest.tsv + 2 modified files = 3 downloads (NOT 106!)
+            assert_eq!(
+                st.downloads, 3,
+                "selective delta must download ONLY manifest.tsv + 2 changed saves, got {}",
+                st.downloads
+            );
+        }
+        assert_eq!(
+            vault.read_save_file(acct, app, "colony_17/cycle_0.sav").unwrap(),
+            b"ONI_SAVE_COLONY17_UPDATED_0".to_vec()
+        );
+        assert_eq!(
+            vault.read_save_file(acct, app, "colony_17/cycle_1.sav").unwrap(),
+            b"ONI_SAVE_COLONY17_UPDATED_1".to_vec()
+        );
+        assert_eq!(vault.load_manifest_raw(acct, app).change_number, 11);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s11_batch_upload_never_uploads_stats_and_skips_unchanged_saves() {
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, steam_dir, vault, log_path) = setup_test_env("s11_no_stats_dedup");
+        let acct = 510011u32;
+        let app = 610011u32;
+
+        // Seed real local Steam playtime/stats so capture_local_game_stats would find data if called
+        let lc_path = steam_dir
+            .join("userdata")
+            .join(acct.to_string())
+            .join("config")
+            .join("localconfig.vdf");
+        fs::create_dir_all(lc_path.parent().unwrap()).unwrap();
+        let vdf = cr_common::stats::update_localconfig_playtime("", app, 120, 1_730_000_000);
+        fs::write(&lc_path, vdf).unwrap();
+
+        let mock = Arc::new(MockDriveTransport::new());
+        let client = DriveClient::with_transport_and_sleeper(mock.clone(), Arc::new(|_| {}));
+
+        let save_bytes = b"GAMEPLAY_AUTOSAVE_V1".to_vec();
+        vault
+            .write_save_file(acct, app, "slot0.sav", &save_bytes)
+            .unwrap();
+
+        // 1st batch upload during gameplay: uploads slot0.sav + manifest.tsv, NEVER stats.json!
+        let out1 = run_batch_upload_locked_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            0,
+            1,
+            100,
+            vec![("slot0.sav".to_string(), save_bytes.clone())],
+            Vec::new(),
+            &vault,
+            Some(&log_path),
+            false,
+        );
+        assert!(matches!(out1, BatchUploadOutcome::Succeeded(_)));
+        {
+            let st = mock.state.lock().unwrap();
+            assert!(
+                !st.uploaded_file_names.iter().any(|n| n == "stats.json"),
+                "AC-04 violated: stats.json must NEVER be uploaded during gameplay batch! names={:?}",
+                st.uploaded_file_names
+            );
+            assert_eq!(st.uploads_completed, 2); // slot0.sav + manifest.tsv
+        }
+
+        // 2nd batch upload with identical save content -> 0 file uploads!
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.uploads_completed = 0;
+            st.uploaded_file_names.clear();
+        }
+        let out2 = run_batch_upload_locked_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            1,
+            2,
+            100,
+            vec![("slot0.sav".to_string(), save_bytes)],
+            Vec::new(),
+            &vault,
+            Some(&log_path),
+            false,
+        );
+        assert!(matches!(out2, BatchUploadOutcome::Succeeded(_)));
+        assert_eq!(
+            mock.state.lock().unwrap().uploads_completed,
+            0,
+            "AC-03 violated: re-uploading identical save must perform 0 uploads"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s12_stats_canonical_dedup_and_strict_saves_before_stats_priority() {
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, steam_dir, vault, log_path) = setup_test_env("s12_stats_priority");
+        let acct = 510012u32;
+        let app = 610012u32;
+
+        // Seed localconfig.vdf with playtime
+        let lc_path = steam_dir
+            .join("userdata")
+            .join(acct.to_string())
+            .join("config")
+            .join("localconfig.vdf");
+        fs::create_dir_all(lc_path.parent().unwrap()).unwrap();
+        fs::write(
+            &lc_path,
+            cr_common::stats::update_localconfig_playtime("", app, 240, 1_730_500_000),
+        )
+        .unwrap();
+
+        let mock = Arc::new(MockDriveTransport::new());
+        let client = DriveClient::with_transport_and_sleeper(mock.clone(), Arc::new(|_| {}));
+
+        // 1st sync_game_stats_to_gdrive_with_client uploads stats.json and saves stats.synced.sha256
+        let res1 = sync_game_stats_to_gdrive_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            &vault,
+            Some(&log_path),
+        );
+        assert_eq!(res1, StatsSyncOutcome::Uploaded);
+        assert!(vault.load_stats_synced_digest(acct, app).is_some());
+
+        // 2nd call with identical stats (even if updated_at ticks) performs 0 HTTP calls!
+        let calls_before = mock.state.lock().unwrap().http_calls;
+        let res2 = sync_game_stats_to_gdrive_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            &vault,
+            Some(&log_path),
+        );
+        assert_eq!(res2, StatsSyncOutcome::SkippedUnchanged);
+        assert_eq!(
+            mock.state.lock().unwrap().http_calls,
+            calls_before,
+            "AC-05 violated: unchanged stats must perform 0 HTTP calls"
+        );
+
+        // Priority test (AC-06): simultaneously queue pending_upload.json + pending_stats.flag (with real change)
+        fs::write(
+            &lc_path,
+            cr_common::stats::update_localconfig_playtime("", app, 300, 1_730_600_000),
+        )
+        .unwrap();
+        vault
+            .write_save_file(acct, app, "priority.sav", b"PRIORITY_SAVE_BYTES")
+            .unwrap();
+        vault
+            .save_pending_upload(
+                acct,
+                app,
+                &PendingUploadIntent {
+                    base_cn: 0,
+                    assigned_cn: 1,
+                    app_build_id: 1,
+                    pending_files: vec!["priority.sav".into()],
+                    deleted_files: Vec::new(),
+                    created_at_unix: now_unix(),
+                },
+            )
+            .unwrap();
+        vault.mark_pending_stats(acct, app).unwrap();
+
+        let report = process_pending_sync_cycle_with_client(
+            &client,
+            &steam_dir,
+            &vault,
+            Some(acct),
+            Some(&log_path),
+        );
+        assert_eq!(report.uploads_flushed, 1);
+        assert_eq!(report.stats_flushed, 1);
+        assert_eq!(report.remaining_pending, 0);
+        assert_eq!(
+            report.order_trace,
+            vec![
+                format!("upload:{}:{}", acct, app),
+                format!("stats:{}:{}", acct, app)
+            ],
+            "AC-06 violated: saves MUST be processed strictly before stats!"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s13_rate_limit_mid_batch_defers_cleanly_and_recovers_without_data_loss() {
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, steam_dir, vault, log_path) = setup_test_env("s13_rl_recovery");
+        let acct = 510013u32;
+        let app = 610013u32;
+
+        let mock = Arc::new(MockDriveTransport::new());
+        // Trigger 403 rateLimitExceeded after 1 upload completes
+        mock.state.lock().unwrap().rate_limit_after_uploads = Some(1);
+        let client = DriveClient::with_transport_and_sleeper(mock.clone(), Arc::new(|_| {}));
+
+        let mut files = Vec::new();
+        for i in 0..6 {
+            let rel = format!("dir/save_{}.sav", i);
+            let data = format!("IMPORTANT_SAVE_{}", i).into_bytes();
+            vault.write_save_file(acct, app, &rel, &data).unwrap();
+            files.push((rel, data));
+        }
+
+        // Batch upload hits 403 rateLimitExceeded mid-way -> aborts immediately, activates global pause, saves pending_upload.json, does NOT publish manifest.tsv
+        let outcome = run_batch_upload_locked_with_client(
+            &client,
+            &steam_dir,
+            acct,
+            app,
+            0,
+            1,
+            777,
+            files,
+            Vec::new(),
+            &vault,
+            Some(&log_path),
+            false,
+        );
+        assert!(matches!(outcome, BatchUploadOutcome::Deferred));
+        assert!(gdrive_rate_limit::is_rate_limited_now());
+        assert!(vault.load_pending_upload(acct, app).is_some());
+        assert!(
+            !mock
+                .state
+                .lock()
+                .unwrap()
+                .uploaded_file_names
+                .iter()
+                .any(|n| n == "manifest.tsv"),
+            "manifest.tsv must NOT be published on partial rate-limited batch"
+        );
+
+        // Running pending cycle while still paused makes 0 HTTP calls
+        let calls_paused = mock.state.lock().unwrap().http_calls;
+        let paused_rep = process_pending_sync_cycle_with_client(
+            &client,
+            &steam_dir,
+            &vault,
+            Some(acct),
+            Some(&log_path),
+        );
+        assert!(paused_rep.stopped_by_rate_limit);
+        assert_eq!(mock.state.lock().unwrap().http_calls, calls_paused);
+
+        // Pause expires & Drive recovers -> worker resumes and finishes 100% of saves + manifest.tsv
+        mock.state.lock().unwrap().rate_limit_after_uploads = None;
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let rec_rep = process_pending_sync_cycle_with_client(
+            &client,
+            &steam_dir,
+            &vault,
+            Some(acct),
+            Some(&log_path),
+        );
+        assert_eq!(rec_rep.uploads_flushed, 1);
+        assert_eq!(rec_rep.remaining_pending, 0);
+        assert!(vault.load_pending_upload(acct, app).is_none());
+        assert_eq!(vault.load_manifest_raw(acct, app).change_number, 1);
+        assert_eq!(vault.load_manifest_raw(acct, app).files.len(), 6);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s14_shutdown_under_active_rate_limit_returns_fast_and_preserves_pending() {
+        let _lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, steam_dir, vault, log_path) = setup_test_env("s14_shutdown_rl");
+        let acct = 510014u32;
+        let app = 610014u32;
+
+        // Register drain context with pending upload + pending manifest
+        let pending_m = AppManifest {
+            change_number: 5,
+            app_build_id: 1,
+            default_root_token: String::new(),
+            files: HashMap::new(),
+        };
+        vault.save_pending_manifest(acct, app, &pending_m).unwrap();
+        vault
+            .save_pending_upload(
+                acct,
+                app,
+                &PendingUploadIntent {
+                    base_cn: 5,
+                    assigned_cn: 6,
+                    app_build_id: 1,
+                    pending_files: vec!["save.sav".into()],
+                    deleted_files: Vec::new(),
+                    created_at_unix: now_unix(),
+                },
+            )
+            .unwrap();
+        register_drain_context(steam_dir.clone(), vault.clone());
+
+        // Activate a 120s global rate limit pause
+        let dto = gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(120),
+            "daemon",
+        );
+        assert!(dto.paused && dto.remaining_secs >= 119);
+
+        // wait_for_all_uploads(25s) must return cleanly in < 2s (not hang 120s or 25s!)
+        let start = Instant::now();
+        wait_for_all_uploads(Duration::from_secs(25), Some(&log_path));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "AC-14 violated: shutdown under rate limit took {:?}",
+            elapsed
+        );
+
+        // Pending items remain safely persisted on disk for next Steam session!
+        assert!(vault.pending_manifest_path(acct, app).is_file());
+        assert!(vault.pending_upload_path(acct, app).is_file());
+
+        // Cleanup global state
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        vault.clear_pending_manifest(acct, app);
+        vault.clear_pending_upload(acct, app);
+        clear_pending_manifest_in_memory(acct, app);
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
         let _ = fs::remove_dir_all(&base);
     }
 }

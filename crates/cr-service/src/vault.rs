@@ -4,11 +4,22 @@
 
 use cr_proto::cloud_messages::{sanitize_rel_path, CloudFileRecord};
 use cr_proto::sha1::sha1_digest;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PendingUploadIntent {
+    pub base_cn: u64,
+    pub assigned_cn: u64,
+    pub app_build_id: u64,
+    pub pending_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub created_at_unix: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct AppManifest {
@@ -132,6 +143,166 @@ impl VaultStorage {
     }
 
     pub fn list_pending_manifest_apps(&self, filter_account: Option<u32>) -> Vec<(u32, u32)> {
+        self.list_apps_with_marker_file("pending_manifest.tsv", filter_account)
+    }
+
+    pub fn pending_upload_path(&self, account_id: u32, app_id: u32) -> PathBuf {
+        self.app_dir(account_id, app_id).join("pending_upload.json")
+    }
+
+    pub fn save_pending_upload(
+        &self,
+        account_id: u32,
+        app_id: u32,
+        intent: &PendingUploadIntent,
+    ) -> std::io::Result<()> {
+        let dir = self.app_dir(account_id, app_id);
+        fs::create_dir_all(&dir)?;
+
+        let merged = if let Some(existing) = self.load_pending_upload(account_id, app_id) {
+            let mut pending_set: BTreeSet<String> = existing.pending_files.into_iter().collect();
+            let mut deleted_set: BTreeSet<String> = existing.deleted_files.into_iter().collect();
+
+            for f in &intent.pending_files {
+                let clean = sanitize_rel_path(f);
+                if !clean.is_empty() {
+                    deleted_set.remove(&clean);
+                    pending_set.insert(clean);
+                }
+            }
+            for d in &intent.deleted_files {
+                let clean = sanitize_rel_path(d);
+                if !clean.is_empty() {
+                    pending_set.remove(&clean);
+                    deleted_set.insert(clean);
+                }
+            }
+
+            PendingUploadIntent {
+                base_cn: if existing.base_cn == 0 {
+                    intent.base_cn
+                } else if intent.base_cn == 0 {
+                    existing.base_cn
+                } else {
+                    existing.base_cn.min(intent.base_cn)
+                },
+                assigned_cn: existing.assigned_cn.max(intent.assigned_cn),
+                app_build_id: if intent.app_build_id != 0 {
+                    intent.app_build_id
+                } else {
+                    existing.app_build_id
+                },
+                pending_files: pending_set.into_iter().collect(),
+                deleted_files: deleted_set.into_iter().collect(),
+                created_at_unix: if existing.created_at_unix > 0 {
+                    existing.created_at_unix
+                } else if intent.created_at_unix > 0 {
+                    intent.created_at_unix
+                } else {
+                    now_unix()
+                },
+            }
+        } else {
+            let mut pending_set = BTreeSet::new();
+            let mut deleted_set = BTreeSet::new();
+            for f in &intent.pending_files {
+                let clean = sanitize_rel_path(f);
+                if !clean.is_empty() {
+                    pending_set.insert(clean);
+                }
+            }
+            for d in &intent.deleted_files {
+                let clean = sanitize_rel_path(d);
+                if !clean.is_empty() {
+                    pending_set.remove(&clean);
+                    deleted_set.insert(clean);
+                }
+            }
+            PendingUploadIntent {
+                base_cn: intent.base_cn,
+                assigned_cn: intent.assigned_cn,
+                app_build_id: intent.app_build_id,
+                pending_files: pending_set.into_iter().collect(),
+                deleted_files: deleted_set.into_iter().collect(),
+                created_at_unix: if intent.created_at_unix > 0 {
+                    intent.created_at_unix
+                } else {
+                    now_unix()
+                },
+            }
+        };
+
+        let bytes = serde_json::to_vec(&merged)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        write_bytes_atomic(&self.pending_upload_path(account_id, app_id), &bytes)
+    }
+
+    pub fn load_pending_upload(&self, account_id: u32, app_id: u32) -> Option<PendingUploadIntent> {
+        let path = self.pending_upload_path(account_id, app_id);
+        let content = read_string_with_retry(&path)?;
+        serde_json::from_str::<PendingUploadIntent>(&content).ok()
+    }
+
+    pub fn clear_pending_upload(&self, account_id: u32, app_id: u32) {
+        let _ = fs::remove_file(self.pending_upload_path(account_id, app_id));
+    }
+
+    pub fn list_pending_upload_apps(&self, filter_account: Option<u32>) -> Vec<(u32, u32)> {
+        self.list_apps_with_marker_file("pending_upload.json", filter_account)
+    }
+
+    pub fn pending_stats_flag_path(&self, account_id: u32, app_id: u32) -> PathBuf {
+        self.app_dir(account_id, app_id).join("pending_stats.flag")
+    }
+
+    pub fn mark_pending_stats(&self, account_id: u32, app_id: u32) -> std::io::Result<()> {
+        let dir = self.app_dir(account_id, app_id);
+        fs::create_dir_all(&dir)?;
+        write_bytes_atomic(&self.pending_stats_flag_path(account_id, app_id), b"1")
+    }
+
+    pub fn clear_pending_stats(&self, account_id: u32, app_id: u32) {
+        let _ = fs::remove_file(self.pending_stats_flag_path(account_id, app_id));
+    }
+
+    pub fn list_pending_stats_apps(&self, filter_account: Option<u32>) -> Vec<(u32, u32)> {
+        self.list_apps_with_marker_file("pending_stats.flag", filter_account)
+    }
+
+    pub fn stats_synced_digest_path(&self, account_id: u32, app_id: u32) -> PathBuf {
+        self.app_dir(account_id, app_id).join("stats.synced.sha256")
+    }
+
+    pub fn load_stats_synced_digest(&self, account_id: u32, app_id: u32) -> Option<String> {
+        let path = self.stats_synced_digest_path(account_id, app_id);
+        let raw = read_string_with_retry(&path)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn save_stats_synced_digest(
+        &self,
+        account_id: u32,
+        app_id: u32,
+        digest: &str,
+    ) -> std::io::Result<()> {
+        let dir = self.app_dir(account_id, app_id);
+        fs::create_dir_all(&dir)?;
+        write_bytes_atomic(
+            &self.stats_synced_digest_path(account_id, app_id),
+            digest.trim().as_bytes(),
+        )
+    }
+
+    fn list_apps_with_marker_file(
+        &self,
+        marker_filename: &str,
+        filter_account: Option<u32>,
+    ) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         let Ok(acct_entries) = fs::read_dir(&self.vault_root) else {
             return out;
@@ -178,7 +349,7 @@ impl VaultStorage {
                 if matches!(app_id, 0 | 7 | 760 | 241100 | 241300) {
                     continue;
                 }
-                if app_ent.path().join("pending_manifest.tsv").is_file() {
+                if app_ent.path().join(marker_filename).is_file() {
                     out.push((acct_id, app_id));
                 }
             }
@@ -1089,6 +1260,51 @@ impl VaultStorage {
     }
 }
 
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp_path = path.with_extension("tmp");
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    match fs::write(path, data) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(write_err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(last_err.unwrap_or(write_err))
+        }
+    }
+}
+
+fn read_string_with_retry(path: &Path) -> Option<String> {
+    let mut content = fs::read_to_string(path);
+    if content.is_err() && path.exists() {
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            content = fs::read_to_string(path);
+            if content.is_ok() {
+                break;
+            }
+        }
+    }
+    content.ok()
+}
+
 fn collect_files_recursive(base: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
     cr_common::fs_utils::collect_files_recursive(base, current, out);
 }
@@ -1294,6 +1510,83 @@ mod tests {
         // (c) Two real accounts (one in vault, one in steam/userdata) -> sorted both
         fs::create_dir_all(steam_dir.join("userdata").join("99887766")).unwrap();
         assert_eq!(vault.discover_real_accounts(), vec![99887766, 182447275]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s9_pending_upload_stats_flag_and_digest_consolidation_and_valve_filtering() {
+        let base = std::env::temp_dir().join(format!(
+            "ck_pending_s9_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let vault = VaultStorage::new(base.join("vault"), None);
+
+        let acct = 182447275u32;
+        let app = 457140u32;
+
+        // First intent: upload a.sav, b.sav; delete old.sav
+        let intent1 = PendingUploadIntent {
+            base_cn: 5,
+            assigned_cn: 6,
+            app_build_id: 100,
+            pending_files: vec!["saves/a.sav".into(), "saves/b.sav".into(), "saves/a.sav".into()],
+            deleted_files: vec!["saves/old.sav".into()],
+            created_at_unix: 1_700_000_000,
+        };
+        vault.save_pending_upload(acct, app, &intent1).unwrap();
+
+        // Second rapid event on same game: recreate old.sav, delete b.sav, add c.sav, CN=7
+        let intent2 = PendingUploadIntent {
+            base_cn: 6,
+            assigned_cn: 7,
+            app_build_id: 101,
+            pending_files: vec!["saves/old.sav".into(), "saves/c.sav".into()],
+            deleted_files: vec!["saves/b.sav".into()],
+            created_at_unix: 1_700_000_010,
+        };
+        vault.save_pending_upload(acct, app, &intent2).unwrap();
+
+        let consolidated = vault.load_pending_upload(acct, app).expect("consolidated intent");
+        assert_eq!(consolidated.base_cn, 5, "must preserve lowest base_cn");
+        assert_eq!(consolidated.assigned_cn, 7, "must advance to highest assigned_cn");
+        assert_eq!(consolidated.app_build_id, 101);
+        assert_eq!(
+            consolidated.pending_files,
+            vec!["saves/a.sav", "saves/c.sav", "saves/old.sav"]
+        );
+        assert_eq!(consolidated.deleted_files, vec!["saves/b.sav"]);
+
+        // Valve system AppIDs & account <= 1 must be ignored by listing functions (R02)
+        for sys_app in [0u32, 7, 760, 241100, 241300] {
+            vault.save_pending_upload(acct, sys_app, &intent1).unwrap();
+            vault.mark_pending_stats(acct, sys_app).unwrap();
+        }
+        vault.save_pending_upload(0, app, &intent1).unwrap();
+        vault.save_pending_upload(1, app, &intent1).unwrap();
+        vault.mark_pending_stats(acct, app).unwrap();
+
+        assert_eq!(vault.list_pending_upload_apps(None), vec![(acct, app)]);
+        assert_eq!(vault.list_pending_upload_apps(Some(acct)), vec![(acct, app)]);
+        assert!(vault.list_pending_upload_apps(Some(99999)).is_empty());
+        assert_eq!(vault.list_pending_stats_apps(None), vec![(acct, app)]);
+        assert_eq!(vault.list_pending_stats_apps(Some(acct)), vec![(acct, app)]);
+
+        // Stats synced digest atomic roundtrip
+        vault.save_stats_synced_digest(acct, app, "abcdef0123456789").unwrap();
+        assert_eq!(
+            vault.load_stats_synced_digest(acct, app).as_deref(),
+            Some("abcdef0123456789")
+        );
+
+        // Clearing removes files cleanly and never contaminates files/ or manifest.tsv
+        vault.clear_pending_upload(acct, app);
+        vault.clear_pending_stats(acct, app);
+        assert!(vault.load_pending_upload(acct, app).is_none());
+        assert!(vault.list_pending_upload_apps(None).is_empty());
+        assert!(vault.list_pending_stats_apps(None).is_empty());
+        assert!(!vault.files_dir(acct, app).exists());
 
         let _ = fs::remove_dir_all(&base);
     }

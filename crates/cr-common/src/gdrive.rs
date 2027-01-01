@@ -38,9 +38,20 @@ static TOKEN_REFRESH_MUTEX: Mutex<()> = Mutex::new(());
 static TOKEN_GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 static RETRY_JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone)]
+struct CachedFileEntry {
+    item: DriveFileItem,
+    cached_at: Instant,
+}
+
 static FOLDER_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-static FILE_CACHE: Mutex<Option<HashMap<String, DriveFileItem>>> = Mutex::new(None);
+static FILE_CACHE: Mutex<Option<HashMap<String, CachedFileEntry>>> = Mutex::new(None);
+static LISTED_FOLDERS_CACHE: Mutex<Option<HashMap<String, (Vec<DriveFileItem>, Instant)>>> =
+    Mutex::new(None);
 static FOLDER_CREATE_MUTEX: Mutex<()> = Mutex::new(());
+
+const LISTED_FOLDERS_TTL: Duration = Duration::from_secs(120);
+const FRESH_FILE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveLookup<T> {
@@ -140,7 +151,7 @@ impl DriveError {
             Self::AuthExpired(detail)
         } else if status == 404 {
             Self::NotFound { detail }
-        } else if status == 429 || (status == 403 && is_retryable_drive_error(status, body)) {
+        } else if is_rate_limit_http_response(status, body) {
             Self::RateLimited {
                 status,
                 reason,
@@ -197,6 +208,19 @@ impl DriveError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound { .. })
     }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited { .. })
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for DriveError {
@@ -213,6 +237,147 @@ pub struct DriveFileItem {
     pub size: u64,
     pub md5_checksum: Option<String>,
     pub modified_time: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveSnapshotItem {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub parents: Vec<String>,
+    pub size: u64,
+    pub md5_checksum: Option<String>,
+    pub modified_time: Option<String>,
+    pub created_time: Option<String>,
+}
+
+impl DriveSnapshotItem {
+    pub fn to_file_item(&self) -> DriveFileItem {
+        DriveFileItem {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            mime_type: self.mime_type.clone(),
+            size: self.size,
+            md5_checksum: self.md5_checksum.clone(),
+            modified_time: self.modified_time.clone(),
+        }
+    }
+}
+
+pub fn parse_drive_snapshot_list(json: &str) -> Vec<DriveSnapshotItem> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(files) = val.get("files").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(files.len());
+    for entry in files {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mime_type = entry
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let parents = entry
+            .get("parents")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let size = match entry.get("size") {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+            _ => 0,
+        };
+        let md5_checksum = entry
+            .get("md5Checksum")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let modified_time = entry
+            .get("modifiedTime")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let created_time = entry
+            .get("createdTime")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        out.push(DriveSnapshotItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            mime_type,
+            parents,
+            size,
+            md5_checksum,
+            modified_time,
+            created_time,
+        });
+    }
+
+    out
+}
+
+pub fn hydrate_folder_cache_from_snapshot(items: &[DriveSnapshotItem]) {
+    let mut folders: Vec<&DriveSnapshotItem> = items
+        .iter()
+        .filter(|it| it.mime_type == "application/vnd.google-apps.folder" && !it.id.is_empty())
+        .collect();
+    if folders.is_empty() {
+        return;
+    }
+
+    let folder_ids: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+    folders.sort_by(|a, b| {
+        let ca = a.created_time.as_deref().unwrap_or("");
+        let cb = b.created_time.as_deref().unwrap_or("");
+        ca.cmp(cb).then_with(|| a.id.cmp(&b.id))
+    });
+
+    if let Ok(mut guard) = FOLDER_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        for folder in folders {
+            for pid in &folder.parents {
+                let key = format!("{}:{}", pid, folder.name);
+                map.entry(key).or_insert_with(|| folder.id.clone());
+            }
+            let is_top_level_root = folder.name == "ChronoKeep"
+                && (folder.parents.is_empty()
+                    || folder
+                        .parents
+                        .iter()
+                        .all(|p| !folder_ids.contains(p.as_str())));
+            if is_top_level_root {
+                let root_key = format!("root:{}", folder.name);
+                map.entry(root_key).or_insert_with(|| folder.id.clone());
+            }
+        }
+    }
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -345,6 +510,9 @@ pub fn clear_folder_cache() {
     if let Ok(mut guard) = FILE_CACHE.lock() {
         *guard = None;
     }
+    if let Ok(mut guard) = LISTED_FOLDERS_CACHE.lock() {
+        *guard = None;
+    }
 }
 
 pub fn invalidate_cached_folder_entry(parent_id: Option<&str>, name: &str) {
@@ -352,6 +520,17 @@ pub fn invalidate_cached_folder_entry(parent_id: Option<&str>, name: &str) {
     if let Ok(mut guard) = FOLDER_CACHE.lock() {
         if let Some(ref mut map) = *guard {
             map.remove(&key);
+        }
+    }
+    if let Some(pid) = parent_id {
+        invalidate_listed_folders_cache(pid);
+    }
+}
+
+fn invalidate_listed_folders_cache(parent_id: &str) {
+    if let Ok(mut guard) = LISTED_FOLDERS_CACHE.lock() {
+        if let Some(ref mut map) = *guard {
+            map.remove(parent_id);
         }
     }
 }
@@ -366,6 +545,12 @@ pub fn invalidate_cached_folder_by_id(folder_id: &str) {
     if let Ok(mut guard) = FILE_CACHE.lock() {
         if let Some(ref mut map) = *guard {
             map.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
+    if let Ok(mut guard) = LISTED_FOLDERS_CACHE.lock() {
+        if let Some(ref mut map) = *guard {
+            map.remove(folder_id);
+            map.retain(|_, (items, _)| !items.iter().any(|i| i.id == folder_id));
         }
     }
 }
@@ -414,11 +599,17 @@ fn cache_file_item(parent_id: &str, item: DriveFileItem) {
     let key = format!("{}:{}", parent_id, item.name);
     if let Ok(mut guard) = FILE_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        map.insert(key, item);
+        map.insert(
+            key,
+            CachedFileEntry {
+                item,
+                cached_at: Instant::now(),
+            },
+        );
     }
 }
 
-fn get_cached_file_item(parent_id: &str, filename: &str) -> Option<DriveFileItem> {
+fn get_cached_file_entry(parent_id: &str, filename: &str) -> Option<CachedFileEntry> {
     let key = format!("{}:{}", parent_id, filename);
     if let Ok(guard) = FILE_CACHE.lock() {
         if let Some(ref map) = *guard {
@@ -426,6 +617,30 @@ fn get_cached_file_item(parent_id: &str, filename: &str) -> Option<DriveFileItem
         }
     }
     None
+}
+
+fn get_cached_file_item(parent_id: &str, filename: &str) -> Option<DriveFileItem> {
+    get_cached_file_entry(parent_id, filename).map(|e| e.item)
+}
+
+fn get_cached_listed_folders(parent_id: &str) -> Option<Vec<DriveFileItem>> {
+    if let Ok(guard) = LISTED_FOLDERS_CACHE.lock() {
+        if let Some(ref map) = *guard {
+            if let Some((items, cached_at)) = map.get(parent_id) {
+                if cached_at.elapsed() < LISTED_FOLDERS_TTL {
+                    return Some(items.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cache_listed_folders(parent_id: &str, items: Vec<DriveFileItem>) {
+    if let Ok(mut guard) = LISTED_FOLDERS_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(parent_id.to_string(), (items, Instant::now()));
+    }
 }
 
 fn remove_cached_file_item(parent_id: &str, filename: &str) {
@@ -480,9 +695,9 @@ pub fn extract_drive_error_reason(body: &[u8]) -> Option<String> {
     }
 }
 
-pub fn is_retryable_drive_error(status: u32, body: &[u8]) -> bool {
+pub fn is_rate_limit_http_response(status: u32, body: &[u8]) -> bool {
     match status {
-        429 | 500 | 502 | 503 | 504 => true,
+        429 => true,
         403 => {
             if let Some(reason) = extract_drive_error_reason(body) {
                 matches!(
@@ -491,7 +706,6 @@ pub fn is_retryable_drive_error(status: u32, body: &[u8]) -> bool {
                         | "userRateLimitExceeded"
                         | "sharingRateLimitExceeded"
                         | "quotaExceeded"
-                        | "backendError"
                 )
             } else {
                 let s = String::from_utf8_lossy(body);
@@ -505,11 +719,28 @@ pub fn is_retryable_drive_error(status: u32, body: &[u8]) -> bool {
                     || s.contains("userRateLimitExceeded")
                     || s.contains("sharingRateLimitExceeded")
                     || s.contains("quotaExceeded")
-                    || s.contains("backendError")
             }
         }
         _ => false,
     }
+}
+
+fn is_transient_server_error(status: u32, body: &[u8]) -> bool {
+    match status {
+        500 | 502 | 503 | 504 => true,
+        403 => {
+            if let Some(reason) = extract_drive_error_reason(body) {
+                reason == "backendError"
+            } else {
+                String::from_utf8_lossy(body).contains("backendError")
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn is_retryable_drive_error(status: u32, body: &[u8]) -> bool {
+    is_rate_limit_http_response(status, body) || is_transient_server_error(status, body)
 }
 
 pub fn compute_retry_delay_ms(
@@ -604,6 +835,8 @@ pub fn format_drive_http_diagnostic(status: u32, body: &[u8], attempts: usize) -
 pub struct DriveClient {
     transport: Arc<dyn HttpTransport>,
     sleeper: Arc<dyn Fn(Duration) + Send + Sync>,
+    bypass_pacer: bool,
+    source: &'static str,
 }
 
 impl DriveClient {
@@ -611,14 +844,39 @@ impl DriveClient {
         Self {
             transport: Arc::new(WinHttpTransport),
             sleeper: Arc::new(std::thread::sleep),
+            bypass_pacer: false,
+            source: crate::gdrive_rate_limit::current_process_source(),
         }
+    }
+
+    pub fn with_source(source: &'static str) -> Self {
+        let mut client = Self::new_default();
+        client.source = source;
+        client
+    }
+
+    pub fn set_source(&mut self, source: &'static str) {
+        self.source = source;
     }
 
     pub fn with_transport_and_sleeper(
         transport: Arc<dyn HttpTransport>,
         sleeper: Arc<dyn Fn(Duration) + Send + Sync>,
     ) -> Self {
-        Self { transport, sleeper }
+        Self::with_transport_sleeper_and_pacing(transport, sleeper, true)
+    }
+
+    pub fn with_transport_sleeper_and_pacing(
+        transport: Arc<dyn HttpTransport>,
+        sleeper: Arc<dyn Fn(Duration) + Send + Sync>,
+        bypass_pacer: bool,
+    ) -> Self {
+        Self {
+            transport,
+            sleeper,
+            bypass_pacer,
+            source: crate::gdrive_rate_limit::current_process_source(),
+        }
     }
 
     fn request_with_retry(
@@ -630,9 +888,30 @@ impl DriveClient {
         body: &[u8],
         opts: DriveRequestOptions,
     ) -> Result<(HttpResponse, usize), DriveError> {
-        let max_attempts = opts.max_attempts.max(1);
+        let op_class = if host == "oauth2.googleapis.com" {
+            crate::gdrive_rate_limit::DriveOpClass::Auth
+        } else if method.eq_ignore_ascii_case("GET") {
+            crate::gdrive_rate_limit::DriveOpClass::Read
+        } else {
+            crate::gdrive_rate_limit::DriveOpClass::Write
+        };
+
+        let max_attempts = opts.max_attempts.clamp(1, 3);
         for attempt in 0..max_attempts {
             let attempts_used = attempt + 1;
+
+            // Global cooldown check + token bucket pacing before opening any socket
+            if self.bypass_pacer {
+                crate::gdrive_rate_limit::acquire_pacing_slot_with_sleeper(
+                    crate::gdrive_rate_limit::DriveOpClass::Auth,
+                    |_| {},
+                )?;
+            } else {
+                crate::gdrive_rate_limit::acquire_pacing_slot_with_sleeper(op_class, |d| {
+                    (self.sleeper)(d)
+                })?;
+            }
+
             match self
                 .transport
                 .send(method, host, path, headers, body, opts.timeout_ms)
@@ -641,7 +920,32 @@ impl DriveClient {
                     if resp.status == 401 {
                         return Ok((resp, attempts_used));
                     }
-                    if is_retryable_drive_error(resp.status, &resp.body)
+                    if is_rate_limit_http_response(resp.status, &resp.body) {
+                        let reason = extract_drive_error_reason(&resp.body);
+                        let snap = crate::gdrive_rate_limit::record_rate_limit_hit(
+                            reason.as_deref(),
+                            resp.retry_after_secs,
+                            self.source,
+                        );
+                        let effective_reason = if !snap.reason.is_empty() {
+                            Some(snap.reason)
+                        } else {
+                            reason
+                        };
+                        let detail =
+                            format_drive_http_diagnostic(resp.status, &resp.body, attempts_used);
+                        return Err(DriveError::RateLimited {
+                            status: resp.status,
+                            reason: effective_reason,
+                            retry_after_secs: Some(snap.remaining_secs.max(1)),
+                            attempts: attempts_used,
+                            detail,
+                        });
+                    }
+                    if (200..300).contains(&resp.status) && host == "www.googleapis.com" {
+                        crate::gdrive_rate_limit::record_drive_success(self.source);
+                    }
+                    if is_transient_server_error(resp.status, &resp.body)
                         && attempt + 1 < max_attempts
                     {
                         let delay_ms = compute_retry_delay_ms(
@@ -1013,6 +1317,9 @@ impl DriveClient {
             let s = String::from_utf8_lossy(&resp.body);
             if let Some(id) = extract_json_str(&s, "id").filter(|i| !i.is_empty()) {
                 cache_folder_entry(parent_id, name, id.clone());
+                if let Some(pid) = parent_id {
+                    invalidate_listed_folders_cache(pid);
+                }
                 return Ok(id);
             }
             return Err(DriveError::InvalidResponse(format!(
@@ -1041,6 +1348,10 @@ impl DriveClient {
         parent_id: &str,
         opts: DriveRequestOptions,
     ) -> Result<Vec<DriveFileItem>, DriveError> {
+        if let Some(cached) = get_cached_listed_folders(parent_id) {
+            return Ok(cached);
+        }
+
         let auth_hdr = vec![format!("Authorization: Bearer {}", access_token)];
         let mut all_raw = Vec::new();
         let mut page_token: Option<String> = None;
@@ -1082,6 +1393,7 @@ impl DriveClient {
             }
         }
 
+        cache_listed_folders(parent_id, deduped.clone());
         Ok(deduped)
     }
 
@@ -1211,6 +1523,65 @@ impl DriveClient {
         }
 
         Ok(deduped)
+    }
+
+    pub fn list_all_non_trashed_items_detailed(
+        &self,
+        access_token: &str,
+        opts: DriveRequestOptions,
+    ) -> Result<Vec<DriveSnapshotItem>, DriveError> {
+        let auth_hdr = vec![format!("Authorization: Bearer {}", access_token)];
+        let mut out: Vec<DriveSnapshotItem> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..25 {
+            if crate::gdrive_rate_limit::is_rate_limited_now() {
+                let snap = crate::gdrive_rate_limit::current_rate_limit_status(false);
+                let reason = if snap.reason.is_empty() {
+                    "rateLimitExceeded".to_string()
+                } else {
+                    snap.reason
+                };
+                let rem_secs = snap.remaining_secs.max(1);
+                return Err(DriveError::RateLimited {
+                    status: 429,
+                    reason: Some(reason.clone()),
+                    retry_after_secs: Some(rem_secs),
+                    attempts: 0,
+                    detail: format!(
+                        "http=429 reason={} cooldown_active=true retry_after={}s attempts=0",
+                        reason, rem_secs
+                    ),
+                });
+            }
+
+            let path = build_list_all_non_trashed_query_path(page_token.as_deref());
+            let (resp, attempts) =
+                self.request_with_retry("GET", "www.googleapis.com", &path, &auth_hdr, &[], opts)?;
+            if resp.status != 200 {
+                return Err(DriveError::from_http(
+                    resp.status,
+                    &resp.body,
+                    resp.retry_after_secs,
+                    attempts,
+                ));
+            }
+
+            let s = String::from_utf8_lossy(&resp.body);
+            for item in parse_drive_snapshot_list(&s) {
+                if seen_ids.insert(item.id.clone()) {
+                    out.push(item);
+                }
+            }
+
+            match extract_json_str(&s, "nextPageToken").filter(|t| !t.is_empty()) {
+                Some(next) => page_token = Some(next),
+                None => break,
+            }
+        }
+
+        Ok(out)
     }
 
     pub fn download_drive_file_detailed(
@@ -1597,6 +1968,12 @@ impl DriveClient {
                             if !from_cache {
                                 return Ok(meta);
                             }
+                            let is_fresh_cache = get_cached_file_entry(parent_id, filename)
+                                .map(|e| e.cached_at.elapsed() < FRESH_FILE_CACHE_TTL)
+                                .unwrap_or(false);
+                            if is_fresh_cache {
+                                return Ok(meta);
+                            }
                             match self.verify_cached_file_still_live_detailed(
                                 access_token,
                                 &meta.id,
@@ -1875,7 +2252,7 @@ pub(crate) fn build_find_folders_by_name_query_path(
         parent_clause
     );
     let mut path = format!(
-        "/drive/v3/files?q={}&orderBy={}&fields=nextPageToken,files(id,name,mimeType)&pageSize=100",
+        "/drive/v3/files?q={}&orderBy={}&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000",
         url_encode(&q),
         url_encode("createdTime")
     );
@@ -2062,7 +2439,7 @@ pub(crate) fn build_list_folders_query_path(parent_id: &str, page_token: Option<
         escape_drive_query(parent_id)
     );
     let mut path = format!(
-        "/drive/v3/files?q={}&fields=nextPageToken,files(id,name,mimeType)&pageSize=100",
+        "/drive/v3/files?q={}&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000",
         url_encode(&q)
     );
     if let Some(pt) = page_token.filter(|t| !t.is_empty()) {
@@ -2070,6 +2447,31 @@ pub(crate) fn build_list_folders_query_path(parent_id: &str, page_token: Option<
         path.push_str(&url_encode(pt));
     }
     path
+}
+
+pub(crate) fn build_list_all_non_trashed_query_path(page_token: Option<&str>) -> String {
+    let mut path = format!(
+        "/drive/v3/files?q={}&fields=nextPageToken,files(id,name,mimeType,parents,size,modifiedTime,createdTime,md5Checksum)&pageSize=1000",
+        url_encode("trashed=false")
+    );
+    if let Some(pt) = page_token.filter(|t| !t.is_empty()) {
+        path.push_str("&pageToken=");
+        path.push_str(&url_encode(pt));
+    }
+    path
+}
+
+/// Paginated global snapshot of all non-trashed items visible under the restricted `drive.file` scope.
+/// Never issues `DELETE` requests and respects global pacing and rate-limit cooldown.
+pub fn list_all_drive_items_status_with_options(
+    access_token: &str,
+    opts: DriveRequestOptions,
+) -> DriveListStatus<Vec<DriveSnapshotItem>> {
+    let client = DriveClient::new_default();
+    match client.list_all_non_trashed_items_detailed(access_token, opts) {
+        Ok(items) => DriveListStatus::Ok(items),
+        Err(err) => map_drive_error_to_list_status(err),
+    }
 }
 
 /// Lightweight, strictly read-only paginated listing of non-trashed subfolders in `parent_id`.
@@ -2450,7 +2852,7 @@ mod tests {
         let p1 = build_list_folders_query_path("root_abc", None);
         assert!(p1.starts_with("/drive/v3/files?q="));
         assert!(p1.contains("mimeType%3D%27application%2Fvnd.google-apps.folder%27"));
-        assert!(p1.contains("&fields=nextPageToken,files(id,name,mimeType)&pageSize=100"));
+        assert!(p1.contains("&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000"));
         assert!(!p1.contains("orderBy"));
         assert!(!p1.contains("pageToken="));
 
@@ -2556,7 +2958,7 @@ mod tests {
         assert!(p_root.contains("mimeType%3D%27application%2Fvnd.google-apps.folder%27"));
         assert!(p_root.contains("%27root%27"));
         assert!(p_root.contains("&orderBy=createdTime"));
-        assert!(p_root.contains("&fields=nextPageToken,files(id,name,mimeType)&pageSize=100"));
+        assert!(p_root.contains("&fields=nextPageToken,files(id,name,mimeType)&pageSize=1000"));
         assert!(!p_root.contains("pageToken="));
         assert!(!p_root.contains("DELETE"));
 
@@ -2649,58 +3051,406 @@ mod tests {
     }
 
     #[test]
-    fn test_drive_client_retries_429_retry_after_and_403_quota_exceeded() {
-        let transport = Arc::new(ScriptedTransport::new(vec![
-            Ok(HttpResponse {
-                status: 429,
-                location: None,
-                retry_after_secs: Some(3),
-                body: br#"{"error":{"code":429,"message":"Too Many Requests"}}"#.to_vec(),
-            }),
+    fn test_s6_rate_limit_short_circuits_immediately_and_activates_global_pause() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rl_path = std::env::temp_dir().join(format!(
+            "ck_gdrive_s6_{}.json",
+            std::process::id()
+        ));
+        crate::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path.clone()));
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        // Case A: 403 rateLimitExceeded -> exactly 1 HTTP call, zero retry storm, global pause active
+        let transport_403 = Arc::new(ScriptedTransport::new(vec![
             Ok(HttpResponse {
                 status: 403,
                 location: None,
                 retry_after_secs: None,
-                body: br#"{"error":{"code":403,"errors":[{"reason":"quotaExceeded"}]}}"#.to_vec(),
+                body: br#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}"#.to_vec(),
             }),
             Ok(HttpResponse {
                 status: 200,
                 location: None,
                 retry_after_secs: None,
-                body: b"PAYLOAD_OK".to_vec(),
+                body: b"SHOULD_NOT_BE_CALLED".to_vec(),
             }),
         ]));
-
         let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
-        let sleeps_clone = Arc::clone(&sleeps);
-        let client = DriveClient::with_transport_and_sleeper(
-            transport.clone(),
-            Arc::new(move |d| {
-                sleeps_clone.lock().unwrap().push(d);
-            }),
+        let sleeps_c = Arc::clone(&sleeps);
+        let client = DriveClient::with_transport_sleeper_and_pacing(
+            transport_403.clone(),
+            Arc::new(move |d| sleeps_c.lock().unwrap().push(d)),
+            true,
         );
 
-        let data = client
-            .download_drive_file_detailed(
-                "tok_ok",
-                "file_retry_s3",
+        let err1 = client
+            .download_drive_file_detailed("tok", "f_s6_1", DriveRequestOptions::background(10_000))
+            .unwrap_err();
+        assert!(err1.is_rate_limited());
+        assert_eq!(transport_403.call_count(), 1, "must NOT retry in a loop on 403 rateLimitExceeded");
+        assert!(sleeps.lock().unwrap().is_empty());
+        assert!(crate::gdrive_rate_limit::is_rate_limited_now());
+        assert!(err1.retry_after_secs().unwrap_or(0) >= 14);
+
+        // 2nd call while global pause is active must perform 0 HTTP calls
+        let err2 = client
+            .download_drive_file_detailed("tok", "f_s6_2", DriveRequestOptions::background(10_000))
+            .unwrap_err();
+        assert!(err2.is_rate_limited());
+        assert_eq!(transport_403.call_count(), 1, "2nd call must short-circuit with 0 HTTP calls");
+
+        // Case B: HTTP 429 with Retry-After: 45s -> exactly 1 HTTP call and honors Retry-After
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        let transport_429 = Arc::new(ScriptedTransport::new(vec![Ok(HttpResponse {
+            status: 429,
+            location: None,
+            retry_after_secs: Some(45),
+            body: br#"{"error":{"code":429,"message":"Too Many Requests"}}"#.to_vec(),
+        })]));
+        let client_429 = DriveClient::with_transport_sleeper_and_pacing(
+            transport_429.clone(),
+            Arc::new(|_| {}),
+            true,
+        );
+        let err_429 = client_429
+            .download_drive_file_detailed("tok", "f_s6_3", DriveRequestOptions::background(10_000))
+            .unwrap_err();
+        assert!(err_429.is_rate_limited());
+        assert_eq!(transport_429.call_count(), 1);
+        assert!((44..=45).contains(&err_429.retry_after_secs().unwrap_or(0)));
+
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        crate::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_file(&rl_path);
+    }
+
+    #[test]
+    fn test_s7_transport_offline_error_retries_shortly_without_activating_rate_limit() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rl_path = std::env::temp_dir().join(format!(
+            "ck_gdrive_s7_{}.json",
+            std::process::id()
+        ));
+        crate::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path.clone()));
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Err(HttpTransportError {
+                stage: "connect",
+                code: 12007,
+            }),
+            Err(HttpTransportError {
+                stage: "connect",
+                code: 12007,
+            }),
+            Err(HttpTransportError {
+                stage: "connect",
+                code: 12007,
+            }),
+            Err(HttpTransportError {
+                stage: "connect",
+                code: 12007,
+            }),
+        ]));
+        let client = DriveClient::with_transport_sleeper_and_pacing(
+            transport.clone(),
+            Arc::new(|_| {}),
+            true,
+        );
+
+        let err = client
+            .download_drive_file_detailed("tok", "f_offline", DriveRequestOptions::background(10_000))
+            .unwrap_err();
+        assert!(!err.is_rate_limited());
+        assert!(matches!(err, DriveError::Transport { stage: "connect", code: 12007, .. }));
+        assert_eq!(transport.call_count(), 3, "short retry capped at 3 attempts");
+        assert!(
+            !crate::gdrive_rate_limit::is_rate_limited_now(),
+            "offline transport failure must NEVER activate global rate limit pause"
+        );
+
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        crate::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_file(&rl_path);
+    }
+
+    #[test]
+    fn test_s8_list_folders_session_cache_page_size_1000_and_fresh_file_cache_skips_verify() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let parent_id = "s8_parent_cached_folder";
+        invalidate_cached_folder_by_id(parent_id);
+
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_paths_t = Arc::clone(&seen_paths);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_t = Arc::clone(&calls);
+
+        let transport = Arc::new(FnTransport {
+            handler: move |_method: &str,
+                           _host: &str,
+                           path: &str,
+                           _headers: &[String],
+                           _body: &[u8],
+                           _timeout: u32| {
+                calls_t.fetch_add(1, Ordering::SeqCst);
+                seen_paths_t.lock().unwrap().push(path.to_string());
+                Ok(HttpResponse {
+                    status: 200,
+                    location: None,
+                    retry_after_secs: None,
+                    body: br#"{"files":[{"id":"sub_1","name":"ColonyA","mimeType":"application/vnd.google-apps.folder"}]}"#.to_vec(),
+                })
+            },
+        });
+        let client = DriveClient::with_transport_sleeper_and_pacing(
+            transport,
+            Arc::new(|_| {}),
+            true,
+        );
+
+        let first = client
+            .list_drive_folders_detailed("tok", parent_id, DriveRequestOptions::interactive())
+            .expect("first list must succeed");
+        assert_eq!(first.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(seen_paths.lock().unwrap()[0].contains("pageSize=1000"));
+
+        // 2nd call hits LISTED_FOLDERS_CACHE with 0 extra HTTP calls
+        let second = client
+            .list_drive_folders_detailed("tok", parent_id, DriveRequestOptions::interactive())
+            .expect("second list must hit cache");
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "2nd list_drive_folders must make 0 HTTP calls");
+
+        // Fresh file cache entry (< 60s) with matching MD5 skips verify_cached_file_still_live_detailed (0 HTTP calls)
+        let payload = b"fresh_cached_save_payload_s8";
+        let md5 = md5_hex(payload);
+        cache_file_item(
+            parent_id,
+            DriveFileItem {
+                id: "cached_file_s8".to_string(),
+                name: "slot1.sav".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size: payload.len() as u64,
+                md5_checksum: Some(md5),
+                modified_time: None,
+            },
+        );
+        let calls_before = calls.load(Ordering::SeqCst);
+        let uploaded = client
+            .upload_file_detailed_with_options(
+                "tok",
+                parent_id,
+                "slot1.sav",
+                payload,
+                None,
                 DriveRequestOptions::background(10_000),
             )
-            .expect("must succeed on 3rd attempt");
-
-        assert_eq!(data, b"PAYLOAD_OK");
-        assert_eq!(transport.call_count(), 3);
-        let recorded = sleeps.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert!(
-            recorded[0] >= Duration::from_millis(3_000),
-            "first sleep must honor Retry-After: 3s, got {:?}",
-            recorded[0]
+            .expect("fresh cached upload skip");
+        assert_eq!(uploaded.id, "cached_file_s8");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before,
+            "fresh cached item with identical MD5 must make 0 HTTP calls"
         );
+
+        invalidate_cached_folder_by_id(parent_id);
+    }
+
+    #[test]
+    fn test_s28_list_all_non_trashed_items_paginates_hydrates_cache_and_aborts_on_rate_limit() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rl_path = std::env::temp_dir().join(format!(
+            "ck_gdrive_s28_{}.json",
+            std::process::id()
+        ));
+        crate::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path.clone()));
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        // Preserve unrelated existing FOLDER_CACHE entry
+        cache_folder_entry(Some("s28_unrelated_parent"), "KeepMe", "keep_id_s28".to_string());
+
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_paths_t = Arc::clone(&seen_paths);
+        let page_num = Arc::new(AtomicUsize::new(0));
+        let page_num_t = Arc::clone(&page_num);
+
+        let transport = Arc::new(FnTransport {
+            handler: move |_method: &str,
+                           _host: &str,
+                           path: &str,
+                           _headers: &[String],
+                           _body: &[u8],
+                           _timeout: u32| {
+                seen_paths_t.lock().unwrap().push(path.to_string());
+                let p = page_num_t.fetch_add(1, Ordering::SeqCst);
+                if p == 0 {
+                    Ok(HttpResponse {
+                        status: 200,
+                        location: None,
+                        retry_after_secs: None,
+                        body: br#"{
+                            "nextPageToken": "tok_page_2",
+                            "files": [
+                                {
+                                    "id": "ck_root_new",
+                                    "name": "ChronoKeep",
+                                    "mimeType": "application/vnd.google-apps.folder",
+                                    "parents": ["drive_my_root_123"],
+                                    "createdTime": "2026-06-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "ck_root_old",
+                                    "name": "ChronoKeep",
+                                    "mimeType": "application/vnd.google-apps.folder",
+                                    "parents": ["drive_my_root_123"],
+                                    "createdTime": "2025-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "acct_s28",
+                                    "name": "182447275",
+                                    "mimeType": "application/vnd.google-apps.folder",
+                                    "parents": ["ck_root_old"],
+                                    "createdTime": "2025-01-02T00:00:00Z"
+                                }
+                            ]
+                        }"#
+                        .to_vec(),
+                    })
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        location: None,
+                        retry_after_secs: None,
+                        body: br#"{
+                            "files": [
+                                {
+                                    "id": "acct_s28",
+                                    "name": "182447275",
+                                    "mimeType": "application/vnd.google-apps.folder",
+                                    "parents": ["ck_root_old"],
+                                    "createdTime": "2025-01-02T00:00:00Z"
+                                },
+                                {
+                                    "id": "save_s28",
+                                    "name": "colony.sav",
+                                    "mimeType": "application/octet-stream",
+                                    "parents": ["acct_s28"],
+                                    "size": "4096",
+                                    "md5Checksum": "deadbeef1234",
+                                    "modifiedTime": "2026-12-25T10:00:00Z",
+                                    "createdTime": "2026-12-25T09:00:00Z"
+                                }
+                            ]
+                        }"#
+                        .to_vec(),
+                    })
+                }
+            },
+        });
+
+        let client = DriveClient::with_transport_sleeper_and_pacing(
+            transport,
+            Arc::new(|_| {}),
+            true,
+        );
+
+        let items = client
+            .list_all_non_trashed_items_detailed("tok_s28", DriveRequestOptions::interactive())
+            .expect("snapshot pagination must succeed");
+
+        assert_eq!(page_num.load(Ordering::SeqCst), 2);
+        // Deduplicated by item.id (acct_s28 appeared on both pages) -> 4 unique items
+        assert_eq!(items.len(), 4);
+        let paths = seen_paths.lock().unwrap().clone();
+        assert!(paths[0].contains("pageSize=1000"));
+        assert!(paths[0].contains("trashed%3Dfalse"));
+        assert!(paths[1].contains("pageToken=tok_page_2"));
+
+        let save = items.iter().find(|i| i.id == "save_s28").expect("save item");
+        assert_eq!(save.size, 4096);
+        assert_eq!(save.parents, vec!["acct_s28".to_string()]);
+        assert_eq!(save.md5_checksum.as_deref(), Some("deadbeef1234"));
+        assert_eq!(save.created_time.as_deref(), Some("2026-12-25T09:00:00Z"));
+        assert_eq!(save.to_file_item().id, "save_s28");
+
+        // Hydrate FOLDER_CACHE: oldest ChronoKeep wins root:ChronoKeep, unrelated entry preserved!
+        invalidate_cached_folder_entry(None, "ChronoKeep");
+        hydrate_folder_cache_from_snapshot(&items);
+        assert_eq!(
+            get_cached_folder_entry(None, "ChronoKeep").as_deref(),
+            Some("ck_root_old")
+        );
+        assert_eq!(
+            get_cached_folder_entry(Some("ck_root_old"), "182447275").as_deref(),
+            Some("acct_s28")
+        );
+        assert_eq!(
+            get_cached_folder_entry(Some("s28_unrelated_parent"), "KeepMe").as_deref(),
+            Some("keep_id_s28")
+        );
+
+        // Abort between pages if global rate limit activates during page 1
+        let rl_calls = Arc::new(AtomicUsize::new(0));
+        let rl_calls_t = Arc::clone(&rl_calls);
+        let transport_rl = Arc::new(FnTransport {
+            handler: move |_m: &str, _h: &str, _p: &str, _hdr: &[String], _b: &[u8], _t: u32| {
+                let n = rl_calls_t.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate another process activating global pause before page 2
+                    let _ = crate::gdrive_rate_limit::record_rate_limit_hit(
+                        Some("rateLimitExceeded"),
+                        Some(30),
+                        "daemon",
+                    );
+                    Ok(HttpResponse {
+                        status: 200,
+                        location: None,
+                        retry_after_secs: None,
+                        body: br#"{"nextPageToken":"never_fetched","files":[{"id":"f1","name":"a.sav"}]}"#
+                            .to_vec(),
+                    })
+                } else {
+                    panic!("page 2 must NEVER be fetched once global pause is active!");
+                }
+            },
+        });
+        let client_rl = DriveClient::with_transport_sleeper_and_pacing(
+            transport_rl,
+            Arc::new(|_| {}),
+            true,
+        );
+        let err = client_rl
+            .list_all_non_trashed_items_detailed("tok_s28", DriveRequestOptions::interactive())
+            .unwrap_err();
+        assert!(err.is_rate_limited());
+        assert_eq!(rl_calls.load(Ordering::SeqCst), 1);
+
+        // Cleanup
+        invalidate_cached_folder_by_id("ck_root_old");
+        invalidate_cached_folder_by_id("ck_root_new");
+        invalidate_cached_folder_entry(Some("s28_unrelated_parent"), "KeepMe");
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        crate::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_file(&rl_path);
     }
 
     #[test]
     fn test_scoped_cache_invalidation_preserves_unrelated_folders_and_files() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
         let folder_a = "scoped_inv_folder_A_s4";
         let folder_b = "scoped_inv_folder_B_s4";
         cache_folder_entry(Some("scoped_root_s4"), "AppA", folder_a.to_string());
@@ -2778,6 +3528,10 @@ mod tests {
         use std::sync::Barrier;
 
         let _lock = TOKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
         let token_file = std::env::temp_dir().join(format!(
             "ck_oauth_sf_s5_{}.json",
             std::process::id()
@@ -2879,6 +3633,10 @@ mod tests {
     #[test]
     fn test_oauth_401_permanent_refresh_failure_stops_cleanly_with_diagnostic() {
         let _lock = TOKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
         let token_file = std::env::temp_dir().join(format!(
             "ck_oauth_perm_s6_{}.json",
             std::process::id()
@@ -2949,6 +3707,10 @@ mod tests {
 
     #[test]
     fn test_upload_file_detailed_propagates_concrete_diagnostic_on_failure() {
+        let _rl_lock = crate::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gdrive_rate_limit::reset_rate_limit_state_for_tests();
         // Case 1: HTTP 503 backendError
         let transport_503 = Arc::new(ScriptedTransport::new(vec![
             Ok(HttpResponse {

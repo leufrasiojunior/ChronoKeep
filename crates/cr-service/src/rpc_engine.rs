@@ -42,6 +42,7 @@ pub struct RpcEngine {
     cloud_manifests: HashMap<(u32, u32), AppManifest>,
     full_manifest_sent: HashSet<(u32, u32)>,
     synced_apps_from_cloud: HashSet<(u32, u32)>,
+    touched_apps: HashSet<(u32, u32)>,
 }
 
 pub fn is_system_app_id(app_id: u32) -> bool {
@@ -354,7 +355,7 @@ pub fn notify_exit_sync(
         }
 
         let (account_id, has_active_batch, vault, steam_dir, log_path) = {
-            let Ok(guard) = eng.lock() else {
+            let Ok(mut guard) = eng.lock() else {
                 return;
             };
             if !guard.namespace_apps.is_empty() && !guard.namespace_apps.contains(&app_id) {
@@ -364,6 +365,7 @@ pub fn notify_exit_sync(
             if acct == 0 {
                 return;
             }
+            guard.record_touched_app(acct, app_id);
             let active = guard.active_batches.contains_key(&(acct, app_id));
             (
                 acct,
@@ -383,11 +385,8 @@ pub fn notify_exit_sync(
         if modified.is_empty() {
             if let Some(sd) = steam_dir {
                 if crate::gdrive::is_gdrive_configured(&sd) {
-                    let v = vault.clone();
-                    let lp = log_path.clone();
-                    std::thread::spawn(move || {
-                        let _ = crate::gdrive::sync_game_stats_to_gdrive(&sd, account_id, app_id, &v, lp.as_ref());
-                    });
+                    // AC-05 & AC-06: enqueue stats via coordinated priority queue (runs only if changed & after saves)
+                    crate::gdrive::enqueue_pending_stats_sync(sd, account_id, app_id, vault, log_path);
                 }
             }
             return;
@@ -412,7 +411,7 @@ pub fn notify_exit_sync(
         if let Some(sd) = steam_dir {
             if crate::gdrive::is_gdrive_configured(&sd) {
                 let outcome = crate::gdrive::execute_batch_upload_bounded(
-                    sd,
+                    sd.clone(),
                     account_id,
                     app_id,
                     base_cn,
@@ -420,8 +419,8 @@ pub fn notify_exit_sync(
                     manifest.app_build_id,
                     modified,
                     Vec::new(),
-                    vault,
-                    log_path,
+                    vault.clone(),
+                    log_path.clone(),
                     Duration::from_secs(30),
                 );
                 match outcome {
@@ -429,11 +428,37 @@ pub fn notify_exit_sync(
                         if let Ok(mut guard) = eng.lock() {
                             guard.cloud_manifests.insert((account_id, app_id), final_m);
                         }
+                        // AC-06: Saves completed first -> now evaluate stats (only uploads if content changed)
+                        crate::gdrive::enqueue_pending_stats_sync(
+                            sd,
+                            account_id,
+                            app_id,
+                            vault,
+                            log_path,
+                        );
                     }
                     BatchUploadOutcome::PendingManifest(_) => {
                         if let Ok(mut guard) = eng.lock() {
                             guard.full_manifest_sent.insert((account_id, app_id));
                         }
+                        // Queue stats behind pending manifest (strict Saves -> Manifests -> Stats order)
+                        crate::gdrive::enqueue_pending_stats_sync(
+                            sd,
+                            account_id,
+                            app_id,
+                            vault,
+                            log_path,
+                        );
+                    }
+                    BatchUploadOutcome::Deferred => {
+                        // Queue stats behind pending_upload.json (strict Saves -> Stats order)
+                        crate::gdrive::enqueue_pending_stats_sync(
+                            sd,
+                            account_id,
+                            app_id,
+                            vault,
+                            log_path,
+                        );
                     }
                     BatchUploadOutcome::StillInProgress | BatchUploadOutcome::Failed => {}
                 }
@@ -602,7 +627,7 @@ fn handle_commit_upload_unlocked(
                     }
                     ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
                 }
-                BatchUploadOutcome::StillInProgress => {
+                BatchUploadOutcome::StillInProgress | BatchUploadOutcome::Deferred => {
                     ((ERESULT_OK, build_commit_upload_response(true)), log_detail)
                 }
                 BatchUploadOutcome::Failed => (
@@ -666,7 +691,7 @@ fn handle_delete_file_unlocked(
                             guard.full_manifest_sent.insert((account_id, app_id));
                         }
                     }
-                    BatchUploadOutcome::StillInProgress => {}
+                    BatchUploadOutcome::StillInProgress | BatchUploadOutcome::Deferred => {}
                 }
                 return (ERESULT_OK, Vec::new());
             }
@@ -782,7 +807,7 @@ fn handle_complete_batch_unlocked(
             }
             (ERESULT_OK, Vec::new())
         }
-        BatchUploadOutcome::StillInProgress => {
+        BatchUploadOutcome::StillInProgress | BatchUploadOutcome::Deferred => {
             if let Ok(mut guard) = engine.lock() {
                 guard.full_manifest_sent.insert((account_id, app_id));
             }
@@ -827,7 +852,20 @@ impl RpcEngine {
             cloud_manifests: HashMap::new(),
             full_manifest_sent: HashSet::new(),
             synced_apps_from_cloud: HashSet::new(),
+            touched_apps: HashSet::new(),
         }
+    }
+
+    pub fn record_touched_app(&mut self, account_id: u32, app_id: u32) {
+        if account_id != 0 && !is_system_app_id(app_id) {
+            self.touched_apps.insert((account_id, app_id));
+        }
+    }
+
+    pub fn take_touched_apps(&mut self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self.touched_apps.drain().collect();
+        out.sort_unstable();
+        out
     }
 
     pub fn effective_steam_dir(&self) -> Option<PathBuf> {
@@ -1081,7 +1119,10 @@ impl RpcEngine {
                 Some(CloudManifestFetch::NotConfigured),
             )),
             RPC_LAUNCH_INTENT => Some((ERESULT_OK, build_launch_intent_response())),
-            RPC_SUSPEND_SESSION | RPC_EXIT_SYNC => Some((ERESULT_OK, Vec::new())),
+            RPC_SUSPEND_SESSION | RPC_EXIT_SYNC => {
+                self.record_touched_app(account_id, resolved_app_id);
+                Some((ERESULT_OK, Vec::new()))
+            }
             RPC_RESUME_SESSION => Some((ERESULT_OK, Vec::new())),
             RPC_QUOTA_USAGE => Some(self.on_quota_usage(account_id, resolved_app_id)),
             RPC_BEGIN_BATCH => {
@@ -1323,6 +1364,7 @@ impl RpcEngine {
         let base_cn = manifest.change_number.max(cloud_cn);
         let assigned_cn = base_cn.saturating_add(1);
 
+        self.record_touched_app(account_id, app_id);
         crate::gdrive::invalidate_serve_cache(account_id, app_id);
         self.active_batches.insert(
             (account_id, app_id),
@@ -1457,6 +1499,7 @@ impl RpcEngine {
             };
         };
 
+        self.record_touched_app(account_id, app_id);
         let log_detail = format!(" file='{}' (sz={}B)", clean_name, bytes.len());
 
         let mut manifest = self.vault.load_and_reconcile_manifest(account_id, app_id);
@@ -2025,6 +2068,61 @@ mod tests {
             .is_none(),
             "official unmanaged game must passthrough"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s15_touched_apps_tracking_and_zero_stats_during_gameplay_rpcs() {
+        let (base, vault) = temp_vault("s15_touched_apps");
+        let mut engine = RpcEngine::new(vault.clone(), 39771, None);
+        let acct = 182447275u32;
+        let managed_app = 457140u32;
+        engine.update_session(None, acct, vec![managed_app]);
+
+        // Valve system AppIDs must NEVER enter touched_apps (R02)
+        for sys_app in [0u32, 7, 760, 241100, 241300] {
+            engine.record_touched_app(acct, sys_app);
+        }
+        assert!(engine.take_touched_apps().is_empty());
+
+        // Gameplay RPC sequence: BeginBatch -> BeginUpload -> PUT -> CommitUpload -> CompleteBatch
+        let mut bb = ProtoWriter::new();
+        bb.write_varint(1, managed_app as u64);
+        let (_, bb_resp) = engine
+            .handle_rpc(RPC_BEGIN_BATCH, managed_app, acct, &bb.into_bytes())
+            .unwrap();
+        let batch_id = find_field(&parse_message(&bb_resp), 1)
+            .and_then(|f| f.as_u64())
+            .unwrap();
+
+        let mut bu = ProtoWriter::new();
+        bu.write_varint(1, managed_app as u64);
+        bu.write_varint(2, 12);
+        bu.write_varint(3, 12);
+        bu.write_str(6, "colony.sav");
+        let _ = engine.handle_rpc(RPC_BEGIN_UPLOAD, managed_app, acct, &bu.into_bytes());
+        engine.store_uploaded_blob(acct, managed_app, "colony.sav".to_string(), b"ONI_SAVE_123".to_vec());
+
+        let mut cu = ProtoWriter::new();
+        cu.write_varint(1, 1);
+        cu.write_varint(2, managed_app as u64);
+        cu.write_str(4, "colony.sav");
+        let _ = engine.handle_rpc(RPC_COMMIT_UPLOAD, managed_app, acct, &cu.into_bytes());
+
+        let mut cb = ProtoWriter::new();
+        cb.write_varint(1, managed_app as u64);
+        cb.write_varint(2, batch_id);
+        cb.write_varint(3, 1);
+        let _ = engine.handle_rpc(RPC_COMPLETE_BATCH, managed_app, acct, &cb.into_bytes());
+
+        // Gameplay RPCs must NEVER create stats.json or mark pending_stats.flag (AC-04)
+        assert!(!vault.stats_path(acct, managed_app).exists());
+        assert!(vault.list_pending_stats_apps(None).is_empty());
+
+        // Touched app was tracked and drains cleanly via take_touched_apps()
+        assert_eq!(engine.take_touched_apps(), vec![(acct, managed_app)]);
+        assert!(engine.take_touched_apps().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

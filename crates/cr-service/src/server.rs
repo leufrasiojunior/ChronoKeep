@@ -41,6 +41,17 @@ pub fn handle_connection(
         return;
     }
 
+    if method == "GET" && path == "/v1/gdrive-status" {
+        let status = if let Ok(guard) = engine.lock() {
+            crate::gdrive::current_daemon_gdrive_status(&guard.vault)
+        } else {
+            cr_common::gdrive_rate_limit::current_rate_limit_status(true)
+        };
+        let payload = serde_json::to_vec(&status).unwrap_or_else(|_| b"{}".to_vec());
+        let _ = write_http_response(&mut stream, "200 OK", "application/json", &payload);
+        return;
+    }
+
     if method == "POST" && path == "/v1/config/debug" {
         let text = String::from_utf8_lossy(&body);
         let trimmed = text.trim();
@@ -65,6 +76,14 @@ pub fn handle_connection(
             &log_path,
             "[Lifecycle] Requisicao de encerramento (/v1/shutdown) recebida da Steam. Drenando uploads antes de encerrar...",
         );
+        if !cr_common::gdrive_rate_limit::is_rate_limited_now() {
+            if let Ok(mut guard) = engine.lock() {
+                let touched = guard.take_touched_apps();
+                for (acct, app) in touched {
+                    let _ = guard.vault.mark_pending_stats(acct, app);
+                }
+            }
+        }
         let _ = write_http_response(&mut stream, "200 OK", "text/plain", b"OK");
         let _ = stream.flush();
         let lp = Arc::clone(&log_path);
@@ -215,7 +234,7 @@ pub fn handle_connection(
                 crate::gdrive::register_drain_context(PathBuf::from(sp), vault_clone.clone());
                 if account_id != 0 {
                     let lp_clone = log_path.as_ref().clone();
-                    crate::gdrive::schedule_pending_manifest_sweep(
+                    crate::gdrive::schedule_pending_sync_sweep(
                         PathBuf::from(sp),
                         account_id,
                         vault_clone.clone(),
@@ -826,5 +845,78 @@ mod tests {
         );
         assert!(line_bb.contains("build_id=20441122"), "got: {}", line_bb);
         assert!(line_bb.contains("acct=182447275"), "got: {}", line_bb);
+    }
+
+    #[test]
+    fn test_s16_get_v1_gdrive_status_returns_live_rate_limit_and_pending_count() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "ck_server_s16_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let rl_path = base.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let vault = crate::vault::VaultStorage::new(base.join("vault"), None);
+        // Seed 2 pending manifests + 1 pending upload = 3 pending items
+        let sample_m = crate::vault::AppManifest {
+            change_number: 2,
+            ..Default::default()
+        };
+        vault.save_pending_manifest(182447275, 457140, &sample_m).unwrap();
+        vault.save_pending_manifest(182447275, 570940, &sample_m).unwrap();
+        vault
+            .save_pending_upload(
+                182447275,
+                620980,
+                &crate::vault::PendingUploadIntent {
+                    base_cn: 1,
+                    assigned_cn: 2,
+                    app_build_id: 1,
+                    pending_files: vec!["slot.sav".into()],
+                    deleted_files: Vec::new(),
+                    created_at_unix: now_unix(),
+                },
+            )
+            .unwrap();
+
+        let _ = cr_common::gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(60),
+            "daemon",
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = Arc::new(Mutex::new(RpcEngine::new(vault, port, None)));
+        let log_path = Arc::new(base.join("server.log"));
+
+        let eng_c = Arc::clone(&engine);
+        let lp_c = Arc::clone(&log_path);
+        let srv_handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, eng_c, lp_c, 100);
+            }
+        });
+
+        let body = send_raw_http(port, "GET", "/v1/gdrive-status", b"")
+            .expect("GET /v1/gdrive-status must return 200 OK");
+        srv_handle.join().unwrap();
+
+        let dto: cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto =
+            serde_json::from_slice(&body).expect("valid JSON DTO");
+        assert!(dto.paused);
+        assert!(dto.remaining_secs > 0);
+        assert_eq!(dto.reason, "rateLimitExceeded");
+        assert_eq!(dto.pending_count, 3);
+        assert!(dto.daemon_online);
+
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
