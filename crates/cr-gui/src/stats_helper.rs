@@ -871,10 +871,14 @@ mod steam_client_ffi {
 
             // 3. Apply mutations (ResetAllStats, Achievements, Stats)
             let mut reset_call_ok = true;
+            let mut any_mutation_accepted = false;
             if let Some(achievements_too) = req.reset_all_stats {
                 let reset_all: FnResetAllStats =
                     std::mem::transmute(vtable_slot(user_stats, 20));
                 reset_call_ok = reset_all(user_stats, if achievements_too { 1 } else { 0 }) != 0;
+                if reset_call_ok {
+                    any_mutation_accepted = true;
+                }
             }
 
             let set_ach: FnSetAchievement = std::mem::transmute(vtable_slot(user_stats, 6));
@@ -897,6 +901,8 @@ mod steam_client_ffi {
                 };
                 if ok == 0 {
                     api_rejected_achs.insert(api_name.clone());
+                } else {
+                    any_mutation_accepted = true;
                 }
             }
 
@@ -915,33 +921,46 @@ mod steam_client_ffi {
                 if kind == "float" {
                     if set_stat_float(user_stats, c_name.as_ptr(), val as f32) == 0 {
                         api_rejected_stats.insert(api_name.clone());
+                    } else {
+                        any_mutation_accepted = true;
                     }
                 } else if kind == "average_rate" || kind == "avgrate" {
                     if set_stat_float(user_stats, c_name.as_ptr(), val as f32) == 0 {
                         if update_avg_rate(user_stats, c_name.as_ptr(), val as f32, 1.0_f64) != 0 {
                             avgrate_fallback_stats.insert(api_name.clone());
+                            any_mutation_accepted = true;
                         } else {
                             api_rejected_stats.insert(api_name.clone());
                         }
+                    } else {
+                        any_mutation_accepted = true;
                     }
                 } else if set_stat_int(user_stats, c_name.as_ptr(), val.round() as i32) == 0 {
                     api_rejected_stats.insert(api_name.clone());
+                } else {
+                    any_mutation_accepted = true;
                 }
             }
 
-            let store_stats: FnStoreStats = std::mem::transmute(vtable_slot(user_stats, 9));
-            let store_call_ok = store_stats(user_stats);
-            let store_result = if store_call_ok != 0 {
-                match wait_for_stats_callback(
-                    pipe,
-                    b_get_callback,
-                    free_last_callback,
-                    K_I_CALLBACK_USER_STATS_STORED,
-                    req.app_id,
-                    timeout,
-                ) {
-                    Ok(res) => res,
-                    Err(e) => return StatsHelperResponse::failed(e),
+            let should_store = any_mutation_accepted
+                && !(req.reset_all_stats.is_some() && !reset_call_ok);
+            let store_result = if should_store {
+                let store_stats: FnStoreStats = std::mem::transmute(vtable_slot(user_stats, 9));
+                let store_call_ok = store_stats(user_stats);
+                if store_call_ok != 0 {
+                    match wait_for_stats_callback(
+                        pipe,
+                        b_get_callback,
+                        free_last_callback,
+                        K_I_CALLBACK_USER_STATS_STORED,
+                        req.app_id,
+                        timeout,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => return StatsHelperResponse::failed(e),
+                    }
+                } else {
+                    0
                 }
             } else {
                 0

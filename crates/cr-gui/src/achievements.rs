@@ -1472,9 +1472,59 @@ where
             .map(|s| (s.stat_id, s))
             .collect();
 
-        // Populate baseline from offline written BKV if vault didn't have entries yet
+        // Populate baseline from offline written BKV, or (in Live mode) from live readback + read-only on-disk BKV
+        // so untouched achievements/stats are never dropped from Vault / BKV snapshot (A1).
+        let live_on_disk_bin: Option<Vec<u8>> = if steam_running && offline_written_bin.is_none() {
+            fs::read(user_game_stats_bin_path(steam_path, account_id, app_id)).ok()
+        } else {
+            None
+        };
+        if steam_running {
+            for (api_name, live_st) in &live_readback_achs {
+                let (stat_id, bit) = schema_ach_map
+                    .get(api_name.as_str())
+                    .copied()
+                    .unwrap_or((0, 0));
+                ach_map
+                    .entry(api_name.clone())
+                    .or_insert_with(|| AchievementUnlockRecord {
+                        id: api_name.clone(),
+                        stat_id,
+                        bit,
+                        unlocked: live_st.unlocked,
+                        unlock_time: if live_st.unlocked {
+                            live_st.unlock_time as u64
+                        } else {
+                            0
+                        },
+                        manual_override: false,
+                        manual_updated_at: 0,
+                    });
+            }
+            for (api_name, &val) in &live_readback_stats {
+                if let Some(st) = schema_stat_map.get(api_name.as_str()) {
+                    let is_float = matches!(
+                        st.stat_type,
+                        StatValueType::Float | StatValueType::AverageRate
+                    );
+                    let encoded = if is_float {
+                        (val as f32).to_bits()
+                    } else {
+                        (val.round() as i32) as u32
+                    };
+                    stat_map.entry(st.stat_id).or_insert_with(|| StatRecord {
+                        stat_id: st.stat_id,
+                        value: encoded,
+                        is_float,
+                        manual_override: false,
+                        manual_updated_at: 0,
+                    });
+                }
+            }
+        }
         if let Some(ref schema) = parsed_schema_opt {
-            if let Some(ref bytes) = offline_written_bin {
+            let baseline_bin = offline_written_bin.as_deref().or(live_on_disk_bin.as_deref());
+            if let Some(bytes) = baseline_bin {
                 if let Ok(state) = read_user_game_stats_bin(bytes, schema) {
                     for def in &schema.achievements {
                         let (u, ts) = state
@@ -1706,11 +1756,13 @@ where
         } else if let (Some(achievements_too), Some(ref schema)) =
             (reset_all_stats, &parsed_schema_opt)
         {
-            // Live mode ResetAllStats: generate BKV snapshot in-memory without writing to Steam folder
-            let prev_raw = vault_data
-                .raw_user_game_stats_b64
-                .as_deref()
-                .and_then(base64_decode);
+            // Live mode ResetAllStats: generate lossless BKV snapshot in-memory without writing to Steam folder
+            let prev_raw = live_on_disk_bin.clone().or_else(|| {
+                vault_data
+                    .raw_user_game_stats_b64
+                    .as_deref()
+                    .and_then(base64_decode)
+            });
             let exported = apply_reset_all_stats_to_user_game_stats_bin(
                 prev_raw.as_deref(),
                 schema,
@@ -1721,8 +1773,56 @@ where
                 vault_data.raw_user_game_stats_b64 = Some(base64_encode(&exported));
             }
         } else {
-            // Live mode: generate BKV snapshot in-memory without writing to Steam folder!
-            let exported = export_user_game_stats_bin(&vault_data);
+            // Live mode: generate lossless BKV snapshot in-memory without writing to Steam folder (A1)
+            let exported = if let Some(ref schema) = parsed_schema_opt {
+                let prev_raw = live_on_disk_bin.clone().or_else(|| {
+                    vault_data
+                        .raw_user_game_stats_b64
+                        .as_deref()
+                        .and_then(base64_decode)
+                });
+                let full_achs: HashMap<String, bool> = vault_data
+                    .achievements
+                    .iter()
+                    .map(|a| (a.id.clone(), a.unlocked))
+                    .collect();
+                let stat_id_to_api: HashMap<u32, (&str, bool)> = schema
+                    .stats
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.stat_id,
+                            (
+                                s.api_name.as_str(),
+                                matches!(s.stat_type, StatValueType::Float | StatValueType::AverageRate),
+                            ),
+                        )
+                    })
+                    .collect();
+                let full_stats: HashMap<String, f64> = vault_data
+                    .stats
+                    .iter()
+                    .filter_map(|s| {
+                        let (api, is_flt) = stat_id_to_api.get(&s.stat_id)?;
+                        let v = if *is_flt || s.is_float {
+                            f32::from_bits(s.value) as f64
+                        } else {
+                            (s.value as i32) as f64
+                        };
+                        Some(((*api).to_string(), v))
+                    })
+                    .collect();
+                apply_changes_to_user_game_stats_bin(
+                    prev_raw.as_deref(),
+                    schema,
+                    &full_achs,
+                    &full_stats,
+                    now_ts as u32,
+                )
+                .unwrap_or_else(|_| export_user_game_stats_bin(&vault_data))
+            } else {
+                export_user_game_stats_bin(&vault_data)
+            };
             if !exported.is_empty() {
                 vault_data.raw_user_game_stats_b64 = Some(base64_encode(&exported));
             }
@@ -1784,6 +1884,46 @@ where
         }
 
         build_managed_items_from_schema(app_id, schema, &ach_states, &stat_values)
+    } else if steam_running && !live_readback_achs.is_empty() {
+        // Direct Live fallback without local schema .bin (A3): return live achievements readback
+        let mut achievements: Vec<ManagedAchievementItemDto> = live_readback_achs
+            .iter()
+            .map(|(api_name, st)| {
+                let display_name = if st.display_name.trim().is_empty() {
+                    api_name.clone()
+                } else {
+                    st.display_name.clone()
+                };
+                let unlock_time = if st.unlocked && st.unlock_time > 0 {
+                    Some(st.unlock_time as u64)
+                } else {
+                    None
+                };
+                ManagedAchievementItemDto {
+                    name: api_name.clone(),
+                    display_name,
+                    description: st.description.clone(),
+                    icon: String::new(),
+                    icon_gray: String::new(),
+                    unlocked: st.unlocked,
+                    unlock_time,
+                    hidden: st.hidden,
+                    protected: false,
+                    permission: 0,
+                    stat_id: 0,
+                    bit: 0,
+                    progress: None,
+                }
+            })
+            .collect();
+        achievements.sort_by(|a, b| {
+            b.unlocked
+                .cmp(&a.unlocked)
+                .then_with(|| b.unlock_time.unwrap_or(0).cmp(&a.unlock_time.unwrap_or(0)))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        (achievements, Vec::new())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1945,6 +2085,67 @@ fn cloud_upload_error_message(is_pt: bool) -> String {
     }
 }
 
+fn rebuild_merged_raw_bkv(merged: &mut GameStatsData) {
+    let existing_raw = merged
+        .raw_user_game_stats_b64
+        .as_deref()
+        .and_then(base64_decode);
+    let now_u32 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    let rebuilt = merged
+        .schema_b64
+        .as_deref()
+        .and_then(base64_decode)
+        .and_then(|sb| parse_user_game_stats_schema(&sb, "english").ok())
+        .and_then(|schema| {
+            let full_achs: HashMap<String, bool> = merged
+                .achievements
+                .iter()
+                .map(|a| (a.id.clone(), a.unlocked))
+                .collect();
+            let stat_id_to_api: HashMap<u32, (&str, bool)> = schema
+                .stats
+                .iter()
+                .map(|s| {
+                    (
+                        s.stat_id,
+                        (
+                            s.api_name.as_str(),
+                            matches!(s.stat_type, StatValueType::Float | StatValueType::AverageRate),
+                        ),
+                    )
+                })
+                .collect();
+            let full_stats: HashMap<String, f64> = merged
+                .stats
+                .iter()
+                .filter_map(|s| {
+                    let (api, is_flt) = stat_id_to_api.get(&s.stat_id)?;
+                    let v = if *is_flt || s.is_float {
+                        f32::from_bits(s.value) as f64
+                    } else {
+                        (s.value as i32) as f64
+                    };
+                    Some(((*api).to_string(), v))
+                })
+                .collect();
+            apply_changes_to_user_game_stats_bin(
+                existing_raw.as_deref(),
+                &schema,
+                &full_achs,
+                &full_stats,
+                now_u32,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| export_user_game_stats_bin(merged));
+    if !rebuilt.is_empty() {
+        merged.raw_user_game_stats_b64 = Some(base64_encode(&rebuilt));
+    }
+}
+
 fn default_cloud_syncer(
     steam_path: &Path,
     account_id: u32,
@@ -1953,12 +2154,19 @@ fn default_cloud_syncer(
     _initial_bytes: &[u8],
     is_pt: bool,
 ) -> Result<Option<GameStatsData>, String> {
-    let token_path = crate::orphans::find_or_create_gdrive_token_file(steam_path);
-    let Some(token) = token_path.as_deref().and_then(refresh_access_token) else {
+    let Some(token_path) = crate::orphans::find_or_create_gdrive_token_file(steam_path) else {
         return Ok(None);
+    };
+    let Some(token) = refresh_access_token(&token_path) else {
+        return Err(if is_pt {
+            "Falha ao autenticar no Google Drive (token expirado ou sem conexão).".to_string()
+        } else {
+            "Failed to authenticate with Google Drive (expired token or no connection).".to_string()
+        });
     };
 
     let mut merged = authoritative.clone();
+    let mut merged_from_cloud = false;
     // Pull existing remote stats.json (if any) to preserve playtime, keeping our newer manual overrides
     if let Some(root_id) = find_or_create_drive_folder(&token, "ChronoKeep", None) {
         if let Some(acct_id) =
@@ -1975,11 +2183,15 @@ fn default_cloud_syncer(
                             serde_json::from_slice::<GameStatsData>(&cloud_bytes)
                         {
                             merged.merge_with(&cloud_stats);
+                            merged_from_cloud = true;
                         }
                     }
                 }
             }
         }
+    }
+    if merged_from_cloud {
+        rebuild_merged_raw_bkv(&mut merged);
     }
 
     let upload_bytes = serde_json::to_vec_pretty(&merged).map_err(|e| {
@@ -3930,6 +4142,196 @@ mod tests {
         assert!(
             (f32::from_bits(after_reset.stats.iter().find(|s| s.stat_id == 2).unwrap().value) - 2.5).abs() < 1e-4
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_a1_live_mode_preserves_untouched_achievements_and_stats_in_bkv() {
+        let root = std::env::temp_dir().join(format!(
+            "chronokeep_ach_a1_live_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let steam = root.join("steam");
+        let vault = root.join("vault");
+        let acct = 12345u32;
+        let app_id = 232090u32;
+        let stats_dir = steam.join("appcache").join("stats");
+        fs::create_dir_all(&stats_dir).unwrap();
+        fs::create_dir_all(steam.join("config").join("stplug-in")).unwrap();
+        fs::write(
+            steam.join("config").join("stplug-in").join(format!("{}.lua", app_id)),
+            format!("addappid({})", app_id),
+        )
+        .unwrap();
+        fs::create_dir_all(steam.join("userdata").join(acct.to_string())).unwrap();
+
+        let schema_bytes = build_rich_stats_schema(app_id, true);
+        fs::write(
+            stats_dir.join(format!("UserGameStatsSchema_{}.bin", app_id)),
+            &schema_bytes,
+        )
+        .unwrap();
+        let schema = parse_user_game_stats_schema(&schema_bytes, "english").unwrap();
+
+        // Seed existing on-disk BKV with STAT_GEMS = 42 and STAT_DISTANCE = 125.5
+        let mut init_stat = HashMap::new();
+        init_stat.insert("STAT_GEMS".to_string(), 42.0);
+        init_stat.insert("STAT_DISTANCE".to_string(), 125.5);
+        let init_bin = apply_changes_to_user_game_stats_bin(
+            None,
+            &schema,
+            &HashMap::new(),
+            &init_stat,
+            1_700_000_000,
+        )
+        .unwrap();
+        fs::write(
+            stats_dir.join(format!("UserGameStats_{}_{}.bin", acct, app_id)),
+            &init_bin,
+        )
+        .unwrap();
+
+        // Live edit ONLY unlocks ACH_GEMS_50; untouched STAT_GEMS=42 and STAT_DISTANCE=125.5 must survive!
+        let mut ach_changes = HashMap::new();
+        ach_changes.insert("ACH_GEMS_50".to_string(), true);
+        let res = apply_game_stats_and_achievements_with_deps(
+            app_id,
+            &ach_changes,
+            &HashMap::new(),
+            None,
+            true,
+            &steam,
+            &vault,
+            Some("en-US"),
+            true,
+            None,
+            |_sp, _req| {
+                let mut achs = HashMap::new();
+                achs.insert(
+                    "ACH_GEMS_50".to_string(),
+                    HelperAchievementState {
+                        unlocked: true,
+                        unlock_time: 1_700_000_500,
+                        display_name: "Gem Hunter".into(),
+                        description: String::new(),
+                        hidden: false,
+                    },
+                );
+                let mut stats = HashMap::new();
+                stats.insert("STAT_GEMS".to_string(), 42.0);
+                stats.insert("STAT_DISTANCE".to_string(), 125.5);
+                StatsHelperResponse {
+                    ok: true,
+                    outcome: "SavedLive".to_string(),
+                    steam_id64: 76561197960265728 + acct as u64,
+                    store_result: 1,
+                    achievements: achs,
+                    stats,
+                    rejected_achievements: Vec::new(),
+                    rejected_stats: Vec::new(),
+                    error: None,
+                }
+            },
+            |_acct, _aid, data, _bytes| Ok(Some(data.clone())),
+        );
+        assert!(res.ok);
+        let saved: GameStatsData = serde_json::from_slice(
+            &fs::read(
+                vault
+                    .join(acct.to_string())
+                    .join(app_id.to_string())
+                    .join("stats.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raw_bkv = base64_decode(saved.raw_user_game_stats_b64.as_deref().unwrap()).unwrap();
+        let decoded = read_user_game_stats_bin(&raw_bkv, &schema).unwrap();
+        assert!(
+            decoded
+                .achievements
+                .get("ACH_GEMS_50")
+                .copied()
+                .unwrap_or((false, 0))
+                .0,
+            "newly unlocked ACH_GEMS_50 must be in Live Mode BKV snapshot"
+        );
+        assert!(
+            (*decoded.stats.get("STAT_GEMS").unwrap_or(&0.0) - 42.0).abs() < 1e-4,
+            "untouched STAT_GEMS must survive in Live Mode BKV snapshot"
+        );
+        assert!(
+            (*decoded.stats.get("STAT_DISTANCE").unwrap_or(&0.0) - 125.5).abs() < 1e-4,
+            "untouched STAT_DISTANCE must survive in Live Mode BKV snapshot"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_a3_live_fallback_without_schema_returns_updated_achievements() {
+        let root = std::env::temp_dir().join(format!(
+            "chronokeep_ach_a3_live_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let steam = root.join("steam");
+        let vault = root.join("vault");
+        let acct = 12345u32;
+        let app_id = 232091u32;
+        fs::create_dir_all(steam.join("config").join("stplug-in")).unwrap();
+        fs::write(
+            steam.join("config").join("stplug-in").join(format!("{}.lua", app_id)),
+            format!("addappid({})", app_id),
+        )
+        .unwrap();
+        fs::create_dir_all(steam.join("userdata").join(acct.to_string())).unwrap();
+
+        let mut ach_changes = HashMap::new();
+        ach_changes.insert("ACH_DIRECT".to_string(), true);
+        let res = apply_game_stats_and_achievements_with_deps(
+            app_id,
+            &ach_changes,
+            &HashMap::new(),
+            None,
+            true,
+            &steam,
+            &vault,
+            Some("en-US"),
+            true,
+            None,
+            |_sp, _req| {
+                let mut achs = HashMap::new();
+                achs.insert(
+                    "ACH_DIRECT".to_string(),
+                    HelperAchievementState {
+                        unlocked: true,
+                        unlock_time: 1_700_000_999,
+                        display_name: "Direct Live Ach".into(),
+                        description: "Unlocked without local schema bin".into(),
+                        hidden: false,
+                    },
+                );
+                StatsHelperResponse {
+                    ok: true,
+                    outcome: "SavedLive".to_string(),
+                    steam_id64: 76561197960265728 + acct as u64,
+                    store_result: 1,
+                    achievements: achs,
+                    stats: HashMap::new(),
+                    rejected_achievements: Vec::new(),
+                    rejected_stats: Vec::new(),
+                    error: None,
+                }
+            },
+            |_acct, _aid, data, _bytes| Ok(Some(data.clone())),
+        );
+        assert!(res.ok);
+        assert_eq!(res.updated_achievements.len(), 1);
+        assert_eq!(res.updated_achievements[0].name, "ACH_DIRECT");
+        assert!(res.updated_achievements[0].unlocked);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -61,13 +61,19 @@ pub struct GameStatsData {
     pub updated_at: u64,
     #[serde(default)]
     pub manual_revision: u64,
+    #[serde(default)]
+    pub stats_bin_mtime: u64,
 }
 
 impl GameStatsData {
     pub fn merge_with(&mut self, other: &GameStatsData) {
+        let self_obs_ts = self.stats_bin_mtime.max(self.last_played_ts);
+        let other_obs_ts = other.stats_bin_mtime.max(other.last_played_ts);
+
         self.playtime_minutes = self.playtime_minutes.max(other.playtime_minutes);
         self.playtime_windows = self.playtime_windows.max(other.playtime_windows);
         self.last_played_ts = self.last_played_ts.max(other.last_played_ts);
+        self.stats_bin_mtime = self.stats_bin_mtime.max(other.stats_bin_mtime);
         self.updated_at = self.updated_at.max(other.updated_at);
 
         // Merge achievements: LWW for authoritative manual edits, monotonic for normal gameplay
@@ -174,12 +180,24 @@ impl GameStatsData {
                         }
                     } else if s.manual_override && other_has_manual_ts {
                         // Case B: Only `other` has an authoritative manual override
-                        existing.value = s.value;
-                        existing.is_float = s.is_float;
-                        existing.manual_override = true;
-                        existing.manual_updated_at = s.manual_updated_at;
+                        if self_obs_ts > s.manual_updated_at {
+                            // Local gameplay happened strictly after the manual edit/reset -> unfreeze stat
+                            existing.manual_override = false;
+                            existing.manual_updated_at = s.manual_updated_at;
+                        } else {
+                            existing.value = s.value;
+                            existing.is_float = s.is_float;
+                            existing.manual_override = true;
+                            existing.manual_updated_at = s.manual_updated_at;
+                        }
                     } else if existing.manual_override && existing_has_manual_ts {
-                        // Case C: Only `existing` has an authoritative manual override -> stays untouched
+                        // Case C: Only `existing` has an authoritative manual override
+                        if other_obs_ts > existing.manual_updated_at {
+                            // Gameplay in `other` happened strictly after the manual edit/reset -> unfreeze stat
+                            existing.value = s.value;
+                            existing.is_float = s.is_float;
+                            existing.manual_override = false;
+                        }
                     } else {
                         // Case D: Neither side is an active manual override -> typed monotonic merge
                         let is_float = existing.is_float || s.is_float;
@@ -210,6 +228,19 @@ impl GameStatsData {
         }
         if other.manual_revision > self.manual_revision {
             self.manual_revision = other.manual_revision;
+            let self_gameplay_newer = self_obs_ts > other.manual_revision;
+            if !self_gameplay_newer || self.raw_user_game_stats_b64.is_none() {
+                if other.raw_user_game_stats_b64.is_some() {
+                    self.raw_user_game_stats_b64 = other.raw_user_game_stats_b64.clone();
+                }
+            }
+            if !self_gameplay_newer || self.librarycache_achievements_b64.is_none() {
+                if other.librarycache_achievements_b64.is_some() {
+                    self.librarycache_achievements_b64 = other.librarycache_achievements_b64.clone();
+                }
+            }
+        } else if self.manual_revision > 0 && other_obs_ts > self.manual_revision {
+            // Newer in-game session after manual_revision -> allow advancing BKV & librarycache
             if other.raw_user_game_stats_b64.is_some() {
                 self.raw_user_game_stats_b64 = other.raw_user_game_stats_b64.clone();
             }
@@ -226,6 +257,33 @@ impl GameStatsData {
                 self.librarycache_achievements_b64 = other.librarycache_achievements_b64.clone();
             }
         }
+    }
+
+    /// Computes a deterministic SHA-256 hex digest of the meaningful stats content,
+    /// normalizing `achievements` (sorted by `id`) and `stats` (sorted by `stat_id`)
+    /// and excluding volatile timestamps (`updated_at`, `stats_bin_mtime`).
+    pub fn canonical_content_sha256(&self) -> String {
+        let mut normalized = self.clone();
+        normalized.updated_at = 0;
+        normalized.stats_bin_mtime = 0;
+        normalized.achievements.sort_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then_with(|| a.stat_id.cmp(&b.stat_id))
+                .then_with(|| a.bit.cmp(&b.bit))
+                .then_with(|| a.unlocked.cmp(&b.unlocked))
+                .then_with(|| a.unlock_time.cmp(&b.unlock_time))
+        });
+        normalized
+            .stats
+            .sort_by(|a, b| a.stat_id.cmp(&b.stat_id).then_with(|| a.value.cmp(&b.value)));
+        let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+        cr_proto::sha256::sha256_hex(&bytes)
+    }
+
+    /// Returns `true` when two `GameStatsData` records carry identical canonical content
+    /// (ignoring `updated_at` and vector ordering).
+    pub fn has_same_canonical_content(&self, other: &GameStatsData) -> bool {
+        self.canonical_content_sha256() == other.canonical_content_sha256()
     }
 }
 
@@ -891,7 +949,7 @@ pub fn read_user_game_stats_bin(
         None
     });
 
-    let mut stat_data_map: HashMap<u32, (Option<u32>, HashMap<u32, u32>)> = HashMap::new();
+    let mut stat_data_map: HashMap<u32, (Option<&KvValue>, HashMap<u32, u32>)> = HashMap::new();
     if let Some(children) = cache_children {
         for sec in children {
             let Ok(stat_id) = sec.name.trim().parse::<u32>() else {
@@ -900,7 +958,7 @@ pub fn read_user_game_stats_bin(
             let KvValue::Object(ref sec_children) = sec.value else {
                 continue;
             };
-            let raw_data = get_child_u32(sec_children, "data");
+            let raw_data = find_child(sec_children, "data").map(|n| &n.value);
             let mut times = HashMap::new();
             if let Some(times_node) = find_child(sec_children, "AchievementTimes") {
                 if let KvValue::Object(ref t_children) = times_node.value {
@@ -922,28 +980,37 @@ pub fn read_user_game_stats_bin(
             state.achievements.insert(ach.api_name.clone(), (false, 0));
             continue;
         }
-        if let Some((Some(bits), times)) = stat_data_map.get(&ach.stat_id) {
-            let unlocked = (*bits & (1u32 << ach.bit)) != 0;
-            let unlock_time = if unlocked {
-                times.get(&ach.bit).copied().unwrap_or(0)
+        if let Some((Some(data_val), times)) = stat_data_map.get(&ach.stat_id) {
+            if let Some(bits) = kv_as_u32(data_val) {
+                let unlocked = (bits & (1u32 << ach.bit)) != 0;
+                let unlock_time = if unlocked {
+                    times.get(&ach.bit).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                state
+                    .achievements
+                    .insert(ach.api_name.clone(), (unlocked, unlock_time));
             } else {
-                0
-            };
-            state
-                .achievements
-                .insert(ach.api_name.clone(), (unlocked, unlock_time));
+                state.achievements.insert(ach.api_name.clone(), (false, 0));
+            }
         } else {
             state.achievements.insert(ach.api_name.clone(), (false, 0));
         }
     }
 
     for st in &schema.stats {
-        let val = if let Some((Some(raw_u32), _)) = stat_data_map.get(&st.stat_id) {
+        let val = if let Some((Some(data_val), _)) = stat_data_map.get(&st.stat_id) {
             match st.stat_type {
-                StatValueType::Integer => (*raw_u32 as i32) as f64,
-                StatValueType::Float | StatValueType::AverageRate => {
-                    f32::from_bits(*raw_u32) as f64
-                }
+                StatValueType::Integer => kv_as_u32(data_val)
+                    .map(|u| (u as i32) as f64)
+                    .unwrap_or(st.default_val),
+                StatValueType::Float | StatValueType::AverageRate => match data_val {
+                    KvValue::Float32(f) => *f as f64,
+                    other => kv_as_u32(other)
+                        .map(|u| f32::from_bits(u) as f64)
+                        .unwrap_or(st.default_val),
+                },
             }
         } else {
             st.default_val
@@ -1599,6 +1666,15 @@ pub fn capture_local_game_stats(
     let stats_bin_bytes = fs::read(&stats_bin_path).ok();
     if let Some(ref bytes) = stats_bin_bytes {
         data.raw_user_game_stats_b64 = Some(base64_encode(bytes));
+        if let Ok(mtime) = fs::metadata(&stats_bin_path)
+            .and_then(|m| m.modified())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            })
+        {
+            data.stats_bin_mtime = mtime.as_secs();
+        }
     }
 
     // 3. Schema from UserGameStatsSchema_<app_id>.bin
@@ -1953,6 +2029,7 @@ mod tests {
             librarycache_achievements_b64: None,
             updated_at: 1730500200,
             manual_revision: 0,
+            ..Default::default()
         };
 
         let json_str = serde_json::to_string_pretty(&stats).expect("failed serialize");
@@ -2949,5 +3026,160 @@ mod tests {
         legacy.merge_with(&manual_reset);
         assert_eq!(legacy.stats[0].value, 0);
         assert!(legacy.stats[0].manual_override);
+    }
+
+    #[test]
+    fn test_s5_canonical_content_sha256_ignores_updated_at_and_ordering_but_detects_real_changes() {
+        let base = GameStatsData {
+            app_id: 457140,
+            account_id: 182447275,
+            playtime_minutes: 320,
+            playtime_windows: 320,
+            last_played_ts: 1730500000,
+            stats: vec![
+                StatRecord { stat_id: 2, value: 10, ..Default::default() },
+                StatRecord { stat_id: 1, value: 5, ..Default::default() },
+            ],
+            achievements: vec![
+                AchievementUnlockRecord {
+                    id: "ACH_B".into(),
+                    stat_id: 1,
+                    bit: 1,
+                    unlocked: false,
+                    unlock_time: 0,
+                    ..Default::default()
+                },
+                AchievementUnlockRecord {
+                    id: "ACH_A".into(),
+                    stat_id: 1,
+                    bit: 0,
+                    unlocked: true,
+                    unlock_time: 1730400000,
+                    ..Default::default()
+                },
+            ],
+            schema_b64: Some("c2NoZW1h".into()),
+            raw_user_game_stats_b64: Some("cmF3".into()),
+            librarycache_achievements_b64: Some("bGli".into()),
+            updated_at: 1730500001,
+            ..Default::default()
+        };
+
+        let reordered_different_ts = GameStatsData {
+            updated_at: 1730999999,
+            stats: vec![
+                StatRecord { stat_id: 1, value: 5, ..Default::default() },
+                StatRecord { stat_id: 2, value: 10, ..Default::default() },
+            ],
+            achievements: vec![
+                base.achievements[1].clone(),
+                base.achievements[0].clone(),
+            ],
+            ..base.clone()
+        };
+
+        assert_eq!(
+            base.canonical_content_sha256(),
+            reordered_different_ts.canonical_content_sha256()
+        );
+        assert!(base.has_same_canonical_content(&reordered_different_ts));
+
+        // Changing playtime_minutes changes digest
+        let mut diff_playtime = base.clone();
+        diff_playtime.playtime_minutes += 1;
+        assert!(!base.has_same_canonical_content(&diff_playtime));
+
+        // Changing last_played_ts changes digest
+        let mut diff_last_played = base.clone();
+        diff_last_played.last_played_ts += 60;
+        assert!(!base.has_same_canonical_content(&diff_last_played));
+
+        // Changing a stat value changes digest
+        let mut diff_stat = base.clone();
+        diff_stat.stats[0].value += 1;
+        assert!(!base.has_same_canonical_content(&diff_stat));
+
+        // Unlocking an achievement changes digest
+        let mut diff_ach = base.clone();
+        diff_ach.achievements[0].unlocked = true;
+        diff_ach.achievements[0].unlock_time = 1730600000;
+        assert!(!base.has_same_canonical_content(&diff_ach));
+    }
+
+    #[test]
+    fn test_a2_manual_override_unfreezes_after_newer_gameplay_and_advances_bkv() {
+        let mut vault = GameStatsData {
+            app_id: 232090,
+            account_id: 12345,
+            manual_revision: 5000,
+            raw_user_game_stats_b64: Some("T0xEX0JLVg==".into()),
+            stats: vec![StatRecord {
+                stat_id: 1,
+                value: 0,
+                is_float: false,
+                manual_override: true,
+                manual_updated_at: 5000,
+            }],
+            ..Default::default()
+        };
+
+        // Older / stale snapshot (obs_ts <= 5000) must NOT overwrite manual reset
+        let stale = GameStatsData {
+            app_id: 232090,
+            account_id: 12345,
+            last_played_ts: 4000,
+            stats_bin_mtime: 4000,
+            raw_user_game_stats_b64: Some("U1RBTEVfQktW".into()),
+            stats: vec![StatRecord {
+                stat_id: 1,
+                value: 999,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        vault.merge_with(&stale);
+        assert_eq!(vault.stats[0].value, 0);
+        assert!(vault.stats[0].manual_override);
+        assert_eq!(vault.raw_user_game_stats_b64.as_deref(), Some("T0xEX0JLVg=="));
+
+        // Newer gameplay session (stats_bin_mtime = 6000 > 5000) must unfreeze stat and advance BKV
+        let newer_play = GameStatsData {
+            app_id: 232090,
+            account_id: 12345,
+            last_played_ts: 6000,
+            stats_bin_mtime: 6000,
+            raw_user_game_stats_b64: Some("TkVXX0JLVg==".into()),
+            stats: vec![StatRecord {
+                stat_id: 1,
+                value: 25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        vault.merge_with(&newer_play);
+        assert_eq!(vault.stats[0].value, 25);
+        assert!(!vault.stats[0].manual_override);
+        assert_eq!(vault.raw_user_game_stats_b64.as_deref(), Some("TkVXX0JLVg=="));
+    }
+
+    #[test]
+    fn test_a4_read_user_game_stats_bin_decodes_bkv_float32_losslessly() {
+        let schema_bytes = build_sample_schema_bkv();
+        let schema = parse_user_game_stats_schema(&schema_bytes, "english").unwrap();
+
+        let bkv_tree = vec![kv_obj(
+            "cache",
+            vec![
+                kv_obj("2", vec![kv_flt("data", 123.75)]),
+                kv_obj("3", vec![kv_flt("data", -4.5)]),
+            ],
+        )];
+        let bytes = serialize_kv1_tree(&bkv_tree);
+        let state = read_user_game_stats_bin(&bytes, &schema).unwrap();
+
+        let dist = *state.stats.get("STAT_DISTANCE").expect("STAT_DISTANCE");
+        let acc = *state.stats.get("STAT_ACCURACY").expect("STAT_ACCURACY");
+        assert!((dist - 123.75).abs() < 1e-4, "expected 123.75, got {}", dist);
+        assert!((acc - (-4.5)).abs() < 1e-4, "expected -4.5, got {}", acc);
     }
 }

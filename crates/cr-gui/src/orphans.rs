@@ -4,14 +4,15 @@
 use crate::win32::*;
 use cr_common::fs_utils::{collect_files_recursive, format_size};
 use cr_common::gdrive::{
-    clear_folder_cache, download_drive_file, find_drive_file_meta, find_or_create_drive_folder,
-    refresh_access_token, upload_file_multipart, DriveLookup,
+    get_cached_folder_entry, invalidate_cached_folder_by_id, refresh_access_token, DriveClient,
+    DriveError, DriveFileItem, DriveRequestOptions,
 };
+use cr_common::gdrive_rate_limit;
 use cr_common::http::to_wide;
 use cr_common::manifest::{parse_manifest, serialize_manifest, ManifestData, ManifestFileRecord};
 use cr_proto::cloud_messages::split_root_token;
 use cr_proto::sha1::sha1_digest;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,37 +30,151 @@ pub struct OrphanGameItem {
 
 pub static SCANNED_ORPHANS: Mutex<Vec<OrphanGameItem>> = Mutex::new(Vec::new());
 
-fn upload_file_attempt_gui(
+fn ensure_gui_app_folder(
+    client: &DriveClient,
     token: &str,
     account_id: u32,
     app_id: u32,
-    rel_filename: &str,
-    data: &[u8],
-) -> bool {
-    let Some(root_id) = find_or_create_drive_folder(token, "ChronoKeep", None) else {
-        return false;
+    opts: DriveRequestOptions,
+) -> Result<String, DriveError> {
+    let root_id = client.find_or_create_drive_folder_detailed(token, "ChronoKeep", None, opts)?;
+    let acct_str = account_id.to_string();
+    let acct_id = match client.find_or_create_drive_folder_detailed(
+        token,
+        &acct_str,
+        Some(&root_id),
+        opts,
+    ) {
+        Ok(id) => id,
+        Err(DriveError::NotFound { .. }) => {
+            invalidate_cached_folder_by_id(&root_id);
+            let fresh_root =
+                client.find_or_create_drive_folder_detailed(token, "ChronoKeep", None, opts)?;
+            client.find_or_create_drive_folder_detailed(token, &acct_str, Some(&fresh_root), opts)?
+        }
+        Err(e) => return Err(e),
     };
-    let Some(acct_id) = find_or_create_drive_folder(token, &account_id.to_string(), Some(&root_id)) else {
-        return false;
-    };
-    let Some(mut parent_id) = find_or_create_drive_folder(token, &app_id.to_string(), Some(&acct_id)) else {
-        return false;
-    };
-
-    let normalized = rel_filename.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() {
-        return false;
+    let app_str = app_id.to_string();
+    match client.find_or_create_drive_folder_detailed(token, &app_str, Some(&acct_id), opts) {
+        Ok(id) => Ok(id),
+        Err(DriveError::NotFound { .. }) => {
+            invalidate_cached_folder_by_id(&acct_id);
+            let fresh_acct = client.find_or_create_drive_folder_detailed(
+                token,
+                &acct_str,
+                Some(&root_id),
+                opts,
+            )?;
+            client.find_or_create_drive_folder_detailed(token, &app_str, Some(&fresh_acct), opts)
+        }
+        Err(e) => Err(e),
     }
-    for sub in &parts[..parts.len() - 1] {
-        let Some(next_id) = find_or_create_drive_folder(token, sub, Some(&parent_id)) else {
-            return false;
-        };
-        parent_id = next_id;
-    }
-    let leaf_name = parts[parts.len() - 1];
+}
 
-    upload_file_multipart(token, &parent_id, leaf_name, data)
+#[allow(clippy::type_complexity)]
+fn prepare_gui_bfs_dirs_and_snapshots(
+    client: &DriveClient,
+    token: &str,
+    app_folder_id: &str,
+    rel_names: &[String],
+    opts: DriveRequestOptions,
+) -> Result<(HashMap<String, String>, HashMap<String, HashMap<String, DriveFileItem>>), DriveError>
+{
+    let mut dir_ids: HashMap<String, String> = HashMap::new();
+    dir_ids.insert(String::new(), app_folder_id.to_string());
+
+    let mut levels: BTreeMap<usize, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    let mut dir_file_counts: HashMap<String, usize> = HashMap::new();
+
+    for rel in rel_names {
+        let norm = rel.replace('\\', "/");
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let dir_segs = &parts[..parts.len() - 1];
+        *dir_file_counts.entry(dir_segs.join("/")).or_insert(0) += 1;
+
+        for depth in 0..dir_segs.len() {
+            let parent_rel = if depth == 0 {
+                String::new()
+            } else {
+                dir_segs[..depth].join("/")
+            };
+            levels
+                .entry(depth)
+                .or_default()
+                .entry(parent_rel)
+                .or_default()
+                .insert(dir_segs[depth].to_string());
+        }
+    }
+
+    for (_depth, parent_map) in levels {
+        for (parent_rel, child_names) in parent_map {
+            let Some(parent_id) = dir_ids.get(&parent_rel).cloned() else {
+                continue;
+            };
+            let mut missing = Vec::new();
+            for child in &child_names {
+                let child_rel = if parent_rel.is_empty() {
+                    child.clone()
+                } else {
+                    format!("{}/{}", parent_rel, child)
+                };
+                if let Some(cached) = get_cached_folder_entry(Some(&parent_id), child) {
+                    dir_ids.insert(child_rel, cached);
+                } else {
+                    missing.push(child.clone());
+                }
+            }
+            if !missing.is_empty() {
+                let existing = client.list_drive_folders_detailed(token, &parent_id, opts)?;
+                let mut by_name: HashMap<String, String> = HashMap::with_capacity(existing.len());
+                for sub in existing {
+                    by_name.entry(sub.name).or_insert(sub.id);
+                }
+                for child in missing {
+                    let child_rel = if parent_rel.is_empty() {
+                        child.clone()
+                    } else {
+                        format!("{}/{}", parent_rel, child)
+                    };
+                    if let Some(found) = by_name.get(&child) {
+                        dir_ids.insert(child_rel, found.clone());
+                    } else {
+                        let created = client.find_or_create_drive_folder_detailed(
+                            token,
+                            &child,
+                            Some(&parent_id),
+                            opts,
+                        )?;
+                        dir_ids.insert(child_rel, created);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut snapshots: HashMap<String, HashMap<String, DriveFileItem>> = HashMap::new();
+    for (dir_rel, count) in dir_file_counts {
+        if count >= 2 {
+            if let Some(folder_id) = dir_ids.get(&dir_rel) {
+                if !snapshots.contains_key(folder_id) {
+                    let items = client.list_drive_files_detailed(token, folder_id, opts, false)?;
+                    let mut snap = HashMap::new();
+                    for it in items {
+                        if it.mime_type != "application/vnd.google-apps.folder" {
+                            snap.insert(it.name.clone(), it);
+                        }
+                    }
+                    snapshots.insert(folder_id.clone(), snap);
+                }
+            }
+        }
+    }
+
+    Ok((dir_ids, snapshots))
 }
 
 pub(crate) fn sync_orphan_file_to_drive_with_retry(
@@ -69,11 +184,27 @@ pub(crate) fn sync_orphan_file_to_drive_with_retry(
     rel_filename: &str,
     data: &[u8],
 ) -> bool {
-    if upload_file_attempt_gui(token, account_id, app_id, rel_filename, data) {
-        return true;
+    let client = DriveClient::with_source("gui");
+    let opts = DriveRequestOptions::background(25_000);
+    let Ok(app_folder_id) = ensure_gui_app_folder(&client, token, account_id, app_id, opts) else {
+        return false;
+    };
+    let normalized = rel_filename.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
     }
-    clear_folder_cache();
-    upload_file_attempt_gui(token, account_id, app_id, rel_filename, data)
+    let mut parent_id = app_folder_id;
+    for sub in &parts[..parts.len() - 1] {
+        match client.find_or_create_drive_folder_detailed(token, sub, Some(&parent_id), opts) {
+            Ok(next_id) => parent_id = next_id,
+            Err(_) => return false,
+        }
+    }
+    let leaf_name = parts[parts.len() - 1];
+    client
+        .upload_file_detailed(token, &parent_id, leaf_name, data, None)
+        .is_ok()
 }
 
 pub unsafe fn on_scan_orphans(hwnd: HWND) {
@@ -611,6 +742,65 @@ pub(crate) fn collect_uploadable_save_files_with_env(
     files_to_sync
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatsManualSyncResult {
+    Uploaded,
+    Unchanged,
+    DeferredRateLimited,
+    NoLocalData,
+}
+
+fn rate_limit_pause_error_msg(lang: crate::i18n::Lang, remaining_secs: u64) -> String {
+    let secs = remaining_secs.max(1);
+    if lang.is_pt() {
+        format!(
+            "O Google Drive solicitou uma pausa temporária por limite de taxa. Aguarde {}s antes de tentar sincronizar novamente.",
+            secs
+        )
+    } else {
+        format!(
+            "Google Drive requested a temporary rate-limit pause. Please wait {}s before syncing again.",
+            secs
+        )
+    }
+}
+
+fn stats_synced_digest_path(vault_dir: &Path, account_id: u32, app_id: u32) -> PathBuf {
+    vault_dir
+        .join(account_id.to_string())
+        .join(app_id.to_string())
+        .join("stats.synced.sha256")
+}
+
+fn load_stats_synced_digest(vault_dir: &Path, account_id: u32, app_id: u32) -> Option<String> {
+    let raw = fs::read_to_string(stats_synced_digest_path(vault_dir, account_id, app_id)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn save_stats_synced_digest_atomic(vault_dir: &Path, account_id: u32, app_id: u32, digest: &str) {
+    let path = stats_synced_digest_path(vault_dir, account_id, app_id);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("sha256.tmp");
+    if fs::write(&tmp, digest.trim().as_bytes()).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::write(&path, digest.trim().as_bytes());
+            }
+        }
+    } else {
+        let _ = fs::write(&path, digest.trim().as_bytes());
+    }
+}
+
 pub fn upload_single_game_save(
     steam_dir: &Path,
     vault_dir: &Path,
@@ -619,6 +809,36 @@ pub fn upload_single_game_save(
     lang: crate::i18n::Lang,
     sync_stats: bool,
 ) -> Result<usize, String> {
+    if matches!(app_id, 0 | 7 | 760 | 241100 | 241300) {
+        return Ok(0);
+    }
+
+    // 1. Pre-check global Google Drive rate-limit cooldown (0 HTTP calls when paused)
+    let rl_status = gdrive_rate_limit::current_rate_limit_status(false);
+    if rl_status.paused {
+        return Err(rate_limit_pause_error_msg(lang, rl_status.remaining_secs));
+    }
+
+    // 2. Acquire cross-process transfer lease so GUI never duplicates an active daemon transfer (AC-09)
+    let Some(_xproc_lease) = gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+        account_id,
+        app_id,
+        "upload",
+        "gui",
+    ) else {
+        return Err(if lang.is_pt() {
+            format!(
+                "A sincronização do AppID {} já está em andamento em segundo plano. Aguarde a conclusão antes de enviar novamente.",
+                app_id
+            )
+        } else {
+            format!(
+                "Sync for AppID {} is already in progress in the background. Please wait for it to finish before uploading again.",
+                app_id
+            )
+        });
+    };
+
     let token_path = find_or_create_gdrive_token_file(steam_dir).ok_or_else(|| {
         if lang.is_pt() {
             "Conta Google Drive não conectada. Conecte sua conta antes de sincronizar.".to_string()
@@ -628,6 +848,10 @@ pub fn upload_single_game_save(
     })?;
 
     let token = refresh_access_token(&token_path).ok_or_else(|| {
+        if gdrive_rate_limit::is_rate_limited_now() {
+            let st = gdrive_rate_limit::current_rate_limit_status(false);
+            return rate_limit_pause_error_msg(lang, st.remaining_secs);
+        }
         if lang.is_pt() {
             "Falha ao renovar token de acesso do Google Drive. Refaça o login nas configurações.".to_string()
         } else {
@@ -645,8 +869,24 @@ pub fn upload_single_game_save(
         .join("files");
 
     if valid_files.is_empty() {
-        if sync_stats && sync_game_stats_single(steam_dir, vault_dir, app_id, account_id, Some(&token)) {
-            return Ok(1);
+        if sync_stats {
+            match sync_game_stats_single_detailed(
+                steam_dir,
+                vault_dir,
+                app_id,
+                account_id,
+                Some(&token),
+                lang,
+            )? {
+                StatsManualSyncResult::Uploaded | StatsManualSyncResult::Unchanged => {
+                    return Ok(1);
+                }
+                StatsManualSyncResult::DeferredRateLimited => {
+                    let st = gdrive_rate_limit::current_rate_limit_status(false);
+                    return Err(rate_limit_pause_error_msg(lang, st.remaining_secs));
+                }
+                StatsManualSyncResult::NoLocalData => {}
+            }
         }
         return Ok(0);
     }
@@ -669,35 +909,133 @@ pub fn upload_single_game_save(
 
     let max_mb = load_max_upload_mb(steam_dir);
     let max_bytes = max_mb * 1024 * 1024;
-    let mut uploaded_count = 0;
-    let mut oversized_count = 0;
-    let mut failed_count = 0;
+
+    let mut eligible_files: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut oversized_count = 0usize;
 
     for (rel_name, full_path) in &valid_files {
         let (root_token, clean_filename) = split_root_token(rel_name);
         if clean_filename.is_empty() {
             continue;
         }
-
         let vault_dest = vault_app_files.join(&clean_filename);
         if let Some(parent) = vault_dest.parent() {
             let _ = fs::create_dir_all(parent);
         }
-
         let file_len = fs::metadata(full_path).map(|m| m.len()).unwrap_or(0);
-        // Verifica o limite de upload configurado na UI antes de carregar o arquivo na RAM
         if file_len > max_bytes {
             let _ = fs::copy(full_path, &vault_dest);
             oversized_count += 1;
             continue;
         }
+        eligible_files.push((root_token, clean_filename, full_path.clone()));
+    }
 
-        if let Ok(bytes) = fs::read(full_path) {
-            // Guarda sempre no Cofre local para preservação do save
-            let _ = fs::write(&vault_dest, &bytes);
+    if eligible_files.is_empty() {
+        if oversized_count > 0 {
+            return Err(if lang.is_pt() {
+                format!(
+                    "Nenhum arquivo enviado à nuvem: todos os {} arquivo(s) do AppID {} excedem o limite de upload manual ({} MB) e foram preservados apenas no Cofre local.",
+                    valid_files.len(),
+                    app_id,
+                    max_mb
+                )
+            } else {
+                format!(
+                    "No files uploaded to cloud: all {} file(s) for AppID {} exceed the manual upload limit ({} MB) and were preserved in the local Vault only.",
+                    valid_files.len(),
+                    app_id,
+                    max_mb
+                )
+            });
+        }
+        return Ok(0);
+    }
 
-            let ok = sync_orphan_file_to_drive_with_retry(&token, account_id, app_id, &clean_filename, &bytes);
-            if ok {
+    // 3. Use DriveClient with BFS directory preparation + leaf snapshots (zero global cache wipe!)
+    let client = DriveClient::with_source("gui");
+    let meta_opts = DriveRequestOptions::background(25_000);
+    let app_folder_id = ensure_gui_app_folder(&client, &token, account_id, app_id, meta_opts)
+        .map_err(|err| {
+            if err.is_rate_limited() {
+                rate_limit_pause_error_msg(
+                    lang,
+                    err.retry_after_secs()
+                        .unwrap_or_else(|| gdrive_rate_limit::current_rate_limit_status(false).remaining_secs),
+                )
+            } else if lang.is_pt() {
+                format!(
+                    "Falha ao preparar pasta do AppID {} no Google Drive: {}",
+                    app_id,
+                    err.diagnostic()
+                )
+            } else {
+                format!(
+                    "Failed to prepare Google Drive folder for AppID {}: {}",
+                    app_id,
+                    err.diagnostic()
+                )
+            }
+        })?;
+
+    let rel_list: Vec<String> = eligible_files.iter().map(|(_, c, _)| c.clone()).collect();
+    let (dir_ids, leaf_snapshots) =
+        prepare_gui_bfs_dirs_and_snapshots(&client, &token, &app_folder_id, &rel_list, meta_opts)
+            .map_err(|err| {
+                if err.is_rate_limited() {
+                    rate_limit_pause_error_msg(
+                        lang,
+                        err.retry_after_secs()
+                            .unwrap_or_else(|| gdrive_rate_limit::current_rate_limit_status(false).remaining_secs),
+                    )
+                } else if lang.is_pt() {
+                    format!(
+                        "Falha ao preparar subpastas do AppID {} no Google Drive: {}",
+                        app_id,
+                        err.diagnostic()
+                    )
+                } else {
+                    format!(
+                        "Failed to prepare subfolders for AppID {} on Google Drive: {}",
+                        app_id,
+                        err.diagnostic()
+                    )
+                }
+            })?;
+
+    let mut uploaded_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for (root_token, clean_filename, full_path) in &eligible_files {
+        if gdrive_rate_limit::is_rate_limited_now() {
+            let st = gdrive_rate_limit::current_rate_limit_status(false);
+            return Err(rate_limit_pause_error_msg(lang, st.remaining_secs));
+        }
+
+        let vault_dest = vault_app_files.join(clean_filename);
+        let Ok(bytes) = fs::read(full_path) else {
+            failed_count += 1;
+            continue;
+        };
+        let _ = fs::write(&vault_dest, &bytes);
+
+        let norm = clean_filename.replace('\\', "/");
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let dir_rel = parts[..parts.len() - 1].join("/");
+        let leaf = parts[parts.len() - 1];
+        let Some(parent_id) = dir_ids.get(&dir_rel) else {
+            failed_count += 1;
+            continue;
+        };
+        let known_existing = leaf_snapshots
+            .get(parent_id)
+            .map(|snap| snap.get(leaf).cloned());
+
+        match client.upload_file_detailed(&token, parent_id, leaf, &bytes, known_existing) {
+            Ok(_) => {
                 uploaded_count += 1;
 
                 let sha = sha1_digest(&bytes);
@@ -709,8 +1047,8 @@ pub fn upload_single_game_save(
                     .unwrap_or(0);
 
                 let effective_token = if !root_token.is_empty() {
-                    root_token
-                } else if let Some(existing) = manifest_data.files.get(&clean_filename) {
+                    root_token.clone()
+                } else if let Some(existing) = manifest_data.files.get(clean_filename) {
                     if !existing.root_token.is_empty() {
                         existing.root_token.clone()
                     } else {
@@ -723,7 +1061,7 @@ pub fn upload_single_game_save(
                 manifest_data.files.insert(
                     clean_filename.clone(),
                     ManifestFileRecord {
-                        filename: clean_filename,
+                        filename: clean_filename.clone(),
                         root_token: effective_token,
                         sha1: sha,
                         timestamp: file_ts,
@@ -731,7 +1069,16 @@ pub fn upload_single_game_save(
                         platforms_to_sync: 0xFFFF_FFFF,
                     },
                 );
-            } else {
+            }
+            Err(err) if err.is_rate_limited() => {
+                // Abort immediately on rate limit without publishing partial manifest.tsv (AC-07, AC-13)
+                return Err(rate_limit_pause_error_msg(
+                    lang,
+                    err.retry_after_secs()
+                        .unwrap_or_else(|| gdrive_rate_limit::current_rate_limit_status(false).remaining_secs),
+                ));
+            }
+            Err(_) => {
                 failed_count += 1;
             }
         }
@@ -751,50 +1098,23 @@ pub fn upload_single_game_save(
         });
     }
 
-    if uploaded_count == 0 {
-        if oversized_count > 0 {
-            return Err(if lang.is_pt() {
-                format!(
-                    "Nenhum arquivo enviado à nuvem: todos os {} arquivo(s) do AppID {} excedem o limite de upload manual ({} MB) e foram preservados apenas no Cofre local.",
-                    valid_files.len(),
-                    app_id,
-                    max_mb
-                )
-            } else {
-                format!(
-                    "No files uploaded to cloud: all {} file(s) for AppID {} exceed the manual upload limit ({} MB) and were preserved in the local Vault only.",
-                    valid_files.len(),
-                    app_id,
-                    max_mb
-                )
-            });
-        } else {
-            return Err(if lang.is_pt() {
-                format!(
-                    "Falha ao enviar os {} arquivo(s) do AppID {} para o Google Drive. Verifique a conexão com a internet ou permissões da conta.",
-                    valid_files.len(),
-                    app_id
-                )
-            } else {
-                format!(
-                    "Failed to upload {} file(s) for AppID {} to Google Drive. Check your internet connection or account permissions.",
-                    valid_files.len(),
-                    app_id
-                )
-            });
-        }
-    }
-
     let manifest_content = serialize_manifest(&manifest_data);
 
-    let manifest_ok = sync_orphan_file_to_drive_with_retry(
+    let manifest_res = client.upload_file_detailed(
         &token,
-        account_id,
-        app_id,
+        &app_folder_id,
         "manifest.tsv",
         manifest_content.as_bytes(),
+        None,
     );
-    if !manifest_ok {
+    if let Err(err) = manifest_res {
+        if err.is_rate_limited() {
+            return Err(rate_limit_pause_error_msg(
+                lang,
+                err.retry_after_secs()
+                    .unwrap_or_else(|| gdrive_rate_limit::current_rate_limit_status(false).remaining_secs),
+            ));
+        }
         return Err(if lang.is_pt() {
             format!(
                 "Os arquivos de save do AppID {} foram enviados, mas houve falha ao sincronizar o índice 'manifest.tsv' com o Google Drive.",
@@ -813,8 +1133,8 @@ pub fn upload_single_game_save(
     }
     let _ = fs::write(&manifest_file, manifest_content.as_bytes());
 
-    // Sincroniza conquistas e tempo de jogo para jogos não-Steam / gerenciados se solicitado
-    if sync_stats {
+    // 4. AC-06: Sync stats ONLY AFTER manifest.tsv succeeded and ONLY if not rate-limited
+    if sync_stats && !gdrive_rate_limit::is_rate_limited_now() {
         let _ = sync_game_stats_single(steam_dir, vault_dir, app_id, account_id, Some(&token));
     }
 
@@ -840,17 +1160,21 @@ pub fn upload_single_game_save(
     Ok(uploaded_count)
 }
 
-pub fn sync_game_stats_single(
+pub(crate) fn sync_game_stats_single_detailed(
     steam_dir: &Path,
     vault_dir: &Path,
     app_id: u32,
     account_id: u32,
     token_opt: Option<&str>,
-) -> bool {
+    lang: crate::i18n::Lang,
+) -> Result<StatsManualSyncResult, String> {
     // R02: Never sync Valve system AppIDs or Official Steam games to Vault / Google Drive
+    if matches!(app_id, 0 | 7 | 760 | 241100 | 241300) {
+        return Ok(StatsManualSyncResult::NoLocalData);
+    }
     match crate::achievements::classify_game_origin(steam_dir, vault_dir, account_id, app_id) {
         Ok(false) => {}
-        _ => return false,
+        _ => return Ok(StatsManualSyncResult::NoLocalData),
     }
 
     let stats_path = vault_dir
@@ -864,28 +1188,55 @@ pub fn sync_game_stats_single(
         .and_then(|b| serde_json::from_slice::<cr_common::stats::GameStatsData>(&b).ok());
 
     let mut current_stats = match (local_stats, vault_stats) {
-        (Some(mut l), Some(v)) => {
-            l.merge_with(&v);
-            Some(l)
+        (Some(l), Some(v)) => {
+            let mut merged = v.clone();
+            merged.merge_with(&l);
+            if v.has_same_canonical_content(&merged) {
+                merged.updated_at = v.updated_at;
+            }
+            Some(merged)
         }
         (Some(l), None) => Some(l),
         (None, Some(v)) => Some(v),
         (None, None) => None,
     };
 
-    // Se temos token do Google Drive, tenta buscar se existe stats.json remoto para merge
-    if let Some(token) = token_opt {
-        if let Some(root_id) = find_or_create_drive_folder(token, "ChronoKeep", None) {
-            if let Some(acct_id) = find_or_create_drive_folder(token, &account_id.to_string(), Some(&root_id)) {
-                if let Some(app_folder_id) = find_or_create_drive_folder(token, &app_id.to_string(), Some(&acct_id)) {
-                    if let DriveLookup::Found((meta, _)) = find_drive_file_meta(token, &app_folder_id, "stats.json") {
-                        if let Some(cloud_bytes) = download_drive_file(token, &meta.id) {
-                            if let Ok(cloud_stats) = serde_json::from_slice::<cr_common::stats::GameStatsData>(&cloud_bytes) {
-                                match current_stats.as_mut() {
-                                    Some(curr) => curr.merge_with(&cloud_stats),
-                                    None => current_stats = Some(cloud_stats),
-                                }
-                            }
+    // Fast path AC-05: If canonical content SHA-256 matches last synced digest, make 0 Drive calls!
+    if let Some(ref curr) = current_stats {
+        let local_digest = curr.canonical_content_sha256();
+        if load_stats_synced_digest(vault_dir, account_id, app_id).as_deref()
+            == Some(local_digest.as_str())
+        {
+            if let Some(parent) = stats_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(stats_bytes) = serde_json::to_vec_pretty(curr) {
+                let _ = fs::write(&stats_path, &stats_bytes);
+            }
+            let _ = cr_common::stats::restore_local_game_stats(steam_dir, account_id, app_id, curr);
+            return Ok(StatsManualSyncResult::Unchanged);
+        }
+    }
+
+    // Check rate limit BEFORE opening network (preserve locally only if paused)
+    let rate_limited_now = token_opt.is_some() && gdrive_rate_limit::is_rate_limited_now();
+
+    if let (Some(token), false) = (token_opt, rate_limited_now) {
+        let client = DriveClient::with_source("gui");
+        let opts = DriveRequestOptions::background(20_000);
+        if let Ok(app_folder_id) = ensure_gui_app_folder(&client, token, account_id, app_id, opts)
+        {
+            if let Ok(Some((meta, _))) =
+                client.find_drive_file_in_folder_detailed(token, &app_folder_id, "stats.json", opts, false)
+            {
+                if let Ok(cloud_bytes) = client.download_drive_file_detailed(token, &meta.id, opts)
+                {
+                    if let Ok(cloud_stats) =
+                        serde_json::from_slice::<cr_common::stats::GameStatsData>(&cloud_bytes)
+                    {
+                        match current_stats.as_mut() {
+                            Some(curr) => curr.merge_with(&cloud_stats),
+                            None => current_stats = Some(cloud_stats),
                         }
                     }
                 }
@@ -894,15 +1245,19 @@ pub fn sync_game_stats_single(
     }
 
     let Some(final_stats) = current_stats else {
-        return false;
+        return Ok(StatsManualSyncResult::NoLocalData);
     };
 
-    // 1. Salva no Vault
+    // 1. Save locally in Vault
     if let Some(parent) = stats_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let Ok(stats_bytes) = serde_json::to_vec_pretty(&final_stats) else {
-        return false;
+        return Err(if lang.is_pt() {
+            "Falha ao serializar stats.json localmente.".to_string()
+        } else {
+            "Failed to serialize stats.json locally.".to_string()
+        });
     };
     let _ = fs::write(&stats_path, &stats_bytes);
 
@@ -911,18 +1266,79 @@ pub fn sync_game_stats_single(
         let _ = cr_common::stats::restore_local_game_stats(steam_dir, account_id, app_id, &final_stats);
     }
 
-    // 3. Se temos token, envia para o Google Drive
-    if let Some(token) = token_opt {
-        let _ = sync_orphan_file_to_drive_with_retry(
-            token,
-            account_id,
-            app_id,
-            "stats.json",
-            &stats_bytes,
-        );
+    if token_opt.is_none() {
+        return Ok(StatsManualSyncResult::Unchanged);
     }
 
-    true
+    let final_digest = final_stats.canonical_content_sha256();
+    if load_stats_synced_digest(vault_dir, account_id, app_id).as_deref()
+        == Some(final_digest.as_str())
+    {
+        return Ok(StatsManualSyncResult::Unchanged);
+    }
+
+    if rate_limited_now || gdrive_rate_limit::is_rate_limited_now() {
+        return Ok(StatsManualSyncResult::DeferredRateLimited);
+    }
+
+    // 3. Upload to Google Drive via DriveClient ("gui") and persist canonical synced digest
+    if let Some(token) = token_opt {
+        let client = DriveClient::with_source("gui");
+        let opts = DriveRequestOptions::background(25_000);
+        let app_folder_id = match ensure_gui_app_folder(&client, token, account_id, app_id, opts) {
+            Ok(id) => id,
+            Err(e) if e.is_rate_limited() => {
+                return Ok(StatsManualSyncResult::DeferredRateLimited);
+            }
+            Err(e) => {
+                return Err(if lang.is_pt() {
+                    format!("Erro ao preparar pasta no Google Drive: {}", e.diagnostic())
+                } else {
+                    format!("Failed to prepare Google Drive folder: {}", e.diagnostic())
+                });
+            }
+        };
+
+        match client.upload_file_detailed(token, &app_folder_id, "stats.json", &stats_bytes, None) {
+            Ok(_) => {
+                save_stats_synced_digest_atomic(vault_dir, account_id, app_id, &final_digest);
+                return Ok(StatsManualSyncResult::Uploaded);
+            }
+            Err(e) if e.is_rate_limited() => {
+                return Ok(StatsManualSyncResult::DeferredRateLimited);
+            }
+            Err(e) => {
+                return Err(if lang.is_pt() {
+                    format!("Erro ao enviar stats.json ao Google Drive: {}", e.diagnostic())
+                } else {
+                    format!("Failed to upload stats.json to Google Drive: {}", e.diagnostic())
+                });
+            }
+        }
+    }
+
+    Ok(StatsManualSyncResult::Unchanged)
+}
+
+pub fn sync_game_stats_single(
+    steam_dir: &Path,
+    vault_dir: &Path,
+    app_id: u32,
+    account_id: u32,
+    token_opt: Option<&str>,
+) -> bool {
+    match sync_game_stats_single_detailed(
+        steam_dir,
+        vault_dir,
+        app_id,
+        account_id,
+        token_opt,
+        crate::i18n::Lang::EnUs,
+    ) {
+        Ok(StatsManualSyncResult::Uploaded | StatsManualSyncResult::Unchanged) => true,
+        Ok(StatsManualSyncResult::DeferredRateLimited | StatsManualSyncResult::NoLocalData)
+        | Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -997,6 +1413,141 @@ mod tests {
         // Original file on disk must remain byte-for-byte untouched
         assert_eq!(fs::read(&original_save).unwrap(), original_bytes);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_s17_manual_upload_and_stats_respect_global_pause_xproc_lease_and_canonical_digest() {
+        let _rl_lock = gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "chronokeep_orphans_s17_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let steam_dir = root.join("steam");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&steam_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let rl_path = root.join("gdrive_rate_limit.json");
+        gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let acct = 182447275u32;
+        let app = 457140u32;
+
+        // Mark app as Tools-managed (R02 isolates Official Steam games from Vault/Drive)
+        let stplugin_dir = steam_dir.join("config").join("stplug-in");
+        fs::create_dir_all(&stplugin_dir).unwrap();
+        fs::write(
+            stplugin_dir.join(format!("{}.lua", app)),
+            format!("addappid({})", app),
+        )
+        .unwrap();
+
+        // Seed local playtime so capture_local_game_stats finds real stats
+        let lc_path = steam_dir
+            .join("userdata")
+            .join(acct.to_string())
+            .join("config")
+            .join("localconfig.vdf");
+        fs::create_dir_all(lc_path.parent().unwrap()).unwrap();
+        fs::write(
+            &lc_path,
+            cr_common::stats::update_localconfig_playtime("", app, 180, 1_730_500_000),
+        )
+        .unwrap();
+
+        // 1) Under active global rate limit pause -> upload_single_game_save returns localized error immediately (0 HTTP)
+        let _ = gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(45),
+            "daemon",
+        );
+        let err_pt = upload_single_game_save(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            crate::i18n::Lang::PtBr,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_pt.contains("pausa"), "expected pt-BR pause msg, got: {}", err_pt);
+
+        // sync_game_stats_single under pause returns false / DeferredRateLimited (0 HTTP)
+        assert!(!sync_game_stats_single(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            Some("fake_token")
+        ));
+        let stats_res = sync_game_stats_single_detailed(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            Some("fake_token"),
+            crate::i18n::Lang::EnUs,
+        )
+        .unwrap();
+        assert_eq!(stats_res, StatsManualSyncResult::DeferredRateLimited);
+
+        // 2) Clear pause; hold daemon cross-process lease -> upload_single_game_save returns localized already-in-progress error (AC-09)
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        let daemon_lease = gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+            acct, app, "upload", "daemon",
+        )
+        .expect("daemon lease");
+        let err_lease = upload_single_game_save(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            crate::i18n::Lang::EnUs,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_lease.to_ascii_lowercase().contains("already in progress"),
+            "expected already-in-progress msg, got: {}",
+            err_lease
+        );
+        drop(daemon_lease);
+
+        // 3) Matching canonical digest in stats.synced.sha256 -> sync_game_stats_single returns true / Unchanged with 0 Drive calls (AC-05)
+        let captured =
+            cr_common::stats::capture_local_game_stats(&steam_dir, acct, app).expect("captured");
+        let digest = captured.canonical_content_sha256();
+        save_stats_synced_digest_atomic(&vault_dir, acct, app, &digest);
+
+        let unchanged = sync_game_stats_single_detailed(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            Some("fake_token_never_used"),
+            crate::i18n::Lang::EnUs,
+        )
+        .unwrap();
+        assert_eq!(unchanged, StatsManualSyncResult::Unchanged);
+        assert!(sync_game_stats_single(
+            &steam_dir,
+            &vault_dir,
+            app,
+            acct,
+            Some("fake_token_never_used")
+        ));
+
+        gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        gdrive_rate_limit::set_shared_state_path_override(None);
         let _ = fs::remove_dir_all(&root);
     }
 }

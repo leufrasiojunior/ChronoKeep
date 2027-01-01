@@ -29,10 +29,14 @@
   --accent-hover: #78D5FF;
   --accent-pressed: #48B7EB;
   --accent-bg: #0078D4;
+  --on-accent-text: #FFFFFF;
   
   --success-color: #6CCB5F;
   --warning-color: #FCE100;
   --error-color: #FF99A4;
+  --danger-bg: #C42B1C;
+  --danger-bg-hover: #A4262C;
+  --on-danger-text: #FFFFFF;
   
   --nav-width: 250px;
   --header-height: 48px;
@@ -71,10 +75,14 @@
   --accent-hover: #1879CD;
   --accent-pressed: #005A9E;
   --accent-bg: #0067C0;
+  --on-accent-text: #FFFFFF;
   
   --success-color: #107C10;
   --warning-color: #835C00;
   --error-color: #C42B1C;
+  --danger-bg: #C42B1C;
+  --danger-bg-hover: #A4262C;
+  --on-danger-text: #FFFFFF;
 
   --dialog-bg: #FFFFFF;
   --dialog-header-bg: #F8F9FA;
@@ -4266,14 +4274,15 @@ input:checked + .slider:before {
   padding: 0 5px;
   border-radius: 999px;
   background: var(--accent-bg);
-  color: var(--accent-text, #ffffff);
+  color: var(--on-accent-text);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
 
 .ach-subtab-pending-dot.has-error {
-  background: var(--error-color);
+  background: var(--danger-bg);
+  color: var(--on-danger-text);
 }
 
 .ach-progress-actions {
@@ -4555,13 +4564,13 @@ input:checked + .slider:before {
 }
 
 .btn-danger {
-  background: var(--error-color);
-  color: var(--accent-text, #ffffff);
+  background: var(--danger-bg);
+  color: var(--on-danger-text);
   border: 1px solid rgba(196, 43, 28, 0.75);
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: rgba(196, 43, 28, 0.88);
+  background: var(--danger-bg-hover);
   border-color: var(--error-color);
 }
 
@@ -4853,6 +4862,44 @@ input:checked + .slider:before {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.4;
+}
+
+.games-cloud-banner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.games-cloud-banner-pending-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.games-cloud-banner-empty-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.btn-cloud-rate-limit-disabled,
+#btn-refresh-games.is-rate-limit-disabled,
+[data-games-cloud-action="retry"]:disabled,
+[data-detail-saves-action="retry"]:disabled,
+[data-cloud-banner-action="retry"]:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+  pointer-events: auto;
+  border-color: var(--card-border);
 }
 
 .games-cloud-banner-actions {
