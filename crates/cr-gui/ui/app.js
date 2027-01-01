@@ -359,6 +359,9 @@ function refreshDynamicUI() {
   if (onboardingWizard && onboardingWizard.getState().isOpen) {
     renderOnboardingWizard(onboardingWizard.getState());
   }
+  if (typeof refreshAchievementsManagerLanguageUI === "function") {
+    refreshAchievementsManagerLanguageUI();
+  }
 }
 
 function showToast(message, duration = 3500) {
@@ -893,6 +896,10 @@ function navigateToPage(pageId, targetElementId = null) {
     } else {
       loadGamesCatalog({ force: false, silent: false });
     }
+  } else if (pageId === "achievements") {
+    if (typeof onEnterAchievementsPage === "function") {
+      onEnterAchievementsPage();
+    }
   } else if (pageId === "about") {
     if (!lastUpdateCheckResult) {
       checkForUpdates(false);
@@ -915,6 +922,20 @@ function setupNavigation() {
   const navItems = document.querySelectorAll(".nav-item[data-page]");
 
   const activatePage = (btn, pageId) => {
+    const activeAchPage = document.getElementById("page-achievements");
+    if (
+      activeAchPage &&
+      activeAchPage.classList.contains("active") &&
+      pageId !== "achievements" &&
+      typeof confirmDiscardUnsavedAchievements === "function" &&
+      pageAchievementsController &&
+      pageAchievementsController.hasUnsavedChanges()
+    ) {
+      confirmDiscardUnsavedAchievements(pageAchievementsController, () => {
+        navigateToPage(pageId);
+      });
+      return;
+    }
     navigateToPage(pageId);
   };
 
@@ -5435,6 +5456,10 @@ function patchGameDomInPlace(game) {
 }
 
 function renderGamesCatalog() {
+  const achPageEl = document.getElementById("page-achievements");
+  if (achPageEl && achPageEl.classList.contains("active") && typeof renderAchievementsPageGamesList === "function") {
+    renderAchievementsPageGamesList();
+  }
   const gridEl = document.getElementById("games-grid");
   const listViewEl = document.getElementById("games-list-view");
   const tableBody = document.getElementById("games-table-tbody");
@@ -6005,6 +6030,12 @@ function refreshOpenGameDetailModal(game) {
   const cloudIconBox = document.getElementById("detail-cloud-icon-box");
   const savesCountEl = document.getElementById("detail-saves-count");
   const savesSizeEl = document.getElementById("detail-saves-size");
+  const detailSyncWrapper = document.getElementById("detail-sync-dropdown-wrapper");
+  if (detailSyncWrapper) {
+    const isOff = String(game.origin || "").toLowerCase() === "official";
+    detailSyncWrapper.style.display = isOff ? "none" : "inline-flex";
+  }
+
   const btnSyncDetail = document.getElementById("btn-detail-sync-stats");
   const menuSyncDetail = document.getElementById("menu-detail-sync");
   const detailBanner = document.getElementById("detail-sync-banner");
@@ -6808,6 +6839,12 @@ function openGameDetailModal(gameOrKey) {
     };
   }
 
+  const detailSyncWrapper = document.getElementById("detail-sync-dropdown-wrapper");
+  if (detailSyncWrapper) {
+    const isOff = String(game.origin || "").toLowerCase() === "official";
+    detailSyncWrapper.style.display = isOff ? "none" : "inline-flex";
+  }
+
   const btnSyncDetail = document.getElementById("btn-detail-sync-stats");
   const menuSyncDetail = document.getElementById("menu-detail-sync");
   if (btnSyncDetail && menuSyncDetail) {
@@ -7042,13 +7079,1948 @@ function toggleAchievementSpoiler(name) {
 }
 window.toggleAchievementSpoiler = toggleAchievementSpoiler;
 
+// --------------------------------------------------------------------------
+// Unified Editable Achievements Manager (Eixo 1 — Modal + Dedicated Page)
+// --------------------------------------------------------------------------
+const modalAchievementsController =
+  window.ChronoAchievementsManager &&
+  typeof window.ChronoAchievementsManager.createAchievementsManagerController === "function"
+    ? window.ChronoAchievementsManager.createAchievementsManagerController()
+    : null;
+
+const pageAchievementsController =
+  window.ChronoAchievementsManager &&
+  typeof window.ChronoAchievementsManager.createAchievementsManagerController === "function"
+    ? window.ChronoAchievementsManager.createAchievementsManagerController()
+    : null;
+
+let achPageOriginFilter = "tools";
+let achPageGameSearch = "";
+let achPageShowAllGames = false;
+let achPageSelectedGame = null;
+let achModalLoading = false;
+let achPageLoading = false;
+let activeOfficialConfirmHandlers = null;
+let activeUnsavedConfirmHandlers = null;
+let activeResetStatsConfirmHandlers = null;
+let activeResetStatsModalState = null;
+
+function formatStatDisplayNumber(statType, value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "0";
+  const norm = String(statType || "integer").toLowerCase();
+  if (norm === "integer" || norm === "int") {
+    return String(Math.round(num));
+  }
+  if (Number.isInteger(num)) return String(num);
+  return String(Number(num.toFixed(4)));
+}
+
+function formatStatValidationError(err) {
+  if (!err || !err.errorCode) return "";
+  switch (err.errorCode) {
+    case "empty":
+      return t("stats.err_empty");
+    case "invalid_integer":
+      return t("stats.err_invalid_integer");
+    case "invalid_decimal":
+      return t("stats.err_invalid_decimal");
+    case "overflow_int32":
+      return t("stats.err_overflow_int32");
+    case "overflow_float32":
+      return t("stats.err_overflow_float32");
+    case "below_min":
+      return t("stats.err_below_min", { min: err.min });
+    case "above_max":
+      return t("stats.err_above_max", { max: err.max });
+    case "increment_only_decrease":
+      return t("stats.err_increment_only_decrease", { current: err.current });
+    case "official_protected":
+      return t("stats.err_official_protected");
+    default:
+      return t("stats.err_invalid_decimal");
+  }
+}
+
+function formatFillTargetDisabledReason(fillTarget) {
+  if (!fillTarget || fillTarget.eligible) return "";
+  switch (fillTarget.reason) {
+    case "official_protected":
+      return t("stats.fill_target_disabled_official_protected");
+    case "already_met":
+      return t("stats.fill_target_disabled_already_met");
+    case "increment_only":
+      return t("stats.fill_target_disabled_increment_only");
+    case "out_of_bounds":
+      return t("stats.fill_target_disabled_out_of_bounds");
+    case "not_found":
+      return t("stats.fill_target_disabled_not_found");
+    default:
+      return "";
+  }
+}
+
+function openOfficialStatsConfirmModal(options = {}) {
+  const modal = document.getElementById("modal-official-ach-confirm");
+  if (!modal) {
+    if (typeof options.onCancel === "function") options.onCancel();
+    return;
+  }
+
+  const titleEl = document.getElementById("official-ach-confirm-title");
+  const descEl = document.getElementById("official-ach-confirm-desc");
+  const warningEl = document.getElementById("official-ach-confirm-warning");
+  const summaryEl = document.getElementById("official-ach-confirm-summary");
+  const confirmBtnEl = document.getElementById("btn-official-ach-confirm");
+  const gameName = String(options.gameName || "Steam Game");
+  const toUnlock = Number(options.toUnlock || 0);
+  const toLock = Number(options.toLock || 0);
+
+  if (titleEl) {
+    titleEl.textContent = options.title || t("achievements.official_confirm_title");
+  }
+  if (descEl) {
+    descEl.textContent =
+      options.description ||
+      t("achievements.official_confirm_desc", { game: gameName });
+  }
+  if (warningEl) {
+    warningEl.textContent = options.warning || t("achievements.official_confirm_warning");
+  }
+  if (summaryEl) {
+    if (Array.isArray(options.summaryLines) && options.summaryLines.length > 0) {
+      summaryEl.textContent = "";
+      if (options.summaryHeader) {
+        const headerDiv = document.createElement("div");
+        headerDiv.textContent = String(options.summaryHeader);
+        summaryEl.appendChild(headerDiv);
+      }
+      const ul = document.createElement("ul");
+      ul.className = "ach-confirm-summary-list";
+      for (const line of options.summaryLines) {
+        const li = document.createElement("li");
+        li.textContent = String(line);
+        ul.appendChild(li);
+      }
+      summaryEl.appendChild(ul);
+    } else {
+      summaryEl.textContent =
+        options.summaryText ||
+        t("achievements.official_confirm_summary", { unlock: toUnlock, lock: toLock });
+    }
+  }
+  if (confirmBtnEl) {
+    confirmBtnEl.textContent =
+      options.confirmLabel || t("achievements.official_confirm_btn");
+  }
+
+  activeOfficialConfirmHandlers = {
+    onConfirm: typeof options.onConfirm === "function" ? options.onConfirm : null,
+    onCancel: typeof options.onCancel === "function" ? options.onCancel : null,
+  };
+  modal.style.display = "flex";
+}
+window.openOfficialStatsConfirmModal = openOfficialStatsConfirmModal;
+
+function renderResetAllStatsModalContent(modalState) {
+  if (!modalState) return;
+  const gameNameEl = document.getElementById("reset-stats-game-name");
+  const warningContainer = document.getElementById("reset-stats-warning");
+  if (gameNameEl) {
+    gameNameEl.textContent = t("reset_stats.desc_game", {
+      game: modalState.gameName || "Steam Game",
+    });
+  }
+  if (warningContainer) {
+    warningContainer.textContent = "";
+    const lines = [t("reset_stats.warning_irreversible")];
+    if (modalState.isOfficial) {
+      lines.push(t("reset_stats.warning_official_profile"));
+    } else if (modalState.steamRunning) {
+      lines.push(t("reset_stats.warning_public_profile"));
+    } else {
+      lines.push(t("reset_stats.warning_offline_tools"));
+    }
+    if (modalState.hasUnsaved) {
+      lines.push(t("reset_stats.warning_unsaved_discard"));
+    }
+    if (modalState.isGameRunning) {
+      lines.push(t("reset_stats.warning_game_running"));
+    }
+    for (const line of lines) {
+      const p = document.createElement("p");
+      p.textContent = line;
+      warningContainer.appendChild(p);
+    }
+  }
+}
+
+function openResetAllStatsModal(options = {}) {
+  const modal = document.getElementById("modal-reset-all-stats");
+  if (!modal) {
+    if (typeof options.onCancel === "function") options.onCancel();
+    return;
+  }
+
+  const chkAch = document.getElementById("chk-reset-achievements-too");
+  const chkAck = document.getElementById("chk-reset-acknowledge");
+  const confirmBtn = document.getElementById("btn-reset-stats-confirm");
+
+  // Always start with both checkboxes unchecked and confirm button disabled
+  if (chkAch) chkAch.checked = false;
+  if (chkAck) chkAck.checked = false;
+  if (confirmBtn) confirmBtn.disabled = true;
+
+  activeResetStatsModalState = {
+    gameName: String(options.gameName || "Steam Game"),
+    isOfficial: Boolean(options.isOfficial),
+    steamRunning: Boolean(options.steamRunning),
+    isGameRunning: Boolean(options.isGameRunning),
+    hasUnsaved: Boolean(options.hasUnsaved),
+  };
+  renderResetAllStatsModalContent(activeResetStatsModalState);
+
+  activeResetStatsConfirmHandlers = {
+    onConfirm: typeof options.onConfirm === "function" ? options.onConfirm : null,
+    onCancel: typeof options.onCancel === "function" ? options.onCancel : null,
+  };
+  modal.style.display = "flex";
+}
+
+function closeResetAllStatsModal(result = null) {
+  const modal = document.getElementById("modal-reset-all-stats");
+  if (modal) modal.style.display = "none";
+  const handlers = activeResetStatsConfirmHandlers;
+  activeResetStatsConfirmHandlers = null;
+  activeResetStatsModalState = null;
+  if (!handlers) return;
+  if (result && result.confirmed) {
+    if (handlers.onConfirm) handlers.onConfirm(result);
+  } else if (handlers.onCancel) {
+    handlers.onCancel();
+  }
+}
+
+function closeOfficialStatsConfirmModal(confirmed = false) {
+  const modal = document.getElementById("modal-official-ach-confirm");
+  if (modal) modal.style.display = "none";
+  const handlers = activeOfficialConfirmHandlers;
+  activeOfficialConfirmHandlers = null;
+  if (!handlers) return;
+  if (confirmed) {
+    if (handlers.onConfirm) handlers.onConfirm();
+  } else if (handlers.onCancel) {
+    handlers.onCancel();
+  }
+}
+
+function confirmDiscardUnsavedAchievements(controller, onProceed) {
+  if (!controller || !controller.hasUnsavedChanges()) {
+    if (typeof onProceed === "function") onProceed();
+    return;
+  }
+  const modal = document.getElementById("modal-unsaved-ach-confirm");
+  const discardAll = () => {
+    if (typeof controller.discardAllPendingChanges === "function") {
+      controller.discardAllPendingChanges();
+    } else {
+      controller.discardPendingChanges();
+    }
+  };
+  if (!modal) {
+    discardAll();
+    if (typeof onProceed === "function") onProceed();
+    return;
+  }
+
+  const descEl = document.getElementById("unsaved-ach-confirm-desc");
+  const achPending = controller.getPendingPayload();
+  const statsPending =
+    typeof controller.getPendingStatsPayload === "function"
+      ? controller.getPendingStatsPayload()
+      : { total: 0, errorCount: 0 };
+  const statsCount = (statsPending.total || 0) + (statsPending.errorCount || 0);
+  const totalUnsaved =
+    typeof controller.getTotalUnsavedCount === "function"
+      ? controller.getTotalUnsavedCount()
+      : achPending.total + statsCount;
+
+  if (descEl) {
+    if (statsCount > 0) {
+      descEl.textContent = t("achievements.unsaved_desc_both", {
+        total: totalUnsaved,
+        achievements: achPending.total,
+        stats: statsCount,
+      });
+    } else {
+      descEl.textContent = t("achievements.unsaved_desc", { total: totalUnsaved });
+    }
+  }
+
+  activeUnsavedConfirmHandlers = {
+    onDiscard: () => {
+      discardAll();
+      if (typeof onProceed === "function") onProceed();
+    },
+    onStay: () => {},
+  };
+  modal.style.display = "flex";
+}
+
+function closeUnsavedAchievementsModal(discard = false) {
+  const modal = document.getElementById("modal-unsaved-ach-confirm");
+  if (modal) modal.style.display = "none";
+  const handlers = activeUnsavedConfirmHandlers;
+  activeUnsavedConfirmHandlers = null;
+  if (!handlers) return;
+  if (discard) {
+    if (handlers.onDiscard) handlers.onDiscard();
+  } else if (handlers.onStay) {
+    handlers.onStay();
+  }
+}
+
+function formatAchievementUnlockDate(ts) {
+  if (!ts || Number(ts) <= 0) return "";
+  try {
+    const locale = typeof getLocale === "function" ? getLocale() : "pt-BR";
+    const dt = new Date(Number(ts) * 1000);
+    return t("achievements.unlocked_at_fmt", { date: dt.toLocaleString(locale) });
+  } catch (_) {
+    return "";
+  }
+}
+
+function buildAchievementFallbackIconSvg(unlocked) {
+  const opacity = unlocked ? "1" : "0.45";
+  return `<div class="ach-icon-fallback" style="opacity:${opacity};" aria-hidden="true">🏆</div>`;
+}
+
+function renderAchievementsWorkspace(hostEl, controller, context = {}) {
+  if (!hostEl) return;
+  const isLoading = Boolean(context.loading);
+
+  if (isLoading) {
+    hostEl.innerHTML = `
+      <div class="state-placeholder">
+        <div class="spinner"></div>
+        <p>${escapeHtml(t("achievements.loading_manager"))}</p>
+      </div>
+    `;
+    return;
+  }
+
+  if (!controller) {
+    hostEl.innerHTML = "";
+    return;
+  }
+
+  // Preserve search focus & caret across re-renders (both Achievements and Stats search inputs)
+  const activeEl = document.activeElement;
+  const wasAchSearchFocused =
+    activeEl &&
+    activeEl.classList &&
+    activeEl.classList.contains("ach-workspace-search-input") &&
+    hostEl.contains(activeEl);
+  const wasStatsSearchFocused =
+    activeEl &&
+    activeEl.classList &&
+    activeEl.classList.contains("stats-workspace-search-input") &&
+    hostEl.contains(activeEl);
+  const prevSelStart = wasAchSearchFocused || wasStatsSearchFocused ? activeEl.selectionStart : null;
+  const prevSelEnd = wasAchSearchFocused || wasStatsSearchFocused ? activeEl.selectionEnd : null;
+
+  const state = controller.getState();
+  const game = state.game;
+  if (!game) {
+    hostEl.innerHTML = "";
+    return;
+  }
+
+  const originBadgeClass = state.isOfficial ? "official" : "tools";
+  const originBadgeLabel = state.isOfficial
+    ? t("achievements.badge_official")
+    : t("achievements.badge_tools");
+  const modeBadgeClass = state.steamRunning ? "live" : "offline";
+  const modeBadgeLabel = state.steamRunning
+    ? t("achievements.mode_badge_live")
+    : t("achievements.mode_badge_offline");
+  const canResetStats = !state.busy && state.schemaStatus === "ok";
+
+  let headerHtml = `
+    <div class="ach-workspace-header">
+      <div class="ach-workspace-header-left">
+        ${context.mode === "page" ? `<span class="ach-workspace-game-title select-text">${escapeHtml(game.name || `AppID ${game.app_id}`)}</span>` : ""}
+        <span class="ach-badge-origin ${originBadgeClass}">${escapeHtml(originBadgeLabel)}</span>
+        <span class="ach-mode-badge ${modeBadgeClass}">${escapeHtml(modeBadgeLabel)}</span>
+      </div>
+      <div class="ach-toolbar-actions">
+        <button type="button" class="btn btn-secondary btn-sm btn-reset-stats-trigger ach-act-reset-stats" ${canResetStats ? "" : "disabled"}>${escapeHtml(t("achievements.btn_reset_all_stats"))}</button>
+        <button type="button" class="btn btn-secondary btn-sm ach-act-refresh" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_refresh"))}</button>
+      </div>
+    </div>
+  `;
+
+  // Special schema states
+  if (state.schemaStatus === "missing_steam_closed") {
+    hostEl.innerHTML = `
+      ${headerHtml}
+      <div class="ach-workspace-callout warning">
+        <div class="callout-icon">⚠️</div>
+        <div class="callout-text">
+          <strong>${escapeHtml(t("achievements.missing_schema_steam_closed_title"))}</strong>
+          <p>${escapeHtml(t("achievements.missing_schema_steam_closed_desc"))}</p>
+        </div>
+      </div>
+    `;
+    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
+      if (typeof context.onReload === "function") context.onReload(true);
+    });
+    return;
+  }
+
+  if (state.schemaStatus === "error") {
+    hostEl.innerHTML = `
+      ${headerHtml}
+      <div class="ach-workspace-callout error">
+        <div class="callout-icon">⚠️</div>
+        <div class="callout-text">
+          <strong>${escapeHtml(t("achievements.error_title"))}</strong>
+          <p class="select-text">${escapeHtml(state.error || t("common.unknown_error"))}</p>
+        </div>
+      </div>
+    `;
+    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
+      if (typeof context.onReload === "function") context.onReload(true);
+    });
+    return;
+  }
+
+  const statCounts = state.statCounts || { all: 0, modified: 0, protected: 0, increment_only: 0 };
+  if (state.schemaStatus === "no_achievements" || (state.counts.all === 0 && statCounts.all === 0)) {
+    hostEl.innerHTML = `
+      ${headerHtml}
+      <div class="state-placeholder">
+        <div class="empty-icon">🎮</div>
+        <h3>${escapeHtml(t("achievements.no_achievements_title"))}</h3>
+        <p>${escapeHtml(t("achievements.no_achievements_desc"))}</p>
+      </div>
+    `;
+    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
+      if (typeof context.onReload === "function") context.onReload(true);
+    });
+    return;
+  }
+
+  let bannersHtml = '<div class="ach-workspace-banners">';
+  if (state.isGameRunning) {
+    bannersHtml += `
+      <div class="ach-workspace-callout warning">
+        <span>🎮</span>
+        <span>${escapeHtml(t("achievements.game_running_warning"))}</span>
+      </div>
+    `;
+  }
+  if (state.isOfficial) {
+    bannersHtml += `
+      <div class="ach-workspace-callout info">
+        <span>🛡️</span>
+        <span>${escapeHtml(t("achievements.official_no_vault_note"))}</span>
+      </div>
+    `;
+    if (!state.steamRunning) {
+      bannersHtml += `
+        <div class="ach-workspace-callout warning">
+          <span>🔒</span>
+          <div>
+            <strong>${escapeHtml(t("achievements.official_offline_title"))}</strong>
+            <p>${escapeHtml(t("achievements.official_offline_desc"))}</p>
+          </div>
+        </div>
+      `;
+    }
+  }
+  bannersHtml += "</div>";
+
+  const activeTab = state.activeTab || "achievements";
+  const pending = state.pendingSummary;
+  const statsPending = state.statsPendingSummary || {
+    total: 0,
+    errorCount: 0,
+    hasErrors: false,
+    items: [],
+  };
+  const statsPendingBadgeCount = statsPending.total + statsPending.errorCount;
+
+  const subtabsHtml = `
+    <div class="ach-workspace-subtabs" role="tablist">
+      <button type="button" role="tab" aria-selected="${activeTab === "achievements"}" class="ach-subtab-btn ${activeTab === "achievements" ? "active" : ""}" data-workspace-tab="achievements">
+        <span>${escapeHtml(t("achievements.workspace_tab_achievements"))}</span>
+        <span class="ach-tab-badge">${state.counts.all}</span>
+        ${
+          pending.total > 0
+            ? `<span class="ach-subtab-pending-dot">${pending.total}</span>`
+            : ""
+        }
+      </button>
+      <button type="button" role="tab" aria-selected="${activeTab === "stats"}" class="ach-subtab-btn ${activeTab === "stats" ? "active" : ""}" data-workspace-tab="stats">
+        <span>${escapeHtml(t("achievements.workspace_tab_stats"))}</span>
+        <span class="ach-tab-badge">${statCounts.all}</span>
+        <span class="ach-subtab-pending-dot stats-subtab-pending-dot ${statsPending.hasErrors ? "has-error" : ""}" style="${statsPendingBadgeCount > 0 ? "" : "display:none;"}">${statsPendingBadgeCount}</span>
+      </button>
+    </div>
+  `;
+
+  let tabContentHtml = "";
+
+  if (activeTab === "stats") {
+    if (statCounts.all === 0) {
+      tabContentHtml = `
+        <div class="state-placeholder">
+          <div class="empty-icon">📊</div>
+          <h3>${escapeHtml(t("stats.empty_title"))}</h3>
+          <p>${escapeHtml(t("stats.empty_desc"))}</p>
+        </div>
+      `;
+    } else {
+      const hasStatsPending = statsPending.total > 0;
+      const hasStatsChangesOrErrors = statsPending.total > 0 || statsPending.errorCount > 0;
+      const statsPendingText = statsPending.hasErrors
+        ? t("stats.pending_summary_with_errors", {
+            total: statsPending.total,
+            errors: statsPending.errorCount,
+          })
+        : hasStatsPending
+        ? t("stats.pending_summary", { total: statsPending.total })
+        : t("stats.pending_none");
+      const statsApplyLabel = state.busy
+        ? t("stats.applying_changes")
+        : t("stats.btn_apply_changes");
+
+      const statsPendingBarHtml = `
+        <div class="ach-pending-bar stats-pending-bar ${hasStatsChangesOrErrors ? "has-changes" : ""}">
+          <span class="ach-pending-summary-text stats-pending-summary-text">${escapeHtml(statsPendingText)}</span>
+          <div class="ach-pending-bar-actions">
+            <button type="button" class="btn btn-secondary btn-sm stats-act-discard" ${!hasStatsChangesOrErrors || state.busy ? "disabled" : ""}>${escapeHtml(t("stats.btn_discard_changes"))}</button>
+            <button type="button" class="btn btn-primary btn-sm stats-act-apply" ${!hasStatsPending || statsPending.hasErrors || state.busy ? "disabled" : ""}>${escapeHtml(statsApplyLabel)}</button>
+          </div>
+        </div>
+      `;
+
+      const statsToolbarHtml = `
+        <div class="ach-toolbar-row">
+          <input type="text" class="text-input ach-toolbar-search stats-workspace-search-input" value="${escapeHtml(state.statSearchQuery || "")}" placeholder="${escapeHtml(t("stats.search_placeholder"))}" />
+        </div>
+      `;
+
+      const statFilterDefs = [
+        { id: "all", label: t("stats.tab_all"), count: statCounts.all },
+        { id: "modified", label: t("stats.tab_modified"), count: statCounts.modified },
+        { id: "protected", label: t("stats.tab_protected"), count: statCounts.protected },
+        { id: "increment_only", label: t("stats.tab_increment_only"), count: statCounts.increment_only },
+      ];
+
+      const statTabsHtml = `
+        <div class="ach-filter-tabs stats-filter-tabs">
+          ${statFilterDefs
+            .map(
+              (f) => `
+              <button type="button" class="ach-tab-btn ${state.statFilter === f.id ? "active" : ""}" data-stat-filter="${f.id}">
+                <span>${escapeHtml(f.label)}</span>
+                <span class="ach-tab-badge">${f.count}</span>
+              </button>
+            `
+            )
+            .join("")}
+        </div>
+      `;
+
+      const visibleStats = Array.isArray(state.visibleStats) ? state.visibleStats : [];
+      let statsListHtml = '<div class="stats-items-list">';
+      if (visibleStats.length === 0) {
+        statsListHtml += `<div class="state-placeholder"><p>${escapeHtml(t("stats.no_matching_filter"))}</p></div>`;
+      } else {
+        for (const st of visibleStats) {
+          const normType = st.statTypeNormalized || "integer";
+          const typeLabel =
+            normType === "float"
+              ? t("stats.type_float")
+              : normType === "average_rate"
+              ? t("stats.type_average_rate")
+              : t("stats.type_integer");
+
+          const hasMin = st.min_val !== null && st.min_val !== undefined;
+          const hasMax = st.max_val !== null && st.max_val !== undefined;
+          let boundsBadgeHtml = "";
+          if (hasMin && hasMax) {
+            boundsBadgeHtml = `<span class="stat-bounds-badge">${escapeHtml(
+              t("stats.bounds_min_max", {
+                min: formatStatDisplayNumber(normType, st.min_val),
+                max: formatStatDisplayNumber(normType, st.max_val),
+              })
+            )}</span>`;
+          } else if (hasMin) {
+            boundsBadgeHtml = `<span class="stat-bounds-badge">${escapeHtml(
+              t("stats.bounds_min_only", {
+                min: formatStatDisplayNumber(normType, st.min_val),
+              })
+            )}</span>`;
+          } else if (hasMax) {
+            boundsBadgeHtml = `<span class="stat-bounds-badge">${escapeHtml(
+              t("stats.bounds_max_only", {
+                max: formatStatDisplayNumber(normType, st.max_val),
+              })
+            )}</span>`;
+          }
+
+          const statProtTooltip = state.isOfficial
+            ? t("stats.protected_tooltip_official")
+            : t("stats.protected_tooltip_tools");
+
+          const cardClasses = [
+            "stat-item-card",
+            st.isModified ? "is-modified" : "",
+            st.validationError ? "is-invalid" : "",
+            st.isFocused ? "is-focused-highlight" : "",
+            st.isReadOnly ? "is-readonly" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+
+          const inputMode = normType === "integer" ? "numeric" : "decimal";
+          const currentFmt = formatStatDisplayNumber(normType, st.current_value);
+          const inlineFeedbackHtml = st.validationError
+            ? `<div class="stat-inline-error">${escapeHtml(formatStatValidationError(st.validationError))}</div>`
+            : !state.isOfficial && st.protected
+            ? `<div class="stat-inline-warning">${escapeHtml(t("stats.protected_tools_inline_warning"))}</div>`
+            : "";
+
+          const friendlyTitle =
+            st.display_name && String(st.display_name).trim().length > 0
+              ? st.display_name
+              : st.api_name;
+
+          statsListHtml += `
+            <div class="${cardClasses}" data-stat-api="${escapeHtml(st.api_name)}" data-stat-protected="${st.protected ? "1" : "0"}">
+              <div class="stat-item-main">
+                <div class="stat-item-title select-text">${escapeHtml(friendlyTitle)}</div>
+                <div class="stat-item-api select-text">${escapeHtml(t("stats.api_name_label", { name: st.api_name }))}</div>
+                <div class="stat-item-badges">
+                  <span class="stat-type-badge">${escapeHtml(typeLabel)}</span>
+                  ${boundsBadgeHtml}
+                  ${
+                    st.increment_only
+                      ? `<span class="stat-inc-badge">↑ ${escapeHtml(t("stats.badge_increment_only"))}</span>`
+                      : ""
+                  }
+                  ${
+                    st.protected
+                      ? `<span class="ach-badge-protected" title="${escapeHtml(statProtTooltip)}">🛡️ ${escapeHtml(t("stats.badge_protected"))}</span>`
+                      : ""
+                  }
+                  <span class="stat-modified-badge" style="${st.isModified ? "" : "display:none;"}">${escapeHtml(t("stats.badge_modified"))}</span>
+                </div>
+              </div>
+              <div class="stat-item-editor">
+                <span class="stat-current-label">${escapeHtml(t("stats.current_value_label", { value: currentFmt }))}</span>
+                <input
+                  type="text"
+                  inputmode="${inputMode}"
+                  class="text-input stat-value-input"
+                  data-stat-api="${escapeHtml(st.api_name)}"
+                  value="${escapeHtml(st.rawValue)}"
+                  aria-label="${escapeHtml(friendlyTitle)}"
+                  ${st.isReadOnly ? "readonly disabled" : state.busy ? "disabled" : ""}
+                />
+                <div class="stat-inline-feedback">${inlineFeedbackHtml}</div>
+              </div>
+            </div>
+          `;
+        }
+      }
+      statsListHtml += "</div>";
+
+      tabContentHtml = `
+        ${statsPendingBarHtml}
+        ${statsToolbarHtml}
+        ${statTabsHtml}
+        ${statsListHtml}
+      `;
+    }
+  } else if (state.counts.all === 0) {
+    tabContentHtml = `
+      <div class="state-placeholder">
+        <div class="empty-icon">🏆</div>
+        <h3>${escapeHtml(t("achievements.no_achievements_title"))}</h3>
+        <p>${escapeHtml(t("achievements.no_achievements_desc"))}</p>
+      </div>
+    `;
+  } else {
+    const totalCount = state.counts.all;
+    const unlockedCount = state.counts.unlocked;
+    const percent = totalCount > 0 ? Math.round((unlockedCount / totalCount) * 100) : 0;
+
+    const hasPending = pending.total > 0;
+    const pendingSummaryText = hasPending
+      ? t("achievements.pending_summary", {
+          total: pending.total,
+          unlock: pending.toUnlock,
+          lock: pending.toLock,
+        })
+      : t("achievements.pending_none");
+
+    const applyBtnText = state.busy
+      ? t("achievements.applying_changes")
+      : t("achievements.btn_apply_changes");
+
+    const revealGlobalLabel = state.globalRevealHidden
+      ? t("achievements.btn_hide_spoilers")
+      : t("achievements.btn_reveal_hidden");
+
+    const progressBoxHtml = `
+      <div class="ach-progress-box">
+        <div class="ach-progress-labels">
+          <span class="ach-progress-text">${escapeHtml(
+            t("achievements.progress_fmt", {
+              unlocked: unlockedCount,
+              total: totalCount,
+              percent,
+            })
+          )}</span>
+          <span class="ach-progress-percent">${percent}%</span>
+        </div>
+        <div class="ach-progress-bar-bg">
+          <div class="ach-progress-bar-fill" style="width: ${percent}%;"></div>
+        </div>
+      </div>
+    `;
+
+    const pendingBarHtml = `
+      <div class="ach-pending-bar ${hasPending ? "has-changes" : ""}">
+        <span class="ach-pending-summary-text">${escapeHtml(pendingSummaryText)}</span>
+        <div class="ach-pending-bar-actions">
+          <button type="button" class="btn btn-secondary btn-sm ach-act-discard" ${!hasPending || state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_discard_changes"))}</button>
+          <button type="button" class="btn btn-primary btn-sm ach-act-apply" ${!hasPending || state.busy ? "disabled" : ""}>${escapeHtml(applyBtnText)}</button>
+        </div>
+      </div>
+    `;
+
+    const toolbarHtml = `
+      <div class="ach-toolbar-row">
+        <input type="text" class="text-input ach-toolbar-search ach-workspace-search-input" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(t("achievements.search_placeholder"))}" />
+        <div class="ach-toolbar-actions">
+          <button type="button" class="btn btn-secondary btn-sm ach-act-reveal-global">${escapeHtml(revealGlobalLabel)}</button>
+          <button type="button" class="btn btn-secondary btn-sm ach-act-select-visible" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_select_all_visible"))}</button>
+          <button type="button" class="btn btn-secondary btn-sm ach-act-deselect-visible" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_deselect_all_visible"))}</button>
+        </div>
+      </div>
+    `;
+
+    const filterDefs = [
+      { id: "all", label: t("achievements.tab_all"), count: state.counts.all },
+      { id: "unlocked", label: t("achievements.tab_unlocked"), count: state.counts.unlocked, cls: "success" },
+      { id: "locked", label: t("achievements.tab_locked"), count: state.counts.locked },
+      { id: "hidden", label: t("achievements.tab_hidden"), count: state.counts.hidden },
+      { id: "protected", label: t("achievements.tab_protected"), count: state.counts.protected },
+    ];
+
+    const tabsHtml = `
+      <div class="ach-filter-tabs">
+        ${filterDefs
+          .map(
+            (f) => `
+            <button type="button" class="ach-tab-btn ${state.filter === f.id ? "active" : ""}" data-ach-filter="${f.id}">
+              <span>${escapeHtml(f.label)}</span>
+              <span class="ach-tab-badge ${f.cls || ""}">${f.count}</span>
+            </button>
+          `
+          )
+          .join("")}
+      </div>
+    `;
+
+    let listHtml = '<div class="ach-items-list">';
+    if (state.visibleItems.length === 0) {
+      listHtml += `<div class="state-placeholder"><p>${escapeHtml(t("achievements.no_matching_filter"))}</p></div>`;
+    } else {
+      for (const item of state.visibleItems) {
+        const isOfficialProtected = state.isOfficial && item.protected;
+        const checkboxDisabled = state.busy || isOfficialProtected;
+        const pendingClass = item.isPending
+          ? item.pendingTarget
+            ? "is-pending-unlock"
+            : "is-pending-lock"
+          : "";
+        const rowClasses = [
+          "ach-item-editable",
+          item.effectiveUnlocked ? "unlocked" : "locked",
+          pendingClass,
+          isOfficialProtected ? "is-official-protected" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const iconUrl = item.effectiveUnlocked
+          ? item.icon || item.icon_gray
+          : item.icon_gray || item.icon;
+        const iconHtml = iconUrl
+          ? `<img src="${escapeHtml(iconUrl)}" alt="" class="${item.effectiveUnlocked ? "" : "ach-img-grayscale"}" loading="lazy" />`
+          : buildAchievementFallbackIconSvg(item.effectiveUnlocked);
+
+        const protectedTooltip = state.isOfficial
+          ? t("achievements.protected_tooltip_official")
+          : t("achievements.protected_tooltip_tools");
+
+        const badges = [];
+        if (item.hidden) {
+          badges.push(`<span class="ach-badge-hidden">${escapeHtml(t("achievements.badge_hidden"))}</span>`);
+        }
+        if (item.protected) {
+          badges.push(
+            `<span class="ach-badge-protected" title="${escapeHtml(protectedTooltip)}">🛡️ ${escapeHtml(t("achievements.badge_protected"))}</span>`
+          );
+        }
+        if (item.isPending) {
+          badges.push(
+            item.pendingTarget
+              ? `<span class="ach-badge-pending-unlock">+ ${escapeHtml(t("achievements.badge_pending_unlock"))}</span>`
+              : `<span class="ach-badge-pending-lock">- ${escapeHtml(t("achievements.badge_pending_lock"))}</span>`
+          );
+        }
+
+        const titleAndDescHtml = item.spoilerMasked
+          ? `
+            <div class="ach-spoiler-box">
+              <div class="ach-name">${escapeHtml(t("achievements.spoiler_hidden_title"))}</div>
+              <div class="ach-desc">${escapeHtml(t("achievements.spoiler_hidden_desc"))}</div>
+              <button type="button" class="ach-spoiler-btn" data-spoiler-api="${escapeHtml(item.name)}">${escapeHtml(t("achievements.btn_reveal_one"))}</button>
+            </div>
+          `
+          : `
+            <div class="ach-name select-text">${escapeHtml(item.display_name || item.name)}</div>
+            <div class="ach-desc select-text">${escapeHtml(item.description || (item.hidden ? t("achievements.hidden_revealed_no_desc") : ""))}</div>
+            ${
+              item.hidden && !item.unlocked && !state.globalRevealHidden
+                ? `<button type="button" class="ach-spoiler-btn" data-spoiler-api="${escapeHtml(item.name)}">${escapeHtml(t("achievements.btn_hide_one"))}</button>`
+                : ""
+            }
+          `;
+
+        const unlockDateStr =
+          item.unlocked && item.unlock_time ? formatAchievementUnlockDate(item.unlock_time) : "";
+
+        let progressActionsHtml = "";
+        if (item.progressBar && item.progress && item.progress.stat_name) {
+          const ft = item.fillTarget || { eligible: false, reason: "not_found" };
+          const fillDisabled = state.busy || !ft.eligible;
+          const disabledTitle = fillDisabled ? formatFillTargetDisabledReason(ft) : "";
+          progressActionsHtml = `
+            <div class="ach-progress-actions">
+              <button type="button" class="ach-progress-action-btn ach-act-fill-target" data-fill-target-ach="${escapeHtml(item.name)}" ${fillDisabled ? "disabled" : ""} ${disabledTitle ? `title="${escapeHtml(disabledTitle)}"` : ""}>${escapeHtml(t("stats.btn_fill_target"))}</button>
+              <button type="button" class="ach-progress-action-btn ach-act-focus-stat" data-focus-stat="${escapeHtml(item.progress.stat_name)}">${escapeHtml(t("stats.btn_view_stat"))}</button>
+            </div>
+          `;
+        }
+
+        const progressHtml = item.progressBar
+          ? `
+            <div class="ach-item-progress-wrap">
+              <div class="ach-item-progress-header">
+                <span>${escapeHtml(
+                  t("achievements.progress_stat_label", {
+                    current: item.progressBar.current,
+                    max: item.progressBar.max,
+                  })
+                )}</span>
+                <span>${item.progressBar.percent}%</span>
+              </div>
+              <div class="ach-item-progress-track">
+                <div class="ach-item-progress-fill" style="width: ${item.progressBar.percent}%;"></div>
+              </div>
+              ${progressActionsHtml}
+            </div>
+          `
+          : "";
+
+        listHtml += `
+          <div class="${rowClasses}" data-ach-api="${escapeHtml(item.name)}">
+            <div class="ach-item-checkbox-wrap">
+              <input type="checkbox" class="ach-item-checkbox" data-toggle-api="${escapeHtml(item.name)}" ${item.effectiveUnlocked ? "checked" : ""} ${checkboxDisabled ? "disabled" : ""} aria-label="${escapeHtml(item.spoilerMasked ? t("achievements.spoiler_hidden_title") : item.display_name || item.name)}" />
+            </div>
+            <div class="ach-icon-box">${iconHtml}</div>
+            <div class="ach-item-body">
+              <div class="ach-item-top-line">
+                ${badges.join("")}
+              </div>
+              ${titleAndDescHtml}
+              ${progressHtml}
+              ${
+                unlockDateStr
+                  ? `<div class="ach-item-meta-row"><span class="ach-unlock-date">${escapeHtml(unlockDateStr)}</span></div>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      }
+    }
+    listHtml += "</div>";
+
+    tabContentHtml = `
+      ${progressBoxHtml}
+      ${pendingBarHtml}
+      ${toolbarHtml}
+      ${tabsHtml}
+      ${listHtml}
+    `;
+  }
+
+  hostEl.innerHTML = `
+    ${headerHtml}
+    ${bannersHtml}
+    ${subtabsHtml}
+    ${tabContentHtml}
+  `;
+
+  // Bind safe image fallbacks without inline JS string interpolation
+  hostEl.querySelectorAll(".ach-icon-box img").forEach((img) => {
+    img.addEventListener("error", () => {
+      const box = img.parentElement;
+      if (box) {
+        const isUnlocked = !img.classList.contains("ach-img-grayscale");
+        box.innerHTML = buildAchievementFallbackIconSvg(isUnlocked);
+      }
+    });
+  });
+
+  // Header events
+  hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
+    if (typeof context.onReload === "function") context.onReload(true);
+  });
+
+  hostEl.querySelector(".ach-act-reset-stats")?.addEventListener("click", () => {
+    executeResetAllStats(controller, hostEl, context);
+  });
+
+  // Workspace sub-tab switcher
+  hostEl.querySelectorAll("[data-workspace-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.getAttribute("data-workspace-tab") || "achievements";
+      if (typeof controller.setActiveTab === "function") {
+        controller.setActiveTab(tab);
+        renderAchievementsWorkspace(hostEl, controller, context);
+      }
+    });
+  });
+
+  // Achievements sub-tab events
+  const searchInput = hostEl.querySelector(".ach-workspace-search-input");
+  if (searchInput) {
+    searchInput.addEventListener("input", (e) => {
+      controller.setSearchQuery(e.target.value);
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+    if (wasAchSearchFocused) {
+      searchInput.focus();
+      if (prevSelStart !== null && prevSelEnd !== null && typeof searchInput.setSelectionRange === "function") {
+        searchInput.setSelectionRange(prevSelStart, prevSelEnd);
+      }
+    }
+  }
+
+  hostEl.querySelector(".ach-act-reveal-global")?.addEventListener("click", () => {
+    controller.toggleGlobalRevealHidden();
+    renderAchievementsWorkspace(hostEl, controller, context);
+  });
+
+  hostEl.querySelector(".ach-act-select-visible")?.addEventListener("click", () => {
+    controller.selectAllVisible();
+    renderAchievementsWorkspace(hostEl, controller, context);
+  });
+
+  hostEl.querySelector(".ach-act-deselect-visible")?.addEventListener("click", () => {
+    controller.deselectAllVisible();
+    renderAchievementsWorkspace(hostEl, controller, context);
+  });
+
+  hostEl.querySelector(".ach-act-discard")?.addEventListener("click", () => {
+    controller.discardPendingChanges();
+    renderAchievementsWorkspace(hostEl, controller, context);
+  });
+
+  hostEl.querySelector(".ach-act-apply")?.addEventListener("click", () => {
+    executeApplyAchievements(controller, hostEl, context);
+  });
+
+  hostEl.querySelectorAll("[data-ach-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      controller.setFilter(btn.getAttribute("data-ach-filter") || "all");
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+  });
+
+  hostEl.querySelectorAll("[data-spoiler-api]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const apiName = btn.getAttribute("data-spoiler-api");
+      controller.toggleAchievementSpoiler(apiName);
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+  });
+
+  hostEl.querySelectorAll("[data-toggle-api]").forEach((checkbox) => {
+    checkbox.addEventListener("change", () => {
+      const apiName = checkbox.getAttribute("data-toggle-api");
+      const res = controller.toggleAchievement(apiName);
+      if (res && res.warning === "tools_protected_live_may_reject") {
+        showToast(t("achievements.protected_tools_warning_toast"), "warning");
+      }
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+  });
+
+  // Progress bar integration buttons
+  hostEl.querySelectorAll("[data-fill-target-ach]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const achApi = btn.getAttribute("data-fill-target-ach");
+      if (typeof controller.prepareFillTargetForAchievement !== "function") return;
+      const res = controller.prepareFillTargetForAchievement(achApi);
+      if (res && res.prepared) {
+        const stItem = controller.getState().stats.find((s) => s.api_name === res.statName);
+        const statLabel = (stItem && stItem.display_name) || res.statName;
+        showToast(
+          t("stats.fill_target_prepared_toast", {
+            stat: statLabel,
+            target: res.targetValue,
+          }),
+          "info"
+        );
+        if (res.warning === "tools_protected_live_may_reject") {
+          showToast(t("stats.protected_tools_warning_toast"), "warning");
+        }
+        renderAchievementsWorkspace(hostEl, controller, context);
+      }
+    });
+  });
+
+  hostEl.querySelectorAll("[data-focus-stat]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const statApi = btn.getAttribute("data-focus-stat");
+      if (typeof controller.focusStatInStatsTab !== "function") return;
+      controller.focusStatInStatsTab(statApi);
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+  });
+
+  // Stats sub-tab events
+  const statsSearchInput = hostEl.querySelector(".stats-workspace-search-input");
+  if (statsSearchInput) {
+    statsSearchInput.addEventListener("input", (e) => {
+      controller.setStatSearchQuery(e.target.value);
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+    if (wasStatsSearchFocused) {
+      statsSearchInput.focus();
+      if (
+        prevSelStart !== null &&
+        prevSelEnd !== null &&
+        typeof statsSearchInput.setSelectionRange === "function"
+      ) {
+        statsSearchInput.setSelectionRange(prevSelStart, prevSelEnd);
+      }
+    }
+  }
+
+  hostEl.querySelectorAll("[data-stat-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      controller.setStatFilter(btn.getAttribute("data-stat-filter") || "all");
+      renderAchievementsWorkspace(hostEl, controller, context);
+    });
+  });
+
+  hostEl.querySelector(".stats-act-discard")?.addEventListener("click", () => {
+    controller.discardPendingStatChanges();
+    renderAchievementsWorkspace(hostEl, controller, context);
+  });
+
+  hostEl.querySelector(".stats-act-apply")?.addEventListener("click", () => {
+    executeApplyStats(controller, hostEl, context);
+  });
+
+  // In-place stat input updates (NEVER destroy focused input while user types)
+  hostEl.querySelectorAll(".stat-value-input").forEach((inputEl) => {
+    inputEl.addEventListener("input", (e) => {
+      const apiName = inputEl.getAttribute("data-stat-api");
+      if (!apiName || typeof controller.setStatValue !== "function") return;
+      const res = controller.setStatValue(apiName, e.target.value);
+      const cardEl = inputEl.closest(".stat-item-card");
+      const nextState = controller.getState();
+
+      if (cardEl) {
+        const isInvalid = !res.ok;
+        const isModified = Boolean(res.ok && !res.neutralized);
+        cardEl.classList.toggle("is-invalid", isInvalid);
+        cardEl.classList.toggle("is-modified", isModified);
+
+        const modBadge = cardEl.querySelector(".stat-modified-badge");
+        if (modBadge) {
+          modBadge.style.display = isModified ? "" : "none";
+        }
+
+        const feedbackEl = cardEl.querySelector(".stat-inline-feedback");
+        if (feedbackEl) {
+          feedbackEl.textContent = "";
+          if (isInvalid) {
+            const errDiv = document.createElement("div");
+            errDiv.className = "stat-inline-error";
+            errDiv.textContent = formatStatValidationError(res);
+            feedbackEl.appendChild(errDiv);
+          } else if (!nextState.isOfficial && cardEl.getAttribute("data-stat-protected") === "1") {
+            const warnDiv = document.createElement("div");
+            warnDiv.className = "stat-inline-warning";
+            warnDiv.textContent = t("stats.protected_tools_inline_warning");
+            feedbackEl.appendChild(warnDiv);
+          }
+        }
+
+        if (
+          res.ok &&
+          res.warning === "tools_protected_live_may_reject" &&
+          !cardEl.dataset.protectedWarned
+        ) {
+          cardEl.dataset.protectedWarned = "1";
+          showToast(t("stats.protected_tools_warning_toast"), "warning");
+        }
+      }
+
+      // Update sticky Stats pending bar in-place
+      const ps = nextState.statsPendingSummary || { total: 0, errorCount: 0, hasErrors: false };
+      const barEl = hostEl.querySelector(".stats-pending-bar");
+      const sumEl = hostEl.querySelector(".stats-pending-summary-text");
+      const discardBtn = hostEl.querySelector(".stats-act-discard");
+      const applyBtn = hostEl.querySelector(".stats-act-apply");
+      const hasAny = ps.total > 0 || ps.errorCount > 0;
+
+      if (barEl) barEl.classList.toggle("has-changes", hasAny);
+      if (sumEl) {
+        sumEl.textContent = ps.hasErrors
+          ? t("stats.pending_summary_with_errors", { total: ps.total, errors: ps.errorCount })
+          : ps.total > 0
+          ? t("stats.pending_summary", { total: ps.total })
+          : t("stats.pending_none");
+      }
+      if (discardBtn) discardBtn.disabled = !hasAny || nextState.busy;
+      if (applyBtn) applyBtn.disabled = ps.total === 0 || ps.hasErrors || nextState.busy;
+
+      // Update Stats sub-tab badge in-place
+      const subDot = hostEl.querySelector(".stats-subtab-pending-dot");
+      if (subDot) {
+        const badgeCount = ps.total + ps.errorCount;
+        subDot.textContent = String(badgeCount);
+        subDot.style.display = badgeCount > 0 ? "" : "none";
+        subDot.classList.toggle("has-error", ps.hasErrors);
+      }
+
+      // Update Modified filter counter in-place
+      const modCountBadge = hostEl.querySelector('[data-stat-filter="modified"] .ach-tab-badge');
+      if (modCountBadge && nextState.statCounts) {
+        modCountBadge.textContent = String(nextState.statCounts.modified);
+      }
+    });
+  });
+
+  // Auto-scroll and focus stat navigated from Achievements progress bar
+  if (activeTab === "stats" && state.focusedStatName) {
+    const targetCard = Array.from(hostEl.querySelectorAll(".stat-item-card")).find(
+      (el) => el.getAttribute("data-stat-api") === state.focusedStatName
+    );
+    if (targetCard) {
+      if (typeof targetCard.scrollIntoView === "function") {
+        targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      const targetInput = targetCard.querySelector(".stat-value-input");
+      if (targetInput && !targetInput.disabled && !targetInput.readOnly) {
+        targetInput.focus();
+      }
+    }
+    if (typeof controller.clearFocusedStat === "function") {
+      controller.clearFocusedStat();
+    }
+  }
+}
+
+async function executeApplyStats(controller, hostEl, context = {}) {
+  if (!controller || typeof controller.getPendingStatsPayload !== "function") return;
+  const st = controller.getState();
+  const statsPending = controller.getPendingStatsPayload();
+  if (st.busy || !st.game || statsPending.total === 0 || statsPending.hasErrors) return;
+
+  // Re-check live Steam status at save time (edge case: Steam opened/closed during edit)
+  let runtimeStatus = {
+    steam_running: st.steamRunning,
+    is_game_running: st.isGameRunning,
+  };
+  try {
+    const rt = await invokeBackend("check_achievements_runtime_status", {
+      appId: st.game.app_id,
+    });
+    if (rt && typeof rt === "object") {
+      runtimeStatus = rt;
+      controller.setRuntimeStatus(rt);
+    }
+  } catch (_) {}
+
+  const pre = controller.evaluateStatsSavePreconditions({
+    steamRunning: runtimeStatus.steam_running,
+    confirmed: false,
+  });
+
+  if (pre.action === "noop" || pre.action === "validation_error") return;
+
+  if (pre.action === "block_official_offline") {
+    showToast(t("achievements.official_offline_desc"), "warning");
+    renderAchievementsWorkspace(hostEl, controller, context);
+    return;
+  }
+
+  const doCommit = async (officialConfirmed) => {
+    const current = controller.getState();
+    const payload = controller.getPendingStatsPayload();
+    if (!current.game || payload.total === 0 || payload.hasErrors) return;
+
+    controller.setBusy(true);
+    renderAchievementsWorkspace(hostEl, controller, context);
+
+    try {
+      const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+      const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
+      const res = await invokeBackend("apply_game_stats", {
+        req: {
+          app_id: current.game.app_id,
+          changes: payload.changes,
+          official_confirmed: Boolean(officialConfirmed),
+          steam_dir: steamDir || null,
+          vault_dir: vaultDir || null,
+          lang: currentLang,
+        },
+      });
+
+      controller.applyStatsSaveResult(res);
+      renderAchievementsWorkspace(hostEl, controller, context);
+
+      if (!res) {
+        showToast(t("common.unknown_error"), "error");
+        return;
+      }
+
+      if (res.outcome === "SavedLive") {
+        let msg = t("stats.result_saved_live");
+        if (res.cloud_sync_status === "synced") {
+          msg += ` ${t("achievements.result_cloud_synced")}`;
+        } else if (res.cloud_sync_status === "failed") {
+          msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+          showToast(msg, "warning");
+          return;
+        } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+          msg += ` ${t("achievements.result_vault_only")}`;
+        }
+        showToast(msg, "success");
+      } else if (res.outcome === "SavedToFile") {
+        let msg = t("stats.result_saved_offline");
+        if (res.cloud_sync_status === "synced") {
+          msg += ` ${t("achievements.result_cloud_synced")}`;
+        } else if (res.cloud_sync_status === "failed") {
+          msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+          showToast(msg, "warning");
+          return;
+        } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+          msg += ` ${t("achievements.result_vault_only")}`;
+        }
+        showToast(msg, "success");
+      } else if (res.outcome === "LivePartialReject") {
+        const msg = t("stats.result_partial_reject", {
+          applied: res.applied_count || 0,
+          rejected: (res.rejected_stats || []).length,
+        });
+        showToast(msg, "warning");
+      } else if (res.outcome === "LiveRejected") {
+        showToast(res.message || t("stats.result_live_rejected"), "error");
+      } else if (res.outcome === "OfficialOfflineBlocked") {
+        showToast(t("achievements.official_offline_desc"), "warning");
+      } else {
+        showToast(res.error || res.message || t("common.unknown_error"), "error");
+      }
+    } catch (err) {
+      controller.setBusy(false);
+      renderAchievementsWorkspace(hostEl, controller, context);
+      showToast(String(err), "error");
+    }
+  };
+
+  const gameName = st.game.name || `AppID ${st.game.app_id}`;
+  const summaryLines = pre.summary.items.map((item) =>
+    t("stats.confirm_change_line", {
+      name: item.display_name || item.api_name,
+      before: formatStatDisplayNumber(item.stat_type, item.previous_value),
+      after: formatStatDisplayNumber(item.stat_type, item.new_value),
+    })
+  );
+  const summaryHeader = t("stats.confirm_summary_header", { count: pre.summary.total });
+  const runningNote = runtimeStatus.is_game_running
+    ? ` ${t("achievements.game_running_warning")}`
+    : "";
+
+  if (pre.action === "require_official_confirm") {
+    openOfficialStatsConfirmModal({
+      title: t("stats.confirm_title_official"),
+      gameName,
+      description: t("stats.confirm_desc_official", { game: gameName }),
+      warning: `${t("stats.confirm_warning_official")}${runningNote}`,
+      summaryHeader,
+      summaryLines,
+      confirmLabel: t("stats.confirm_btn_official"),
+      onConfirm: () => {
+        doCommit(true);
+      },
+      onCancel: () => {},
+    });
+    return;
+  }
+
+  if (pre.action === "require_tools_confirm") {
+    const isLive = pre.mode === "live";
+    openOfficialStatsConfirmModal({
+      title: t("stats.confirm_title_tools"),
+      gameName,
+      description: isLive
+        ? t("stats.confirm_desc_tools_live", { game: gameName })
+        : t("stats.confirm_desc_tools_offline", { game: gameName }),
+      warning: `${isLive ? t("stats.confirm_warning_tools_live") : t("stats.confirm_warning_tools_offline")}${runningNote}`,
+      summaryHeader,
+      summaryLines,
+      confirmLabel: t("stats.confirm_btn_tools"),
+      onConfirm: () => {
+        doCommit(false);
+      },
+      onCancel: () => {},
+    });
+    return;
+  }
+
+  await doCommit(false);
+}
+
+async function executeResetAllStats(controller, hostEl, context = {}) {
+  if (!controller || typeof controller.evaluateResetPreconditions !== "function") return;
+  const st = controller.getState();
+  if (st.busy || !st.game) return;
+
+  // Re-check Steam status at trigger time
+  let runtimeStatus = {
+    steam_running: st.steamRunning,
+    is_game_running: st.isGameRunning,
+  };
+  try {
+    const rt = await invokeBackend("check_achievements_runtime_status", {
+      appId: st.game.app_id,
+    });
+    if (rt && typeof rt === "object") {
+      runtimeStatus = rt;
+      controller.setRuntimeStatus(rt);
+    }
+  } catch (_) {}
+
+  const pre = controller.evaluateResetPreconditions({
+    steamRunning: runtimeStatus.steam_running,
+    confirmed: false,
+  });
+
+  if (pre.action === "block_official_offline") {
+    showToast(t("reset_stats.official_offline_blocked"), "warning");
+    renderAchievementsWorkspace(hostEl, controller, context);
+    return;
+  }
+
+  const gameName = st.game.name || `AppID ${st.game.app_id}`;
+  openResetAllStatsModal({
+    gameName,
+    isOfficial: st.isOfficial,
+    steamRunning: runtimeStatus.steam_running,
+    isGameRunning: runtimeStatus.is_game_running,
+    hasUnsaved: controller.hasUnsavedChanges(),
+    onConfirm: async ({ achievementsToo }) => {
+      // Re-validate Steam status right before invoking (edge case: Steam closed while modal was open)
+      let latestRt = runtimeStatus;
+      try {
+        const rt2 = await invokeBackend("check_achievements_runtime_status", {
+          appId: st.game.app_id,
+        });
+        if (rt2 && typeof rt2 === "object") {
+          latestRt = rt2;
+          controller.setRuntimeStatus(rt2);
+        }
+      } catch (_) {}
+
+      const finalPre = controller.evaluateResetPreconditions({
+        steamRunning: latestRt.steam_running,
+        confirmed: true,
+        achievementsToo: Boolean(achievementsToo),
+      });
+      if (finalPre.action === "block_official_offline") {
+        showToast(t("reset_stats.official_offline_blocked"), "warning");
+        renderAchievementsWorkspace(hostEl, controller, context);
+        return;
+      }
+
+      controller.setBusy(true);
+      renderAchievementsWorkspace(hostEl, controller, context);
+
+      try {
+        const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+        const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
+        const res = await invokeBackend("reset_game_stats", {
+          req: {
+            app_id: st.game.app_id,
+            achievements_too: Boolean(achievementsToo),
+            official_confirmed: Boolean(st.isOfficial),
+            steam_dir: steamDir || null,
+            vault_dir: vaultDir || null,
+            lang: currentLang,
+          },
+        });
+
+        controller.applyResetResult(res);
+        renderAchievementsWorkspace(hostEl, controller, context);
+
+        if (!res) {
+          showToast(t("common.unknown_error"), "error");
+          return;
+        }
+
+        if (res.outcome === "SavedLive") {
+          let msg = achievementsToo
+            ? t("reset_stats.result_live_with_achs")
+            : t("reset_stats.result_live_stats_only");
+          if (res.cloud_sync_status === "synced") {
+            msg += ` ${t("achievements.result_cloud_synced")}`;
+          } else if (res.cloud_sync_status === "failed") {
+            msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+            showToast(msg, "warning");
+            return;
+          } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+            msg += ` ${t("achievements.result_vault_only")}`;
+          }
+          showToast(msg, "success");
+        } else if (res.outcome === "SavedToFile") {
+          let msg = achievementsToo
+            ? t("reset_stats.result_offline_with_achs")
+            : t("reset_stats.result_offline_stats_only");
+          if (res.cloud_sync_status === "synced") {
+            msg += ` ${t("achievements.result_cloud_synced")}`;
+          } else if (res.cloud_sync_status === "failed") {
+            msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+            showToast(msg, "warning");
+            return;
+          } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+            msg += ` ${t("achievements.result_vault_only")}`;
+          }
+          showToast(msg, "success");
+        } else if (res.outcome === "LiveRejected") {
+          showToast(res.message || t("reset_stats.result_rejected"), "error");
+        } else if (res.outcome === "OfficialOfflineBlocked") {
+          showToast(t("reset_stats.official_offline_blocked"), "warning");
+        } else {
+          showToast(res.error || res.message || t("common.unknown_error"), "error");
+        }
+      } catch (err) {
+        controller.setBusy(false);
+        renderAchievementsWorkspace(hostEl, controller, context);
+        showToast(String(err), "error");
+      }
+    },
+    onCancel: () => {},
+  });
+}
+
+async function executeApplyAchievements(controller, hostEl, context = {}) {
+  if (!controller) return;
+  const st = controller.getState();
+  if (st.busy || !st.game || !controller.hasUnsavedAchievementChanges()) return;
+
+  // Re-check live Steam status at save time (edge case: Steam opened/closed during edit)
+  let runtimeStatus = {
+    steam_running: st.steamRunning,
+    is_game_running: st.isGameRunning,
+  };
+  try {
+    const rt = await invokeBackend("check_achievements_runtime_status", {
+      appId: st.game.app_id,
+    });
+    if (rt && typeof rt === "object") {
+      runtimeStatus = rt;
+      controller.setRuntimeStatus(rt);
+    }
+  } catch (_) {}
+
+  const pre = controller.evaluateSavePreconditions({
+    steamRunning: runtimeStatus.steam_running,
+    officialConfirmed: false,
+  });
+
+  if (pre.action === "noop") return;
+
+  if (pre.action === "block_official_offline") {
+    showToast(t("achievements.official_offline_desc"), "warning");
+    renderAchievementsWorkspace(hostEl, controller, context);
+    return;
+  }
+
+  const doCommit = async (officialConfirmed) => {
+    const current = controller.getState();
+    const payload = controller.getPendingPayload();
+    if (!current.game || payload.total === 0) return;
+
+    controller.setBusy(true);
+    renderAchievementsWorkspace(hostEl, controller, context);
+
+    try {
+      const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+      const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
+      const res = await invokeBackend("apply_game_achievements", {
+        req: {
+          app_id: current.game.app_id,
+          changes: payload.changes,
+          official_confirmed: Boolean(officialConfirmed),
+          steam_dir: steamDir || null,
+          vault_dir: vaultDir || null,
+          lang: currentLang,
+        },
+      });
+
+      controller.applySaveResult(res);
+      renderAchievementsWorkspace(hostEl, controller, context);
+
+      if (!res) {
+        showToast(t("common.unknown_error"), "error");
+        return;
+      }
+
+      if (res.outcome === "SavedLive") {
+        let msg = t("achievements.result_saved_live");
+        if (res.cloud_sync_status === "synced") {
+          msg += ` ${t("achievements.result_cloud_synced")}`;
+        } else if (res.cloud_sync_status === "failed") {
+          msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+          showToast(msg, "warning");
+          return;
+        } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+          msg += ` ${t("achievements.result_vault_only")}`;
+        }
+        showToast(msg, "success");
+      } else if (res.outcome === "SavedToFile") {
+        let msg = t("achievements.result_saved_offline");
+        if (res.cloud_sync_status === "synced") {
+          msg += ` ${t("achievements.result_cloud_synced")}`;
+        } else if (res.cloud_sync_status === "failed") {
+          msg = `${msg} ${t("achievements.result_cloud_failed", { error: res.cloud_sync_error || "" })}`;
+          showToast(msg, "warning");
+          return;
+        } else if (res.cloud_sync_status === "not_connected" && res.vault_synced) {
+          msg += ` ${t("achievements.result_vault_only")}`;
+        }
+        showToast(msg, "success");
+      } else if (res.outcome === "LivePartialReject") {
+        const msg = t("achievements.result_partial_reject", {
+          applied: res.applied_count || 0,
+          rejected: (res.rejected_achievements || []).length,
+        });
+        showToast(msg, "warning");
+      } else if (res.outcome === "LiveRejected") {
+        showToast(res.message || t("achievements.result_live_rejected"), "error");
+      } else if (res.outcome === "OfficialOfflineBlocked") {
+        showToast(t("achievements.official_offline_desc"), "warning");
+      } else {
+        showToast(res.error || res.message || t("common.unknown_error"), "error");
+      }
+    } catch (err) {
+      controller.setBusy(false);
+      renderAchievementsWorkspace(hostEl, controller, context);
+      showToast(String(err), "error");
+    }
+  };
+
+  if (pre.action === "require_official_confirm") {
+    openOfficialStatsConfirmModal({
+      gameName: st.game.name || `AppID ${st.game.app_id}`,
+      toUnlock: pre.summary.toUnlock,
+      toLock: pre.summary.toLock,
+      onConfirm: () => {
+        doCommit(true);
+      },
+      onCancel: () => {},
+    });
+    return;
+  }
+
+  if (pre.action === "require_tools_confirm") {
+    const gameName = st.game.name || `AppID ${st.game.app_id}`;
+    const isLive = pre.mode === "live";
+    openOfficialStatsConfirmModal({
+      title: t("achievements.tools_confirm_title"),
+      gameName,
+      description: isLive
+        ? t("achievements.tools_confirm_desc_live", { game: gameName })
+        : t("achievements.tools_confirm_desc_offline", { game: gameName }),
+      warning: isLive
+        ? t("achievements.tools_confirm_warning_live")
+        : t("achievements.tools_confirm_warning_offline"),
+      toUnlock: pre.summary.toUnlock,
+      toLock: pre.summary.toLock,
+      confirmLabel: t("achievements.tools_confirm_btn"),
+      onConfirm: () => {
+        doCommit(false);
+      },
+      onCancel: () => {},
+    });
+    return;
+  }
+
+  await doCommit(false);
+}
+
+async function loadAchievementsIntoWorkspace(game, controller, hostEl, context = {}, forceLiveFetch = false) {
+  if (!game || !hostEl || !controller) return;
+
+  if (context.mode === "modal") achModalLoading = true;
+  else achPageLoading = true;
+  renderAchievementsWorkspace(hostEl, controller, { ...context, loading: true });
+
+  try {
+    const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
+    const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
+    const res = await invokeBackend("get_game_achievements_manager", {
+      appId: game.app_id,
+      steamDir: steamDir || null,
+      vaultDir: vaultDir || null,
+      lang: currentLang,
+      forceLiveFetch: Boolean(forceLiveFetch),
+    });
+
+    if (context.mode === "modal") achModalLoading = false;
+    else achPageLoading = false;
+
+    controller.loadGame(game, res || { schema_status: "error", error: t("common.unknown_error") });
+
+    if (context.mode === "modal") {
+      const originBadge = document.getElementById("modal-ach-origin-badge");
+      const isOfficial = controller.getState().isOfficial;
+      if (originBadge) {
+        originBadge.style.display = "inline-flex";
+        originBadge.className = `ach-badge-origin ${isOfficial ? "official" : "tools"}`;
+        originBadge.textContent = isOfficial
+          ? t("achievements.badge_official")
+          : t("achievements.badge_tools");
+      }
+      const syncWrap = document.getElementById("sync-ach-dropdown-wrapper");
+      if (syncWrap) {
+        syncWrap.style.display = isOfficial ? "none" : "inline-flex";
+      }
+    }
+
+    renderAchievementsWorkspace(hostEl, controller, { ...context, loading: false });
+  } catch (err) {
+    if (context.mode === "modal") achModalLoading = false;
+    else achPageLoading = false;
+    controller.loadGame(game, {
+      schema_status: "error",
+      error: String(err),
+    });
+    renderAchievementsWorkspace(hostEl, controller, { ...context, loading: false });
+  }
+}
+
+function renderAchievementsPageGamesList() {
+  const listEl = document.getElementById("ach-page-games-list");
+  if (!listEl) return;
+
+  const allGames = gameCatalogStore ? gameCatalogStore.getAllGames() : [];
+  const hiddenAppIds =
+    typeof getHiddenAppIdsSet === "function" ? getHiddenAppIdsSet() : null;
+  const filtered =
+    window.ChronoAchievementsManager &&
+    typeof window.ChronoAchievementsManager.filterCatalogGamesForAchievements === "function"
+      ? window.ChronoAchievementsManager.filterCatalogGamesForAchievements(allGames, {
+          originFilter: achPageOriginFilter,
+          searchQuery: achPageGameSearch,
+          showAllGames: achPageShowAllGames,
+          hiddenAppIds,
+        })
+      : allGames;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="state-placeholder"><p>${escapeHtml(t("achievements.no_games_matching"))}</p></div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((g) => {
+      const isOff = String(g.origin || "").toLowerCase() === "official";
+      const isSelected = achPageSelectedGame && Number(achPageSelectedGame.app_id) === Number(g.app_id);
+      const badgeCls = isOff ? "official" : "tools";
+      const badgeText = isOff ? t("achievements.badge_official") : t("achievements.badge_tools");
+      const notInstalledHtml = !g.is_installed
+        ? `<span class="ach-badge-not-installed">${escapeHtml(t("games.badge_not_installed"))}</span>`
+        : "";
+      const thumbHtml = g.cover_url
+        ? `<img class="ach-page-game-thumb" src="${escapeHtml(g.cover_url)}" alt="" loading="lazy" />`
+        : `<div class="ach-page-game-thumb-fallback" aria-hidden="true">🎮</div>`;
+
+      return `
+        <button type="button" class="ach-page-game-row ${isSelected ? "selected" : ""}" data-ach-game-appid="${g.app_id}">
+          ${thumbHtml}
+          <div class="ach-page-game-info">
+            <span class="ach-page-game-name">${escapeHtml(g.name || `AppID ${g.app_id}`)}</span>
+            <div class="ach-page-game-meta">
+              <span>AppID ${g.app_id}</span>
+              <span class="ach-badge-origin ${badgeCls}">${escapeHtml(badgeText)}</span>
+              ${notInstalledHtml}
+            </div>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll(".ach-page-game-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const appId = Number(row.getAttribute("data-ach-game-appid"));
+      const targetGame = filtered.find((g) => Number(g.app_id) === appId);
+      if (!targetGame) return;
+      if (achPageSelectedGame && Number(achPageSelectedGame.app_id) === appId) return;
+
+      confirmDiscardUnsavedAchievements(pageAchievementsController, () => {
+        achPageSelectedGame = targetGame;
+        renderAchievementsPageGamesList();
+        const emptyEl = document.getElementById("ach-page-empty-selection");
+        const wsEl = document.getElementById("ach-page-workspace");
+        if (emptyEl) emptyEl.style.display = "none";
+        if (wsEl) wsEl.style.display = "flex";
+        const ctx = {
+          mode: "page",
+          onReload: (force) =>
+            loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, wsEl, ctx, force),
+        };
+        loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, wsEl, ctx, false);
+      });
+    });
+  });
+}
+
+function onEnterAchievementsPage() {
+  renderAchievementsPageGamesList();
+  const tasks = [];
+  if (typeof loadHiddenGames === "function" && !hiddenGamesLoaded) {
+    tasks.push(loadHiddenGames());
+  }
+  if (gameCatalogStore && !gameCatalogStore.hasLoadedOnce()) {
+    tasks.push(loadGamesCatalog({ force: false, silent: false }));
+  }
+  if (tasks.length > 0) {
+    Promise.all(tasks).then(() => {
+      renderAchievementsPageGamesList();
+    });
+  }
+}
+
+function refreshAchievementsManagerLanguageUI() {
+  const modal = document.getElementById("modal-achievements");
+  const modalWs = document.getElementById("ach-modal-workspace");
+  if (modal && modal.style.display !== "none" && modalAchievementsController && modalWs) {
+    const st = modalAchievementsController.getState();
+    const originBadge = document.getElementById("modal-ach-origin-badge");
+    if (originBadge && st.game) {
+      originBadge.textContent = st.isOfficial
+        ? t("achievements.badge_official")
+        : t("achievements.badge_tools");
+    }
+    const ctx = {
+      mode: "modal",
+      loading: achModalLoading,
+      onReload: (force) =>
+        st.game &&
+        loadAchievementsIntoWorkspace(st.game, modalAchievementsController, modalWs, ctx, force),
+    };
+    renderAchievementsWorkspace(modalWs, modalAchievementsController, ctx);
+  }
+
+  const pageEl = document.getElementById("page-achievements");
+  if (pageEl && pageEl.classList.contains("active")) {
+    renderAchievementsPageGamesList();
+    const pageWs = document.getElementById("ach-page-workspace");
+    if (pageAchievementsController && pageWs && achPageSelectedGame) {
+      const ctx = {
+        mode: "page",
+        loading: achPageLoading,
+        onReload: (force) =>
+          loadAchievementsIntoWorkspace(achPageSelectedGame, pageAchievementsController, pageWs, ctx, force),
+      };
+      renderAchievementsWorkspace(pageWs, pageAchievementsController, ctx);
+    }
+  }
+
+  const resetModal = document.getElementById("modal-reset-all-stats");
+  if (resetModal && resetModal.style.display !== "none" && activeResetStatsModalState) {
+    renderResetAllStatsModalContent(activeResetStatsModalState);
+  }
+}
+
+function setupAchievementsManagerModalsAndPage() {
+  // ResetAllStats Destructive Modal bindings (Eixo 2)
+  document.getElementById("chk-reset-acknowledge")?.addEventListener("change", (e) => {
+    const confirmBtn = document.getElementById("btn-reset-stats-confirm");
+    if (confirmBtn) confirmBtn.disabled = !Boolean(e.target.checked);
+  });
+  document.getElementById("btn-reset-stats-confirm")?.addEventListener("click", () => {
+    const chkAck = document.getElementById("chk-reset-acknowledge");
+    const chkAch = document.getElementById("chk-reset-achievements-too");
+    if (!chkAck || !chkAck.checked) return;
+    closeResetAllStatsModal({
+      confirmed: true,
+      achievementsToo: Boolean(chkAch && chkAch.checked),
+    });
+  });
+  document.getElementById("btn-reset-stats-cancel")?.addEventListener("click", () => {
+    closeResetAllStatsModal(null);
+  });
+  document.getElementById("btn-close-reset-stats-modal")?.addEventListener("click", () => {
+    closeResetAllStatsModal(null);
+  });
+  document.getElementById("modal-reset-all-stats")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-reset-all-stats") closeResetAllStatsModal(null);
+  });
+
+  // Official Confirmation Modal bindings
+  document.getElementById("btn-official-ach-confirm")?.addEventListener("click", () => {
+    closeOfficialStatsConfirmModal(true);
+  });
+  document.getElementById("btn-official-ach-cancel")?.addEventListener("click", () => {
+    closeOfficialStatsConfirmModal(false);
+  });
+  document.getElementById("btn-close-official-ach-modal")?.addEventListener("click", () => {
+    closeOfficialStatsConfirmModal(false);
+  });
+  document.getElementById("modal-official-ach-confirm")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-official-ach-confirm") closeOfficialStatsConfirmModal(false);
+  });
+
+  // Unsaved Changes Confirmation Modal bindings
+  document.getElementById("btn-unsaved-ach-stay")?.addEventListener("click", () => {
+    closeUnsavedAchievementsModal(false);
+  });
+  document.getElementById("btn-unsaved-ach-discard")?.addEventListener("click", () => {
+    closeUnsavedAchievementsModal(true);
+  });
+  document.getElementById("btn-close-unsaved-ach-modal")?.addEventListener("click", () => {
+    closeUnsavedAchievementsModal(false);
+  });
+  document.getElementById("modal-unsaved-ach-confirm")?.addEventListener("click", (e) => {
+    if (e.target.id === "modal-unsaved-ach-confirm") closeUnsavedAchievementsModal(false);
+  });
+
+  // Dedicated Achievements Page origin toggle (Tools / Official / All)
+  const originBtns = document.querySelectorAll("#ach-page-origin-toggle .ach-origin-toggle-btn");
+  originBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      originBtns.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      achPageOriginFilter = btn.getAttribute("data-origin") || "tools";
+      renderAchievementsPageGamesList();
+    });
+  });
+
+  // Dedicated Achievements Page game search
+  document.getElementById("ach-page-game-search")?.addEventListener("input", (e) => {
+    achPageGameSearch = e.target.value || "";
+    renderAchievementsPageGamesList();
+  });
+
+  // Dedicated Achievements Page show-all (uninstalled) toggle — defaults to OFF
+  const achShowAllEl = document.getElementById("ach-page-show-all");
+  if (achShowAllEl) {
+    achShowAllEl.checked = achPageShowAllGames;
+    achShowAllEl.addEventListener("change", (e) => {
+      achPageShowAllGames = Boolean(e.target.checked);
+      renderAchievementsPageGamesList();
+    });
+  }
+
+  // Dedicated Achievements Page refresh games list
+  document.getElementById("btn-refresh-ach-page-games")?.addEventListener("click", () => {
+    loadGamesCatalog({ force: true, silent: true }).then(() => {
+      renderAchievementsPageGamesList();
+    });
+  });
+
+  // Global Escape key priority for Achievements & Stats modals
+  document.addEventListener("keydown", (e) => {
+    if (!e || e.key !== "Escape") return;
+
+    const resetStatsModal = document.getElementById("modal-reset-all-stats");
+    if (resetStatsModal && resetStatsModal.style.display !== "none") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeResetAllStatsModal(null);
+      return;
+    }
+
+    const officialModal = document.getElementById("modal-official-ach-confirm");
+    if (officialModal && officialModal.style.display !== "none") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeOfficialStatsConfirmModal(false);
+      return;
+    }
+
+    const unsavedModal = document.getElementById("modal-unsaved-ach-confirm");
+    if (unsavedModal && unsavedModal.style.display !== "none") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeUnsavedAchievementsModal(false);
+      return;
+    }
+
+    const achModal = document.getElementById("modal-achievements");
+    if (achModal && achModal.style.display !== "none") {
+      e.preventDefault();
+      e.stopPropagation();
+      confirmDiscardUnsavedAchievements(modalAchievementsController, () => {
+        achModal.style.display = "none";
+      });
+    }
+  });
+}
+
 async function openAchievementsModal(game) {
   if (!game) return;
   currentAchievementsGame = game;
   const modal = document.getElementById("modal-achievements");
   if (!modal) return;
 
-  document.getElementById("modal-ach-game-name").textContent = `${game.name}`;
+  const isOfficialInitial = String(game.origin || "").toLowerCase() === "official";
+
+  const gameNameEl = document.getElementById("modal-ach-game-name");
+  if (gameNameEl) gameNameEl.textContent = `${game.name}`;
+
+  const originBadge = document.getElementById("modal-ach-origin-badge");
+  if (originBadge) {
+    originBadge.style.display = "inline-flex";
+    originBadge.className = `ach-badge-origin ${isOfficialInitial ? "official" : "tools"}`;
+    originBadge.textContent = isOfficialInitial
+      ? t("achievements.badge_official")
+      : t("achievements.badge_tools");
+  }
 
   const achBadgeAppId = document.getElementById("ach-badge-appid");
   if (achBadgeAppId) {
@@ -7063,6 +9035,12 @@ async function openAchievementsModal(game) {
     };
   }
 
+  // Hide Vault/Drive sync controls for Official Steam games (R02)
+  const syncWrap = document.getElementById("sync-ach-dropdown-wrapper");
+  if (syncWrap) {
+    syncWrap.style.display = isOfficialInitial ? "none" : "inline-flex";
+  }
+
   const btnSyncAch = document.getElementById("btn-sync-achievements");
   const menuSyncAch = document.getElementById("menu-sync-achievements");
   if (btnSyncAch && menuSyncAch) {
@@ -7075,125 +9053,57 @@ async function openAchievementsModal(game) {
       menuSyncAch.style.display = menuSyncAch.style.display === "none" ? "flex" : "none";
     };
 
-    document.getElementById("opt-sync-achievements").onclick = (e) => {
-      e.stopPropagation();
-      menuSyncAch.style.display = "none";
-      executeGameSync(game, "achievements", btnSyncAch, origBtnHtml, null, async () => {
-        await openAchievementsModal(game);
-      });
-    };
+    const optAch = document.getElementById("opt-sync-achievements");
+    if (optAch) {
+      optAch.onclick = (e) => {
+        e.stopPropagation();
+        menuSyncAch.style.display = "none";
+        executeGameSync(game, "achievements", btnSyncAch, origBtnHtml, null, async () => {
+          await openAchievementsModal(game);
+        });
+      };
+    }
 
-    document.getElementById("opt-sync-saves").onclick = (e) => {
-      e.stopPropagation();
-      menuSyncAch.style.display = "none";
-      executeGameSync(game, "saves", btnSyncAch, origBtnHtml, null, async () => {
-        await openAchievementsModal(game);
-      });
-    };
+    const optSaves = document.getElementById("opt-sync-saves");
+    if (optSaves) {
+      optSaves.onclick = (e) => {
+        e.stopPropagation();
+        menuSyncAch.style.display = "none";
+        executeGameSync(game, "saves", btnSyncAch, origBtnHtml, null, async () => {
+          await openAchievementsModal(game);
+        });
+      };
+    }
 
-    document.getElementById("opt-sync-all").onclick = (e) => {
-      e.stopPropagation();
-      menuSyncAch.style.display = "none";
-      executeGameSync(game, "all", btnSyncAch, origBtnHtml, null, async () => {
-        await openAchievementsModal(game);
-      });
-    };
+    const optAll = document.getElementById("opt-sync-all");
+    if (optAll) {
+      optAll.onclick = (e) => {
+        e.stopPropagation();
+        menuSyncAch.style.display = "none";
+        executeGameSync(game, "all", btnSyncAch, origBtnHtml, null, async () => {
+          await openAchievementsModal(game);
+        });
+      };
+    }
   }
 
-  // Reset sections
-  const progressBox = document.getElementById("ach-progress-container");
-  const tabsRow = document.getElementById("ach-tabs-row");
-  const keyCard = document.getElementById("ach-key-missing-card");
-  const loadingState = document.getElementById("ach-loading-state");
-  const errorState = document.getElementById("ach-error-state");
-  const emptyState = document.getElementById("ach-empty-state");
-  const listContainer = document.getElementById("ach-list-container");
-
-  if (progressBox) progressBox.style.display = "none";
-  if (tabsRow) tabsRow.style.display = "none";
-  if (keyCard) keyCard.style.display = "none";
-  if (loadingState) loadingState.style.display = "flex";
-  if (errorState) errorState.style.display = "none";
-  if (emptyState) emptyState.style.display = "none";
-  if (listContainer) listContainer.innerHTML = "";
+  // Hide legacy read-only placeholders; use unified workspace
+  ["ach-progress-container", "ach-tabs-row", "ach-key-missing-card", "ach-loading-state", "ach-error-state", "ach-empty-state"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = "none";
+  });
+  const legacyList = document.getElementById("ach-list-container");
+  if (legacyList) legacyList.innerHTML = "";
 
   modal.style.display = "flex";
 
-  try {
-    const inputSteam = document.getElementById("input-steam-dir")?.value?.trim();
-    const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
-    const res = await invokeBackend("get_game_achievements", {
-      appId: game.app_id,
-      steamDir: inputSteam || appConfig.steam_dir || null,
-      lang: currentLang,
-    });
-
-    if (loadingState) loadingState.style.display = "none";
-
-    if (!res) {
-      if (errorState) {
-        errorState.style.display = "flex";
-        document.getElementById("ach-error-message").textContent = t("common.unknown_error");
-      }
-      return;
-    }
-
-    if (!res.has_api_key) {
-      if (keyCard) keyCard.style.display = "flex";
-      return;
-    }
-
-    if (res.error) {
-      if (errorState) {
-        errorState.style.display = "flex";
-        document.getElementById("ach-error-message").textContent = res.error;
-      }
-      return;
-    }
-
-    if (res.total === 0) {
-      if (emptyState) emptyState.style.display = "flex";
-      return;
-    }
-
-    currentAchievementsList = res.achievements || [];
-    revealedSpoilers.clear();
-
-    const unlockedCount = res.unlocked || 0;
-    const totalCount = res.total || 0;
-    const lockedCount = Math.max(0, totalCount - unlockedCount);
-
-    // Display progress
-    if (progressBox) {
-      progressBox.style.display = "block";
-      const percent = totalCount > 0 ? Math.round((unlockedCount / totalCount) * 100) : 0;
-      document.getElementById("ach-progress-text").textContent = t("achievements.progress_fmt", {
-        unlocked: unlockedCount,
-        total: totalCount,
-        percent: percent,
-      });
-      document.getElementById("ach-progress-percent").textContent = `${percent}%`;
-      document.getElementById("ach-progress-fill").style.width = `${percent}%`;
-    }
-
-    // Display and update Filter Tabs
-    if (tabsRow && totalCount > 0) {
-      tabsRow.style.display = "flex";
-      const badgeAll = document.getElementById("ach-badge-all");
-      const badgeUnlocked = document.getElementById("ach-badge-unlocked");
-      const badgeLocked = document.getElementById("ach-badge-locked");
-      if (badgeAll) badgeAll.textContent = totalCount;
-      if (badgeUnlocked) badgeUnlocked.textContent = unlockedCount;
-      if (badgeLocked) badgeLocked.textContent = lockedCount;
-    }
-
-    renderAchievementsList();
-  } catch (err) {
-    if (loadingState) loadingState.style.display = "none";
-    if (errorState) {
-      errorState.style.display = "flex";
-      document.getElementById("ach-error-message").textContent = String(err);
-    }
+  const wsHost = document.getElementById("ach-modal-workspace");
+  if (wsHost && modalAchievementsController) {
+    const ctx = {
+      mode: "modal",
+      onReload: (force) => loadAchievementsIntoWorkspace(game, modalAchievementsController, wsHost, ctx, force),
+    };
+    await loadAchievementsIntoWorkspace(game, modalAchievementsController, wsHost, ctx, false);
   }
 }
 window.openAchievementsModal = openAchievementsModal;
@@ -7312,10 +9222,13 @@ function setupGamesToolbarAndModals() {
     if (e.target.id === "modal-game-detail") closeDetail();
   });
 
-  // Achievements Modal Close
+  // Achievements Modal Close (respects unsaved changes confirmation)
   const closeAch = () => {
     const m = document.getElementById("modal-achievements");
-    if (m) m.style.display = "none";
+    if (!m) return;
+    confirmDiscardUnsavedAchievements(modalAchievementsController, () => {
+      m.style.display = "none";
+    });
   };
   document.getElementById("btn-close-ach-modal")?.addEventListener("click", closeAch);
   document.getElementById("btn-ach-close")?.addEventListener("click", closeAch);
@@ -9317,6 +11230,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   setupNavigation();
   setupOnboardingWizard();
+  setupAchievementsManagerModalsAndPage();
   setupActionHandlers();
 
   // Dismiss dropdown menus when clicking outside

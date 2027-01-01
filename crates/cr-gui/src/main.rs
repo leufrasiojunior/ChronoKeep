@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod achievements;
 mod autostart;
 mod cloud_discovery;
 mod commands;
@@ -13,6 +14,7 @@ mod orphans;
 mod save_location;
 mod service_mgr;
 mod single_instance;
+mod stats_helper;
 mod tray_policy;
 mod updater;
 mod win32;
@@ -115,6 +117,11 @@ fn main() {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let intent = single_instance::classify_launch_intent(&args, exe_name.as_deref());
+
+    if let single_instance::LaunchIntent::StatsHelper(app_id) = intent {
+        let exit_code = stats_helper::run_stats_helper_cli(app_id);
+        std::process::exit(exit_code);
+    }
 
     if intent == single_instance::LaunchIntent::SilentInstall {
         let exit_code = run_silent_install();
@@ -411,6 +418,11 @@ fn main() {
             cloud_discovery::get_game_save_details,
             cloud_discovery::download_cloud_game_saves,
             get_game_achievements,
+            achievements::get_game_achievements_manager,
+            achievements::apply_game_achievements,
+            achievements::apply_game_stats,
+            achievements::reset_game_stats,
+            achievements::check_achievements_runtime_status,
             get_steam_api_key,
             set_steam_api_key,
             test_steam_api_key,

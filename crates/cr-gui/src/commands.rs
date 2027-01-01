@@ -6,7 +6,7 @@ use crate::service_mgr::{
     stop_service_from_gui,
 };
 use cr_common::config::{
-    check_daemon_health, detect_default_steam_dir, detect_default_vault_dir, is_gdrive_connected,
+    check_daemon_health, detect_default_steam_dir, is_gdrive_connected,
     load_all_local_playtime, load_steam_api_key, resolve_service_port, save_steam_api_key,
     DEFAULT_SERVICE_PORT,
 };
@@ -25,6 +25,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) use cr_common::config::detect_default_vault_dir;
 pub use crate::embedded::{get_embedded_bridge, get_embedded_daemon};
 
 pub fn is_system_app_id(app_id: u32) -> bool {
@@ -3348,30 +3349,30 @@ pub async fn get_games_catalog(
 
 #[allow(dead_code, non_snake_case)]
 #[derive(Deserialize, Debug, Clone)]
-struct LocalCacheAchEntry {
-    strID: String,
+pub(crate) struct LocalCacheAchEntry {
+    pub(crate) strID: String,
     #[serde(default)]
-    strName: Option<String>,
+    pub(crate) strName: Option<String>,
     #[serde(default)]
-    strDescription: Option<String>,
+    pub(crate) strDescription: Option<String>,
     #[serde(default)]
-    bAchieved: Option<bool>,
+    pub(crate) bAchieved: Option<bool>,
     #[serde(default)]
-    rtUnlocked: Option<u64>,
+    pub(crate) rtUnlocked: Option<u64>,
     #[serde(default)]
-    strImage: Option<String>,
+    pub(crate) strImage: Option<String>,
     #[serde(default)]
-    strImageGray: Option<String>,
+    pub(crate) strImageGray: Option<String>,
     #[serde(default)]
-    strIcon: Option<String>,
+    pub(crate) strIcon: Option<String>,
     #[serde(default)]
-    strIconGray: Option<String>,
+    pub(crate) strIconGray: Option<String>,
     #[serde(default)]
-    bHidden: Option<bool>,
+    pub(crate) bHidden: Option<bool>,
 }
 
 impl LocalCacheAchEntry {
-    fn get_icon_raw(&self) -> Option<String> {
+    pub(crate) fn get_icon_raw(&self) -> Option<String> {
         self.strImage
             .as_ref()
             .or(self.strIcon.as_ref())
@@ -3379,7 +3380,7 @@ impl LocalCacheAchEntry {
             .cloned()
     }
 
-    fn get_icon_gray_raw(&self) -> Option<String> {
+    pub(crate) fn get_icon_gray_raw(&self) -> Option<String> {
         self.strImageGray
             .as_ref()
             .or(self.strIconGray.as_ref())
@@ -3411,7 +3412,7 @@ struct LocalCacheSection {
     data: Option<LocalCacheAchData>,
 }
 
-fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bool, Option<u64>, bool)>, Vec<LocalCacheAchEntry>) {
+pub(crate) fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bool, Option<u64>, bool)>, Vec<LocalCacheAchEntry>) {
     let mut player_map = HashMap::new();
     let mut all_entries = Vec::new();
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
@@ -3464,115 +3465,7 @@ fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bo
     (player_map, all_entries)
 }
 
-#[derive(Default, Debug, Clone)]
-struct Kv1Node {
-    name: String,
-    str_val: Option<String>,
-    children: Vec<Kv1Node>,
-}
-
-fn read_null_term_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let start = *pos;
-    while *pos < bytes.len() && bytes[*pos] != 0 {
-        *pos += 1;
-    }
-    if *pos >= bytes.len() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&bytes[start..*pos]).to_string();
-    *pos += 1; // skip null byte
-    Some(s)
-}
-
-fn read_kv1_node(bytes: &[u8], pos: &mut usize) -> Option<Kv1Node> {
-    if *pos >= bytes.len() {
-        return None;
-    }
-    let type_byte = bytes[*pos];
-    *pos += 1;
-    if type_byte == 0x08 { // End of table
-        return None;
-    }
-    let name = read_null_term_str(bytes, pos)?;
-    let mut node = Kv1Node {
-        name,
-        str_val: None,
-        children: Vec::new(),
-    };
-    match type_byte {
-        0x00 => { // Subobject / Table
-            while *pos < bytes.len() {
-                if bytes[*pos] == 0x08 {
-                    *pos += 1;
-                    break;
-                }
-                if let Some(child) = read_kv1_node(bytes, pos) {
-                    node.children.push(child);
-                } else {
-                    break;
-                }
-            }
-        }
-        0x01 => { // String
-            let val = read_null_term_str(bytes, pos)?;
-            node.str_val = Some(val);
-        }
-        0x02 | 0x03 | 0x04 | 0x06 => {
-            if *pos + 4 <= bytes.len() {
-                *pos += 4;
-            } else {
-                return None;
-            }
-        }
-        0x05 => { // WString
-            while *pos + 1 < bytes.len() {
-                if bytes[*pos] == 0 && bytes[*pos + 1] == 0 {
-                    *pos += 2;
-                    break;
-                }
-                *pos += 2;
-            }
-        }
-        0x07 => { // UInt64
-            if *pos + 8 <= bytes.len() {
-                *pos += 8;
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    Some(node)
-}
-
-fn get_node_str_localized(node: &Kv1Node, lang: &str) -> Option<String> {
-    if let Some(ref s) = node.str_val {
-        if !s.trim().is_empty() {
-            return Some(s.clone());
-        }
-    }
-    for child in &node.children {
-        if child.name.eq_ignore_ascii_case(lang) {
-            if let Some(ref s) = child.str_val {
-                if !s.trim().is_empty() {
-                    return Some(s.clone());
-                }
-            }
-        }
-    }
-    for child in &node.children {
-        if child.name.eq_ignore_ascii_case("english") {
-            if let Some(ref s) = child.str_val {
-                if !s.trim().is_empty() {
-                    return Some(s.clone());
-                }
-            }
-        }
-    }
-    node.children.iter().find_map(|c| c.str_val.as_ref().filter(|s| !s.trim().is_empty()).cloned())
-}
-
-fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
+pub(crate) fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
         return String::new();
@@ -3604,94 +3497,27 @@ fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
     format!("https://cdn.steamstatic.com/steamcommunity/public/images/apps/{}/{}", app_id, filename)
 }
 
-fn extract_kv1_achievement(
-    ach: &Kv1Node,
-    lang: &str,
-    map: &mut HashMap<String, (String, String, Option<String>, Option<String>)>,
-) {
-    let mut id = None;
-    let mut display_name = None;
-    let mut desc = None;
-    let mut icon = None;
-    let mut icon_gray = None;
-
-    for c in &ach.children {
-        if c.name.eq_ignore_ascii_case("name") {
-            id = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("icon") {
-            icon = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("icon_gray") || c.name.eq_ignore_ascii_case("icongray") {
-            icon_gray = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("display") {
-            for dc in &c.children {
-                if dc.name.eq_ignore_ascii_case("name") {
-                    display_name = get_node_str_localized(dc, lang);
-                } else if dc.name.eq_ignore_ascii_case("desc") {
-                    desc = get_node_str_localized(dc, lang);
-                } else if dc.name.eq_ignore_ascii_case("icon") {
-                    icon = dc.str_val.clone().or_else(|| get_node_str_localized(dc, lang));
-                } else if dc.name.eq_ignore_ascii_case("icon_gray") || dc.name.eq_ignore_ascii_case("icongray") {
-                    icon_gray = dc.str_val.clone().or_else(|| get_node_str_localized(dc, lang));
-                }
-            }
-        }
-    }
-
-    if let Some(ach_id) = id {
-        if display_name.is_some() || desc.is_some() || icon.is_some() || icon_gray.is_some() {
-            map.insert(
-                ach_id,
-                (
-                    display_name.unwrap_or_default(),
-                    desc.unwrap_or_default(),
-                    icon,
-                    icon_gray,
-                ),
-            );
-        }
-    }
-}
-
 fn parse_kv1_achievements_schema(
     bytes: &[u8],
     lang: &str,
 ) -> HashMap<String, (String, String, Option<String>, Option<String>)> {
     let mut map = HashMap::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if let Some(root) = read_kv1_node(bytes, &mut pos) {
-            let mut stats_node = None;
-            if root.name.eq_ignore_ascii_case("stats") {
-                stats_node = Some(&root);
+    if let Ok(schema) = cr_common::stats::parse_user_game_stats_schema(bytes, lang) {
+        for ach in schema.achievements {
+            let icon = if ach.icon.trim().is_empty() {
+                None
             } else {
-                for c in &root.children {
-                    if c.name.eq_ignore_ascii_case("stats") {
-                        stats_node = Some(c);
-                        break;
-                    }
-                }
-            }
-            if let Some(stats) = stats_node {
-                for stat in &stats.children {
-                    let mut bits_candidates = Vec::new();
-                    for c in &stat.children {
-                        if c.name.eq_ignore_ascii_case("bits") {
-                            bits_candidates.push(c);
-                        }
-                    }
-                    if !bits_candidates.is_empty() {
-                        for bits in bits_candidates {
-                            for ach in &bits.children {
-                                extract_kv1_achievement(ach, lang, &mut map);
-                            }
-                        }
-                    } else {
-                        extract_kv1_achievement(stat, lang, &mut map);
-                    }
-                }
-            }
-        } else {
-            break;
+                Some(ach.icon)
+            };
+            let icon_gray = if ach.icon_gray.trim().is_empty() {
+                None
+            } else {
+                Some(ach.icon_gray)
+            };
+            map.insert(
+                ach.api_name,
+                (ach.display_name, ach.description, icon, icon_gray),
+            );
         }
     }
     map

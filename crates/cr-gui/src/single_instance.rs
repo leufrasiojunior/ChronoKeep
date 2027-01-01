@@ -11,6 +11,7 @@ pub const DEFAULT_ACTIVATE_EVENT_NAME: &str = "Local\\ChronoKeep_SingleInstance_
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LaunchIntent {
+    StatsHelper(u32),
     SilentInstall,
     Uninstall,
     Minimized,
@@ -26,11 +27,32 @@ pub enum SecondaryInstanceAction {
 /// Classifies the executable's launch intent from CLI arguments and optional executable filename.
 ///
 /// Precedence:
+/// 0. `--stats-helper <app_id>` or `--stats-helper=<app_id>` (with `app_id > 0`) -> `StatsHelper(app_id)`
 /// 1. Silent install flags (`/s`, `-s`, `/silent`, `--silent`, `/quiet`, `-q`, `/install`) -> `SilentInstall`
 /// 2. `--uninstall` flag or executable name containing `"uninstall"` (case-insensitive) -> `Uninstall`
 /// 3. Minimized/tray flags (`--minimized`, `-m`, `--tray`) -> `Minimized`
 /// 4. Default -> `Normal`
 pub fn classify_launch_intent(args: &[String], exe_name: Option<&str>) -> LaunchIntent {
+    for (idx, raw_arg) in args.iter().enumerate() {
+        let trimmed = raw_arg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "--stats-helper" {
+            if let Some(next_arg) = args.get(idx + 1) {
+                if let Ok(app_id) = next_arg.trim().parse::<u32>() {
+                    if app_id > 0 {
+                        return LaunchIntent::StatsHelper(app_id);
+                    }
+                }
+            }
+        } else if let Some(val_part) = lower.strip_prefix("--stats-helper=") {
+            if let Ok(app_id) = val_part.trim().parse::<u32>() {
+                if app_id > 0 {
+                    return LaunchIntent::StatsHelper(app_id);
+                }
+            }
+        }
+    }
+
     let has_silent = args.iter().any(|arg| {
         matches!(
             arg.trim().to_ascii_lowercase().as_str(),
@@ -68,9 +90,10 @@ pub fn classify_launch_intent(args: &[String], exe_name: Option<&str>) -> Launch
 pub fn secondary_action_for(intent: LaunchIntent) -> SecondaryInstanceAction {
     match intent {
         LaunchIntent::Normal => SecondaryInstanceAction::SignalAndExit,
-        LaunchIntent::SilentInstall | LaunchIntent::Uninstall | LaunchIntent::Minimized => {
-            SecondaryInstanceAction::SilentExit
-        }
+        LaunchIntent::StatsHelper(_)
+        | LaunchIntent::SilentInstall
+        | LaunchIntent::Uninstall
+        | LaunchIntent::Minimized => SecondaryInstanceAction::SilentExit,
     }
 }
 
@@ -521,6 +544,68 @@ mod tests {
         assert!(!should_start_minimized(LaunchIntent::Normal));
         assert!(!should_start_minimized(LaunchIntent::Uninstall));
         assert!(!should_start_minimized(LaunchIntent::SilentInstall));
+    }
+
+    // S-11: StatsHelper launch intent precedence and isolation policies
+    #[test]
+    fn test_stats_helper_launch_intent_precedence_and_isolation() {
+        assert_eq!(
+            classify_launch_intent(
+                &s(&["ChronoKeep.exe", "--stats-helper", "232090"]),
+                Some("ChronoKeep.exe")
+            ),
+            LaunchIntent::StatsHelper(232090)
+        );
+        assert_eq!(
+            classify_launch_intent(
+                &s(&["ChronoKeep.exe", "--STATS-HELPER=232090"]),
+                Some("ChronoKeep.exe")
+            ),
+            LaunchIntent::StatsHelper(232090)
+        );
+        // Precedence 0 over SilentInstall / Uninstall / Minimized
+        assert_eq!(
+            classify_launch_intent(
+                &s(&[
+                    "ChronoKeep-Uninstall.exe",
+                    "/s",
+                    "--uninstall",
+                    "--minimized",
+                    "--stats-helper",
+                    "730"
+                ]),
+                Some("ChronoKeep-Uninstall.exe")
+            ),
+            LaunchIntent::StatsHelper(730)
+        );
+        // Invalid app_id (0 or missing) falls through to Normal
+        assert_eq!(
+            classify_launch_intent(
+                &s(&["ChronoKeep.exe", "--stats-helper", "0"]),
+                Some("ChronoKeep.exe")
+            ),
+            LaunchIntent::Normal
+        );
+        assert_eq!(
+            classify_launch_intent(
+                &s(&["ChronoKeep.exe", "--stats-helper"]),
+                Some("ChronoKeep.exe")
+            ),
+            LaunchIntent::Normal
+        );
+        assert_eq!(
+            classify_launch_intent(
+                &s(&["ChronoKeep.exe", "--stats-helper=abc"]),
+                Some("ChronoKeep.exe")
+            ),
+            LaunchIntent::Normal
+        );
+
+        let intent = LaunchIntent::StatsHelper(232090);
+        assert_eq!(secondary_action_for(intent), SecondaryInstanceAction::SilentExit);
+        assert!(!uses_single_instance_lock(intent));
+        assert!(!should_create_tray_and_guardian(intent));
+        assert!(!should_start_minimized(intent));
     }
 
     #[cfg(target_os = "windows")]

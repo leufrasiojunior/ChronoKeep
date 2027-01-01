@@ -62,7 +62,7 @@ fn upload_file_attempt_gui(
     upload_file_multipart(token, &parent_id, leaf_name, data)
 }
 
-fn sync_orphan_file_to_drive_with_retry(
+pub(crate) fn sync_orphan_file_to_drive_with_retry(
     token: &str,
     account_id: u32,
     app_id: u32,
@@ -847,8 +847,10 @@ pub fn sync_game_stats_single(
     account_id: u32,
     token_opt: Option<&str>,
 ) -> bool {
-    if app_id == 0 || app_id == 7 || app_id == 760 || app_id == 241100 || app_id == 241300 {
-        return false;
+    // R02: Never sync Valve system AppIDs or Official Steam games to Vault / Google Drive
+    match crate::achievements::classify_game_origin(steam_dir, vault_dir, account_id, app_id) {
+        Ok(false) => {}
+        _ => return false,
     }
 
     let stats_path = vault_dir
@@ -904,8 +906,10 @@ pub fn sync_game_stats_single(
     };
     let _ = fs::write(&stats_path, &stats_bytes);
 
-    // 2. Restaura no Steam local (garante que Steam reconheça tudo)
-    let _ = cr_common::stats::restore_local_game_stats(steam_dir, account_id, app_id, &final_stats);
+    // 2. Restaura no Steam local apenas quando a Steam estiver fechada (AC-10: nunca sobrescrever UserGameStats_*.bin com Steam aberta)
+    if !crate::service_mgr::is_process_running("steam.exe") {
+        let _ = cr_common::stats::restore_local_game_stats(steam_dir, account_id, app_id, &final_stats);
+    }
 
     // 3. Se temos token, envia para o Google Drive
     if let Some(token) = token_opt {

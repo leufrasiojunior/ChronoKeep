@@ -3973,4 +3973,204 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    // S-14: Daemon stats.json merge preserves authoritative manual achievement locks
+    #[test]
+    fn test_daemon_stats_merge_preserves_manual_achievement_lock() {
+        let (base, _steam_dir, vault, _log_path) = setup_test_env("daemon_stats_manual_lock_s14");
+        let acct = 510014u32;
+        let app = 232090u32;
+
+        // Cloud/Vault has an authoritative manual lock (ACH_1 locked at t=2000)
+        let cloud_stats = cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            playtime_minutes: 90,
+            manual_revision: 2000,
+            achievements: vec![
+                cr_common::stats::AchievementUnlockRecord {
+                    id: "ACH_1".into(),
+                    stat_id: 80,
+                    bit: 0,
+                    unlocked: false,
+                    unlock_time: 0,
+                    manual_override: true,
+                    manual_updated_at: 2000,
+                },
+                cr_common::stats::AchievementUnlockRecord {
+                    id: "ACH_2".into(),
+                    stat_id: 80,
+                    bit: 1,
+                    unlocked: true,
+                    unlock_time: 1800,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Stale local snapshot still has ACH_1 unlocked from earlier gameplay (t=1000)
+        let mut local_stats = cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            playtime_minutes: 60,
+            achievements: vec![cr_common::stats::AchievementUnlockRecord {
+                id: "ACH_1".into(),
+                stat_id: 80,
+                bit: 0,
+                unlocked: true,
+                unlock_time: 1000,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            ..Default::default()
+        };
+
+        // Daemon pull flow merges local + cloud_stats and persists to vault
+        local_stats.merge_with(&cloud_stats);
+        vault.save_stats(acct, app, &local_stats).expect("save merged stats");
+
+        let reloaded = vault.load_stats(acct, app).expect("reload stats from vault");
+        let ach1 = reloaded.achievements.iter().find(|a| a.id == "ACH_1").unwrap();
+        let ach2 = reloaded.achievements.iter().find(|a| a.id == "ACH_2").unwrap();
+        assert!(!ach1.unlocked, "daemon merge must preserve authoritative manual lock");
+        assert!(ach1.manual_override);
+        assert_eq!(ach1.manual_updated_at, 2000);
+        assert!(ach2.unlocked);
+        assert_eq!(reloaded.playtime_minutes, 90);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // E2-S6: Daemon stats.json merge preserves authoritative manual stat reductions and ResetAllStats
+    #[test]
+    fn test_daemon_stats_merge_preserves_manual_stat_reduction_and_reset() {
+        let (base, _steam_dir, vault, _log_path) =
+            setup_test_env("daemon_stats_manual_stat_reduction_e2s6");
+        let acct = 510026u32;
+        let app = 232090u32;
+
+        // Authoritative manual reduction (stat 1: 500 -> 10, stat 2: 99.0 -> 1.5)
+        let manual_reduced = cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            playtime_minutes: 120,
+            manual_revision: 3000,
+            stats: vec![
+                cr_common::stats::StatRecord {
+                    stat_id: 1,
+                    value: 10,
+                    is_float: false,
+                    manual_override: true,
+                    manual_updated_at: 3000,
+                },
+                cr_common::stats::StatRecord {
+                    stat_id: 2,
+                    value: 1.5_f32.to_bits(),
+                    is_float: true,
+                    manual_override: true,
+                    manual_updated_at: 3000,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Older snapshot with higher values from prior gameplay
+        let mut stale_snapshot = cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            playtime_minutes: 100,
+            stats: vec![
+                cr_common::stats::StatRecord {
+                    stat_id: 1,
+                    value: 500,
+                    is_float: false,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+                cr_common::stats::StatRecord {
+                    stat_id: 2,
+                    value: 99.0_f32.to_bits(),
+                    is_float: true,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Daemon pull/push merge must preserve reduced manual values
+        stale_snapshot.merge_with(&manual_reduced);
+        vault
+            .save_stats(acct, app, &stale_snapshot)
+            .expect("save reduced stats");
+
+        let reloaded = vault.load_stats(acct, app).expect("reload reduced stats");
+        let s1 = reloaded.stats.iter().find(|s| s.stat_id == 1).unwrap();
+        let s2 = reloaded.stats.iter().find(|s| s.stat_id == 2).unwrap();
+        assert_eq!(s1.value, 10, "manual integer reduction must survive daemon merge");
+        assert!(s1.manual_override);
+        assert!((f32::from_bits(s2.value) - 1.5).abs() < 1e-5, "manual float reduction must survive daemon merge");
+        assert!(s2.manual_override);
+
+        // Now simulate ResetAllStats (both stats reset to 0 with newer manual_updated_at = 4000)
+        let reset_all = cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            playtime_minutes: 120,
+            manual_revision: 4000,
+            stats: vec![
+                cr_common::stats::StatRecord {
+                    stat_id: 1,
+                    value: 0,
+                    is_float: false,
+                    manual_override: true,
+                    manual_updated_at: 4000,
+                },
+                cr_common::stats::StatRecord {
+                    stat_id: 2,
+                    value: 0.0_f32.to_bits(),
+                    is_float: true,
+                    manual_override: true,
+                    manual_updated_at: 4000,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut merged_after_reset = reloaded;
+        merged_after_reset.merge_with(&reset_all);
+        // Merge again against stale higher snapshot to verify reset does not bounce back
+        merged_after_reset.merge_with(&cr_common::stats::GameStatsData {
+            app_id: app,
+            account_id: acct,
+            stats: vec![
+                cr_common::stats::StatRecord {
+                    stat_id: 1,
+                    value: 500,
+                    ..Default::default()
+                },
+                cr_common::stats::StatRecord {
+                    stat_id: 2,
+                    value: 99.0_f32.to_bits(),
+                    is_float: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        vault
+            .save_stats(acct, app, &merged_after_reset)
+            .expect("save reset stats");
+
+        let reloaded_reset = vault.load_stats(acct, app).expect("reload reset stats");
+        assert_eq!(reloaded_reset.stats.iter().find(|s| s.stat_id == 1).unwrap().value, 0);
+        assert_eq!(
+            f32::from_bits(reloaded_reset.stats.iter().find(|s| s.stat_id == 2).unwrap().value),
+            0.0
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
