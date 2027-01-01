@@ -3751,12 +3751,14 @@ input:checked + .slider:before {
   align-items: center;
   font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6px;
+  line-height: 1.25;
+  padding: 2px 7px;
   border-radius: 999px;
   background: var(--bg-subtle-active);
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   border: 1px solid var(--card-border);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ach-page-games-list {
@@ -3782,6 +3784,8 @@ input:checked + .slider:before {
   text-align: left;
   width: 100%;
   font-family: inherit;
+  flex-shrink: 0;
+  overflow: hidden;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -3820,7 +3824,7 @@ input:checked + .slider:before {
 .ach-page-game-info {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   flex: 1;
 }
@@ -3836,10 +3840,26 @@ input:checked + .slider:before {
 
 .ach-page-game-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  row-gap: 4px;
+  column-gap: 6px;
+  min-width: 0;
   font-size: 11px;
+  line-height: 1.3;
   color: var(--text-tertiary);
+}
+
+.ach-page-game-appid {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ach-page-game-meta .ach-badge-origin {
+  font-size: 10.5px;
+  line-height: 1.25;
+  padding: 2px 7px;
+  flex-shrink: 0;
 }
 
 .ach-page-main {

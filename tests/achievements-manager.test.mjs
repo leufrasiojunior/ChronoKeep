@@ -755,3 +755,50 @@ test("S-34 (AC-01, AC-09, AC-15): app.js and achievements-manager.js parse clean
     assert.ok(appJs.includes(hook), `app.js missing required hook: ${hook}`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// S-35: Sidebar game metadata layout keeps AppID single-line and wraps badges cleanly
+// ---------------------------------------------------------------------------
+test("S-35: Achievements sidebar wraps badges cleanly without splitting AppID or clipping pills", () => {
+  const appJs = fs.readFileSync(path.join(uiDir, "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(uiDir, "styles.css"), "utf8");
+
+  const fnStart = appJs.indexOf("function renderAchievementsPageGamesList()");
+  assert.ok(fnStart !== -1, "renderAchievementsPageGamesList function not found in app.js");
+  const fnSnippet = appJs.slice(fnStart, fnStart + 2500);
+  assert.match(
+    fnSnippet,
+    /<div class="ach-page-game-meta">[\s\S]*?<span class="ach-page-game-appid">AppID \$\{g\.app_id\}<\/span>[\s\S]*?<\/div>/,
+    "renderAchievementsPageGamesList must render .ach-page-game-appid inside .ach-page-game-meta"
+  );
+
+  const extractRule = (selectorPattern) => {
+    const m = css.match(new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`, "s"));
+    assert.ok(m, `Missing CSS rule for ${selectorPattern}`);
+    return m[1];
+  };
+
+  const metaRule = extractRule("\\.ach-page-game-meta");
+  assert.match(metaRule, /flex-wrap:\s*wrap\s*;/, ".ach-page-game-meta must allow wrapping");
+  assert.match(metaRule, /min-width:\s*0\s*;/, ".ach-page-game-meta must set min-width: 0");
+
+  const appidRule = extractRule("\\.ach-page-game-appid");
+  assert.match(appidRule, /white-space:\s*nowrap\s*;/, ".ach-page-game-appid must stay on a single line");
+  assert.match(appidRule, /flex-shrink:\s*0\s*;/, ".ach-page-game-appid must not shrink");
+
+  const notInstalledRule = extractRule("\\.ach-badge-not-installed");
+  assert.match(notInstalledRule, /white-space:\s*nowrap\s*;/, ".ach-badge-not-installed must stay single-line");
+  assert.match(notInstalledRule, /flex-shrink:\s*0\s*;/, ".ach-badge-not-installed must not shrink");
+  assert.match(
+    notInstalledRule,
+    /color:\s*var\(--text-secondary\)\s*;/,
+    ".ach-badge-not-installed must use var(--text-secondary)"
+  );
+
+  const metaOriginRule = extractRule("\\.ach-page-game-meta\\s+\\.ach-badge-origin");
+  assert.match(metaOriginRule, /flex-shrink:\s*0\s*;/, ".ach-page-game-meta .ach-badge-origin must not shrink");
+
+  const rowRule = extractRule("\\.ach-page-game-row");
+  assert.match(rowRule, /flex-shrink:\s*0\s*;/, ".ach-page-game-row must set flex-shrink: 0");
+  assert.match(rowRule, /overflow:\s*hidden\s*;/, ".ach-page-game-row must set overflow: hidden");
+});
