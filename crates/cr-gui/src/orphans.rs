@@ -1187,18 +1187,19 @@ pub(crate) fn sync_game_stats_single_detailed(
         .ok()
         .and_then(|b| serde_json::from_slice::<cr_common::stats::GameStatsData>(&b).ok());
 
-    let mut current_stats = match (local_stats, vault_stats) {
+    let (mut current_stats, local_needs_restore_from_vault) = match (local_stats, vault_stats) {
         (Some(l), Some(v)) => {
             let mut merged = v.clone();
             merged.merge_with(&l);
             if v.has_same_canonical_content(&merged) {
                 merged.updated_at = v.updated_at;
             }
-            Some(merged)
+            let needs_restore = !l.has_same_canonical_content(&merged);
+            (Some(merged), needs_restore)
         }
-        (Some(l), None) => Some(l),
-        (None, Some(v)) => Some(v),
-        (None, None) => None,
+        (Some(l), None) => (Some(l), false),
+        (None, Some(v)) => (Some(v), true),
+        (None, None) => (None, false),
     };
 
     // Fast path AC-05: If canonical content SHA-256 matches last synced digest, make 0 Drive calls!
@@ -1213,7 +1214,13 @@ pub(crate) fn sync_game_stats_single_detailed(
             if let Ok(stats_bytes) = serde_json::to_vec_pretty(curr) {
                 let _ = fs::write(&stats_path, &stats_bytes);
             }
-            let _ = cr_common::stats::restore_local_game_stats(steam_dir, account_id, app_id, curr);
+            if local_needs_restore_from_vault
+                && !crate::service_mgr::is_process_running("steam.exe")
+            {
+                let _ = cr_common::stats::restore_local_game_stats(
+                    steam_dir, account_id, app_id, curr,
+                );
+            }
             return Ok(StatsManualSyncResult::Unchanged);
         }
     }

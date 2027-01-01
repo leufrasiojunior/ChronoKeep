@@ -421,6 +421,7 @@ fn main() {
             cloud_discovery::download_cloud_game_saves,
             get_game_achievements,
             achievements::get_game_achievements_manager,
+            achievements::get_cloud_only_achievements,
             achievements::apply_game_achievements,
             achievements::apply_game_stats,
             achievements::reset_game_stats,

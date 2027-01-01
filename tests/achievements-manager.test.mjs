@@ -101,9 +101,9 @@ function sampleAchievements() {
 }
 
 // ---------------------------------------------------------------------------
-// S-22 (AC-01): filterCatalogGamesForAchievements origin toggle, installed-only, cloud_only & hidden games
+// S-22 (AC-01, N9 AC-01/AC-02): filterCatalogGamesForAchievements origin toggle, installed-only, cloud_only & hidden games
 // ---------------------------------------------------------------------------
-test("S-22 (AC-01): filterCatalogGamesForAchievements filters tools, official, all, installed-only toggle, excludes cloud_only and hidden games", () => {
+test("S-22 (AC-01, N9): filterCatalogGamesForAchievements filters tools, official, cloud, all, showAllGames, and hidden games", () => {
   const catalog = [
     { app_id: 232090, name: "Killing Floor 2", origin: "tools", is_installed: true, cloud_status: "synced" },
     { app_id: 730, name: "Counter-Strike 2", origin: "official", is_installed: true, cloud_status: "local_only" },
@@ -131,7 +131,27 @@ test("S-22 (AC-01): filterCatalogGamesForAchievements filters tools, official, a
     [730]
   );
 
-  // With showAllGames: true -> includes uninstalled local games, STILL excludes cloud_only and hidden
+  const allInstalled = filterCatalogGamesForAchievements(catalog, {
+    originFilter: GAME_ORIGIN_FILTERS.all,
+    hiddenAppIds: new Set([4170200]),
+  });
+  assert.deepEqual(
+    allInstalled.map((g) => g.app_id),
+    [232090, 730]
+  );
+
+  // Dedicated "cloud" filter shows cloud_only even with showAllGames: false (N9 AC-02)
+  const cloudOnlyFiltered = filterCatalogGamesForAchievements(catalog, {
+    originFilter: GAME_ORIGIN_FILTERS.cloud,
+    showAllGames: false,
+    hiddenAppIds: new Set([4170200]),
+  });
+  assert.deepEqual(
+    cloudOnlyFiltered.map((g) => g.app_id),
+    [2420110]
+  );
+
+  // With showAllGames: true -> tools & all include cloud_only (N9 AC-01), official excludes cloud_only (R02), hidden excluded
   const toolsAll = filterCatalogGamesForAchievements(catalog, {
     originFilter: GAME_ORIGIN_FILTERS.tools,
     showAllGames: true,
@@ -139,7 +159,7 @@ test("S-22 (AC-01): filterCatalogGamesForAchievements filters tools, official, a
   });
   assert.deepEqual(
     toolsAll.map((g) => g.app_id),
-    [232090, 1091500]
+    [232090, 1091500, 2420110]
   );
 
   const officialAll = filterCatalogGamesForAchievements(catalog, {
@@ -156,11 +176,9 @@ test("S-22 (AC-01): filterCatalogGamesForAchievements filters tools, official, a
     showAllGames: true,
     hiddenAppIds: new Set([4170200]),
   });
-  assert.equal(allWithUninstalled.length, 4);
-  assert.equal(
-    allWithUninstalled.some((g) => g.app_id === 2420110),
-    false,
-    "Pure cloud_only games must never appear in Achievements sidebar"
+  assert.deepEqual(
+    allWithUninstalled.map((g) => g.app_id),
+    [232090, 730, 1091500, 292030, 2420110]
   );
 
   const byName = filterCatalogGamesForAchievements(catalog, {
@@ -687,7 +705,10 @@ test("S-32 (AC-01, AC-09, AC-15): index.html wires achievements-manager.js befor
   assert.ok(html.includes('id="ach-page-show-all"'), "#ach-page-show-all toggle missing");
   assert.ok(html.includes('data-origin="tools"'), "Origin toggle button tools missing");
   assert.ok(html.includes('data-origin="official"'), "Origin toggle button official missing");
+  assert.ok(html.includes('data-origin="cloud"'), "Origin toggle button cloud missing");
   assert.ok(html.includes('data-origin="all"'), "Origin toggle button all missing");
+  assert.ok(html.includes('id="ach-page-cloud-account-wrap"'), "#ach-page-cloud-account-wrap missing");
+  assert.ok(html.includes('id="ach-page-cloud-account-select"'), "#ach-page-cloud-account-select missing");
   assert.ok(html.includes('id="ach-modal-workspace"'), "#ach-modal-workspace missing");
   assert.ok(html.includes('id="ach-page-workspace"'), "#ach-page-workspace missing");
 
