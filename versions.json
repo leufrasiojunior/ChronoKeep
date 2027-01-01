@@ -1,24 +1,24 @@
 {
-  "release_version": "v1.3.0-beta.1",
-  "published_at": "2027-01-01T16:25:12Z",
+  "release_version": "v1.3.0-beta.2",
+  "published_at": "2027-01-01T16:47:31Z",
   "components": {
     "gui": {
-      "version": "v1.3.0-beta.1",
+      "version": "v1.3.0-beta.2",
       "filename": "ChronoKeep.exe",
-      "sha256": "555b9f4e187bfee57c09cc108780e7d82c729edbaf0198c9fa3e8d93d1ef2dd9",
-      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.1/ChronoKeep.exe"
+      "sha256": "b73293ce49cdc35d935d6179c09eefca13eb9a464a6c5aa761186593772548f0",
+      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.2/ChronoKeep.exe"
     },
     "daemon": {
-      "version": "v1.3.0-beta.1",
+      "version": "v1.3.0-beta.2",
       "filename": "chrono-daemon.exe",
-      "sha256": "493ce0fd00f24a723d6e7ec1ce079961f8759147a4ef39fa85610968e2393043",
-      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.1/chrono-daemon.exe"
+      "sha256": "7607d511545d35a28c0088b568bbd7bb7a22de711f74b7940578c9518e41cd25",
+      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.2/chrono-daemon.exe"
     },
     "bridge_dll": {
-      "version": "v1.3.0-beta.1",
+      "version": "v1.3.0-beta.2",
       "filename": "chronokeep.dll",
-      "sha256": "ecb219279f0ed17f5f28fd634454e979d187b26771aab4d4948f443e0701e604",
-      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.1/chronokeep.dll"
+      "sha256": "6e86a4ee526ede2c5be6dbbb30fac068ec9fe28d05509f0e5ed22366ea5a7fa4",
+      "download_url": "https://github.com/leufrasiojunior/ChronoKeep/releases/download/v1.3.0-beta.2/chronokeep.dll"
     }
   },
   "channel": "beta"
