@@ -20,7 +20,24 @@
     all: "all",
     tools: "tools",
     official: "official",
+    cloud: "cloud",
   });
+
+  const SYSTEM_APP_IDS = Object.freeze(new Set([0, 7, 760, 241100, 241300]));
+
+  function isSystemAppId(appId) {
+    const num = Number(appId);
+    if (!Number.isFinite(num) || num <= 0) return true;
+    return SYSTEM_APP_IDS.has(num);
+  }
+
+  function isCloudOnlyGame(g) {
+    if (!g || typeof g !== "object") return false;
+    if (Boolean(g.is_installed)) return false;
+    const origin = String(g.origin || "").toLowerCase();
+    const cloudStatus = String(g.cloud_status || "").toLowerCase();
+    return origin === "cloud" || cloudStatus === "cloud_only";
+  }
 
   const WORKSPACE_TABS = Object.freeze({
     achievements: "achievements",
@@ -207,8 +224,9 @@
 
   /**
    * Filters a list of catalog games for the dedicated Achievements page sidebar
-   * according to origin toggle (`tools` | `official` | `all`), search query (name or AppID),
-   * installed-only toggle (`showAllGames`, default false), `cloud_only` exclusion,
+   * according to origin toggle (`tools` | `official` | `cloud` | `all`), search query (name or AppID),
+   * installed-only toggle (`showAllGames`, default false), optional Steam account filter
+   * (`cloudAccountFilter` / `activeAccountId`), Valve system AppID exclusion,
    * and optional `hiddenAppIds` (Set or Array).
    */
   function filterCatalogGamesForAchievements(games, options = {}) {
@@ -220,6 +238,26 @@
     const query = String(options.searchQuery || "").trim().toLowerCase();
     const showAllGames = Boolean(options.showAllGames);
 
+    const rawCloudAcctFilter = options.cloudAccountFilter;
+    const cloudAcctFilterStr =
+      rawCloudAcctFilter !== undefined && rawCloudAcctFilter !== null
+        ? String(rawCloudAcctFilter).trim().toLowerCase()
+        : "";
+    const cloudAcctFilterNum =
+      cloudAcctFilterStr && cloudAcctFilterStr !== "all" ? Number(cloudAcctFilterStr) : 0;
+    const activeAcctNum = Number(options.activeAccountId) || 0;
+
+    function matchesCloudAccount(g) {
+      const gameAcct = Number(g.cloud_account_id || g.account_id) || 0;
+      if (Number.isFinite(cloudAcctFilterNum) && cloudAcctFilterNum > 0) {
+        return gameAcct === cloudAcctFilterNum;
+      }
+      if (cloudAcctFilterStr !== "all" && Number.isFinite(activeAcctNum) && activeAcctNum > 0) {
+        return gameAcct === activeAcctNum;
+      }
+      return true;
+    }
+
     let hiddenSet = null;
     if (options.hiddenAppIds instanceof Set) {
       hiddenSet = options.hiddenAppIds;
@@ -229,30 +267,47 @@
 
     return list.filter((g) => {
       if (!g) return false;
+      if (isSystemAppId(g.app_id)) return false;
 
       if (hiddenSet && hiddenSet.has(Number(g.app_id))) {
         return false;
       }
 
       const isInstalled = Boolean(g.is_installed);
-      const isCloudOnly =
-        String(g.cloud_status || "").toLowerCase() === "cloud_only" && !isInstalled;
-      if (isCloudOnly) {
-        return false;
-      }
-
-      if (!showAllGames && !isInstalled) {
-        return false;
-      }
-
+      const isCloudOnly = isCloudOnlyGame(g);
       const isOfficial =
-        String(g.origin || "").toLowerCase() === "official" || Boolean(g.is_official);
+        !isCloudOnly &&
+        (String(g.origin || "").toLowerCase() === "official" || Boolean(g.is_official));
 
-      if (originFilter === GAME_ORIGIN_FILTERS.tools && isOfficial) {
-        return false;
-      }
-      if (originFilter === GAME_ORIGIN_FILTERS.official && !isOfficial) {
-        return false;
+      if (originFilter === GAME_ORIGIN_FILTERS.cloud) {
+        if (!isCloudOnly || !matchesCloudAccount(g)) {
+          return false;
+        }
+      } else if (originFilter === GAME_ORIGIN_FILTERS.official) {
+        if (isCloudOnly || !isOfficial) {
+          return false;
+        }
+        if (!showAllGames && !isInstalled) {
+          return false;
+        }
+      } else if (originFilter === GAME_ORIGIN_FILTERS.tools) {
+        if (isCloudOnly) {
+          if (!showAllGames || !matchesCloudAccount(g)) {
+            return false;
+          }
+        } else {
+          if (isOfficial) return false;
+          if (!showAllGames && !isInstalled) return false;
+        }
+      } else {
+        // GAME_ORIGIN_FILTERS.all
+        if (isCloudOnly) {
+          if (!showAllGames || !matchesCloudAccount(g)) {
+            return false;
+          }
+        } else if (!showAllGames && !isInstalled) {
+          return false;
+        }
       }
 
       if (query) {
@@ -274,6 +329,13 @@
     let game = null;
     let isOfficial = false;
     let origin = "tools";
+    let readOnly = false;
+    let cloudOnly = false;
+    let cloudBackupKind = null;
+    let fromCache = false;
+    let rateLimited = false;
+    let retryAfterMs = null;
+    let statsUpdatedAt = null;
     let steamRunning = false;
     let isGameRunning = false;
     let dataSource = "none";
@@ -361,6 +423,9 @@
     }
 
     function evaluateFillTargetEligibility(achOrName) {
+      if (readOnly) {
+        return { eligible: false, reason: "cloud_only_read_only" };
+      }
       const ach =
         typeof achOrName === "string"
           ? achievements.find((a) => a.name === achOrName)
@@ -523,7 +588,7 @@
           effectiveValue: getEffectiveStatValue(st),
           isModified,
           validationError,
-          isReadOnly: Boolean(isOfficial && st.protected),
+          isReadOnly: Boolean(readOnly || (isOfficial && st.protected)),
           isFocused: focusedStatName === st.api_name,
         });
       }
@@ -580,6 +645,13 @@
         game: game ? { ...game } : null,
         isOfficial,
         origin,
+        readOnly,
+        cloudOnly,
+        cloudBackupKind,
+        fromCache,
+        rateLimited,
+        retryAfterMs,
+        statsUpdatedAt,
         steamRunning,
         isGameRunning,
         dataSource,
@@ -619,15 +691,34 @@
 
     function loadGame(gameMeta, payload = {}) {
       game = gameMeta ? { ...gameMeta } : null;
+      cloudOnly = Boolean((payload && payload.cloud_only) || isCloudOnlyGame(gameMeta));
+      readOnly = Boolean((payload && payload.read_only) || cloudOnly);
+      cloudBackupKind = (payload && payload.cloud_backup_kind) || null;
+      fromCache = Boolean(payload && payload.from_cache);
+      rateLimited = Boolean(payload && payload.rate_limited);
+      retryAfterMs =
+        payload && payload.retry_after_ms != null ? Number(payload.retry_after_ms) : null;
+      statsUpdatedAt =
+        payload && payload.stats_updated_at != null ? Number(payload.stats_updated_at) : null;
+
       const fallbackOfficial =
+        !cloudOnly &&
         gameMeta &&
         (String(gameMeta.origin || "").toLowerCase() === "official" ||
           Boolean(gameMeta.is_official));
-      isOfficial =
-        payload && payload.is_official !== undefined
+      isOfficial = cloudOnly
+        ? false
+        : payload && payload.is_official !== undefined
           ? Boolean(payload.is_official)
           : Boolean(fallbackOfficial);
-      origin = payload && payload.origin ? String(payload.origin) : isOfficial ? "official" : "tools";
+      origin =
+        payload && payload.origin
+          ? String(payload.origin)
+          : cloudOnly
+            ? "cloud"
+            : isOfficial
+              ? "official"
+              : "tools";
       steamRunning = Boolean(payload && payload.steam_running);
       isGameRunning = Boolean(payload && payload.is_game_running);
       dataSource = (payload && payload.data_source) || "none";
@@ -708,6 +799,9 @@
     }
 
     function toggleAchievement(apiName) {
+      if (readOnly) {
+        return { changed: false, blockedReason: "cloud_only_read_only" };
+      }
       const ach = achievements.find((a) => a.name === apiName);
       if (!ach) {
         return { changed: false, blockedReason: "not_found" };
@@ -744,6 +838,14 @@
     }
 
     function applyBatchToVisible(targetUnlocked) {
+      if (readOnly) {
+        return {
+          affectedCount: 0,
+          skippedProtectedCount: 0,
+          totalPending: 0,
+          blockedReason: "cloud_only_read_only",
+        };
+      }
       const visible = computeVisibleItems();
       let affectedCount = 0;
       let skippedProtectedCount = 0;
@@ -811,6 +913,13 @@
     }
 
     function setStatValue(apiName, rawInput) {
+      if (readOnly) {
+        return {
+          ok: false,
+          blockedReason: "cloud_only_read_only",
+          errorCode: "cloud_only_read_only",
+        };
+      }
       const key = String(apiName || "");
       const statDef = stats.find((s) => s.api_name === key);
       if (!statDef) {
@@ -935,6 +1044,13 @@
 
     function evaluateStatsSavePreconditions(options = {}) {
       const summary = getPendingStatsPayload();
+      if (readOnly) {
+        return {
+          action: "block_cloud_only_read_only",
+          reason: "cloud_only_read_only",
+          summary,
+        };
+      }
       if (summary.hasErrors) {
         return { action: "validation_error", summary };
       }
@@ -973,6 +1089,14 @@
       const confirmed = Boolean(options.confirmed || options.officialConfirmed);
       const achievementsToo = Boolean(options.achievementsToo);
 
+      if (readOnly) {
+        return {
+          action: "block_cloud_only_read_only",
+          reason: "cloud_only_read_only",
+          achievementsToo,
+        };
+      }
+
       if (isOfficial && !effectiveSteamRunning) {
         return { action: "block_official_offline", achievementsToo };
       }
@@ -998,6 +1122,13 @@
      */
     function evaluateSavePreconditions(options = {}) {
       const summary = getPendingPayload();
+      if (readOnly) {
+        return {
+          action: "block_cloud_only_read_only",
+          reason: "cloud_only_read_only",
+          summary,
+        };
+      }
       const hasExplicitChanges =
         options.pendingCount !== undefined
           ? Number(options.pendingCount) > 0
@@ -1211,6 +1342,7 @@
     WORKSPACE_TABS,
     STAT_FILTERS,
     STAT_TYPES,
+    isCloudOnlyGame,
     computeProgressBar,
     filterCatalogGamesForAchievements,
     parseStatInputValue,

@@ -3452,6 +3452,36 @@ function updateCloudRateLimitActionControls() {
       btn.textContent = t("games.btn_retry_cloud");
     }
   }
+
+  // Sync cloud-only Achievements workspace refresh/retry buttons with rate-limit state
+  const achPageWs = document.getElementById("ach-page-workspace");
+  if (achPageWs && typeof achPageWs.querySelectorAll === "function") {
+    const achState =
+      typeof pageAchievementsController !== "undefined" &&
+      pageAchievementsController &&
+      typeof pageAchievementsController.getState === "function"
+        ? pageAchievementsController.getState()
+        : null;
+    const achIsCloud = Boolean(
+      (achState && (achState.cloudOnly || achState.origin === "cloud")) ||
+        (typeof achPageSelectedGame !== "undefined" &&
+          achPageSelectedGame &&
+          typeof isCloudOnlyGameHelper === "function" &&
+          isCloudOnlyGameHelper(achPageSelectedGame))
+    );
+    if (achIsCloud) {
+      const achBusy = Boolean(achState && achState.busy);
+      const achDisable = achBusy || disableRetry;
+      achPageWs.querySelectorAll(".ach-act-refresh").forEach((btn) => {
+        btn.disabled = achDisable;
+        if (disableRetry) {
+          safeSetAttr(btn, "aria-disabled", "true");
+        } else {
+          safeRemoveAttr(btn, "aria-disabled");
+        }
+      });
+    }
+  }
 }
 window.updateCloudRateLimitActionControls = updateCloudRateLimitActionControls;
 
@@ -3474,6 +3504,32 @@ function handleCloudRateLimitExpired() {
   updateGamesRefreshIndicator();
   updateCloudRateLimitActionControls();
   renderGamesCatalog();
+
+  // Re-render cloud-only Achievements workspace if it was displaying rate_limited state so buttons re-enable
+  if (
+    typeof pageAchievementsController !== "undefined" &&
+    pageAchievementsController &&
+    typeof pageAchievementsController.getState === "function" &&
+    typeof renderAchievementsWorkspace === "function"
+  ) {
+    const achState = pageAchievementsController.getState();
+    const achWs = document.getElementById("ach-page-workspace");
+    if (
+      achWs &&
+      achState &&
+      achState.game &&
+      (achState.schemaStatus === "rate_limited" || achState.rateLimited)
+    ) {
+      const targetGame = achPageSelectedGame || achState.game;
+      const ctx = {
+        mode: "page",
+        isCloudOnly: true,
+        onReload: (force) =>
+          loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, achWs, ctx, force),
+      };
+      renderAchievementsWorkspace(achWs, pageAchievementsController, { ...ctx, loading: false });
+    }
+  }
 
   // Never trigger auto-resume if another signal re-armed pause
   if (isCloudRateLimitActive()) {
@@ -3997,6 +4053,15 @@ function setCloudAccountFilter(value, { userInitiated = true } = {}) {
   renderCloudAccountFilterSelect();
   renderGamesCatalog();
   enqueuePendingCloudInspectForActiveAccount();
+  const achPageEl = document.getElementById("page-achievements");
+  if (achPageEl && achPageEl.classList.contains("active")) {
+    if (typeof renderAchPageCloudAccountFilterSelect === "function") {
+      renderAchPageCloudAccountFilterSelect();
+    }
+    if (typeof renderAchievementsPageGamesList === "function") {
+      renderAchievementsPageGamesList();
+    }
+  }
   return selectedCloudAccountFilter;
 }
 window.setCloudAccountFilter = setCloudAccountFilter;
@@ -7332,9 +7397,24 @@ function openGameDetailModal(gameOrKey) {
 
   const btnAch = document.getElementById("btn-detail-open-achievements");
   if (btnAch) {
+    const initialTarget = selectedGame || game;
+    const initialIsCloudOnly = isCloudOnlyGameHelper(initialTarget);
+    const achBtnLabel = initialIsCloudOnly
+      ? t("achievements.btn_view_cloud_achievements")
+      : t("games.btn_view_achievements");
+    const achBtnSpan = btnAch.querySelector ? btnAch.querySelector("span") : null;
+    if (achBtnSpan) {
+      achBtnSpan.textContent = achBtnLabel;
+    }
+    btnAch.title = achBtnLabel;
     btnAch.onclick = () => {
+      const target = selectedGame || game;
       modal.style.display = "none";
-      openAchievementsModal(selectedGame || game);
+      if (isCloudOnlyGameHelper(target)) {
+        openCloudOnlyGameInAchievementsPage(target);
+      } else {
+        openAchievementsModal(target);
+      }
     };
   }
 
@@ -7646,7 +7726,24 @@ let achPageShowAllGames = false;
 let achPageSelectedGame = null;
 let achModalLoading = false;
 let achPageLoading = false;
+let achPageLoadSeq = 0;
+let achModalLoadSeq = 0;
+let achPagePendingLangReload = false;
 let activeOfficialConfirmHandlers = null;
+
+function isCloudOnlyGameHelper(game) {
+  if (!game || typeof game !== "object") return false;
+  if (
+    window.ChronoAchievementsManager &&
+    typeof window.ChronoAchievementsManager.isCloudOnlyGame === "function"
+  ) {
+    return window.ChronoAchievementsManager.isCloudOnlyGame(game);
+  }
+  if (Boolean(game.is_installed)) return false;
+  const origin = String(game.origin || "").toLowerCase();
+  const cloudStatus = String(game.cloud_status || "").toLowerCase();
+  return origin === "cloud" || cloudStatus === "cloud_only";
+}
 let activeUnsavedConfirmHandlers = null;
 let activeResetStatsConfirmHandlers = null;
 let activeResetStatsModalState = null;
@@ -7947,10 +8044,13 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
   const isLoading = Boolean(context.loading);
 
   if (isLoading) {
+    const loadingText = context.isCloudOnly
+      ? t("achievements.cloud_loading")
+      : t("achievements.loading_manager");
     hostEl.innerHTML = `
       <div class="state-placeholder">
         <div class="spinner"></div>
-        <p>${escapeHtml(t("achievements.loading_manager"))}</p>
+        <p>${escapeHtml(loadingText)}</p>
       </div>
     `;
     return;
@@ -7983,15 +8083,29 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
     return;
   }
 
-  const originBadgeClass = state.isOfficial ? "official" : "tools";
-  const originBadgeLabel = state.isOfficial
+  const isCloudOnly = Boolean(state.cloudOnly || state.origin === "cloud" || context.isCloudOnly);
+  const isReadOnly = Boolean(state.readOnly || isCloudOnly);
+  const rateLimitPaused =
+    typeof isCloudRateLimitActive === "function" ? isCloudRateLimitActive() : false;
+
+  const originBadgeClass = isCloudOnly ? "cloud" : state.isOfficial ? "official" : "tools";
+  const originBadgeLabel = isCloudOnly
+    ? t("achievements.badge_cloud")
+    : state.isOfficial
     ? t("achievements.badge_official")
     : t("achievements.badge_tools");
-  const modeBadgeClass = state.steamRunning ? "live" : "offline";
-  const modeBadgeLabel = state.steamRunning
+  const modeBadgeClass = isReadOnly
+    ? "readonly-cloud"
+    : state.steamRunning
+    ? "live"
+    : "offline";
+  const modeBadgeLabel = isReadOnly
+    ? t("achievements.badge_cloud_readonly")
+    : state.steamRunning
     ? t("achievements.mode_badge_live")
     : t("achievements.mode_badge_offline");
-  const canResetStats = !state.busy && state.schemaStatus === "ok";
+  const canResetStats = !isReadOnly && !state.busy && state.schemaStatus === "ok";
+  const refreshDisabled = state.busy || (isCloudOnly && rateLimitPaused);
 
   let headerHtml = `
     <div class="ach-workspace-header">
@@ -8001,13 +8115,58 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         <span class="ach-mode-badge ${modeBadgeClass}">${escapeHtml(modeBadgeLabel)}</span>
       </div>
       <div class="ach-toolbar-actions">
-        <button type="button" class="btn btn-secondary btn-sm btn-reset-stats-trigger ach-act-reset-stats" ${canResetStats ? "" : "disabled"}>${escapeHtml(t("achievements.btn_reset_all_stats"))}</button>
-        <button type="button" class="btn btn-secondary btn-sm ach-act-refresh" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_refresh"))}</button>
+        ${
+          isReadOnly
+            ? ""
+            : `<button type="button" class="btn btn-secondary btn-sm btn-reset-stats-trigger ach-act-reset-stats" ${canResetStats ? "" : "disabled"}>${escapeHtml(t("achievements.btn_reset_all_stats"))}</button>`
+        }
+        <button type="button" class="btn btn-secondary btn-sm ach-act-refresh" ${refreshDisabled ? "disabled" : ""}>${escapeHtml(t("achievements.btn_refresh"))}</button>
       </div>
     </div>
   `;
 
+  const bindRefreshButtons = () => {
+    hostEl.querySelectorAll(".ach-act-refresh").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isCloudOnly && typeof isCloudRateLimitActive === "function" && isCloudRateLimitActive()) {
+          if (typeof updateCloudRateLimitActionControls === "function") {
+            updateCloudRateLimitActionControls();
+          }
+          return;
+        }
+        if (typeof context.onReload === "function") context.onReload(true);
+      });
+    });
+  };
+
   // Special schema states
+  if (state.schemaStatus === "cloud_saves_only") {
+    hostEl.innerHTML = `
+      ${headerHtml}
+      <div class="ach-cloud-saves-only-state">
+        <div class="ach-cloud-state-icon" aria-hidden="true">☁️</div>
+        <h4>${escapeHtml(t("achievements.cloud_saves_only_title"))}</h4>
+        <p>${escapeHtml(t("achievements.cloud_saves_only_desc"))}</p>
+      </div>
+    `;
+    bindRefreshButtons();
+    return;
+  }
+
+  if (state.schemaStatus === "rate_limited") {
+    hostEl.innerHTML = `
+      ${headerHtml}
+      <div class="ach-cloud-rate-limit-state">
+        <div class="ach-cloud-state-icon" aria-hidden="true">⏳</div>
+        <h4>${escapeHtml(t("achievements.cloud_rate_limit_title"))}</h4>
+        <p class="select-text">${escapeHtml(state.error || t("achievements.cloud_rate_limit_desc"))}</p>
+        <button type="button" class="btn btn-secondary btn-sm ach-act-refresh" ${rateLimitPaused ? "disabled" : ""}>${escapeHtml(t("achievements.cloud_retry_btn"))}</button>
+      </div>
+    `;
+    bindRefreshButtons();
+    return;
+  }
+
   if (state.schemaStatus === "missing_steam_closed") {
     hostEl.innerHTML = `
       ${headerHtml}
@@ -8019,26 +8178,30 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         </div>
       </div>
     `;
-    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
-      if (typeof context.onReload === "function") context.onReload(true);
-    });
+    bindRefreshButtons();
     return;
   }
 
   if (state.schemaStatus === "error") {
+    const errTitle = isCloudOnly
+      ? t("achievements.cloud_error_title")
+      : t("achievements.error_title");
     hostEl.innerHTML = `
       ${headerHtml}
       <div class="ach-workspace-callout error">
         <div class="callout-icon">⚠️</div>
         <div class="callout-text">
-          <strong>${escapeHtml(t("achievements.error_title"))}</strong>
+          <strong>${escapeHtml(errTitle)}</strong>
           <p class="select-text">${escapeHtml(state.error || t("common.unknown_error"))}</p>
+          ${
+            isCloudOnly
+              ? `<div style="margin-top: 8px;"><button type="button" class="btn btn-secondary btn-sm ach-act-refresh" ${refreshDisabled ? "disabled" : ""}>${escapeHtml(t("achievements.cloud_retry_btn"))}</button></div>`
+              : ""
+          }
         </div>
       </div>
     `;
-    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
-      if (typeof context.onReload === "function") context.onReload(true);
-    });
+    bindRefreshButtons();
     return;
   }
 
@@ -8052,14 +8215,34 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         <p>${escapeHtml(t("achievements.no_achievements_desc"))}</p>
       </div>
     `;
-    hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
-      if (typeof context.onReload === "function") context.onReload(true);
-    });
+    bindRefreshButtons();
     return;
   }
 
   let bannersHtml = '<div class="ach-workspace-banners">';
-  if (state.isGameRunning) {
+  if (isReadOnly) {
+    bannersHtml += `
+      <div class="ach-workspace-callout info ach-cloud-readonly-banner">
+        <span>☁️</span>
+        <div>
+          <strong>${escapeHtml(t("achievements.cloud_readonly_banner_title"))}</strong>
+          <p>${escapeHtml(t("achievements.cloud_readonly_banner_desc"))}</p>
+        </div>
+      </div>
+    `;
+    if (state.schemaStatus === "cloud_partial" || state.cloudBackupKind === "partial") {
+      bannersHtml += `
+        <div class="ach-cloud-partial-banner">
+          <span>ℹ️</span>
+          <div>
+            <strong>${escapeHtml(t("achievements.cloud_partial_banner_title"))}</strong>
+            <p>${escapeHtml(t("achievements.cloud_partial_banner_desc"))}</p>
+          </div>
+        </div>
+      `;
+    }
+  }
+  if (!isReadOnly && state.isGameRunning) {
     bannersHtml += `
       <div class="ach-workspace-callout warning">
         <span>🎮</span>
@@ -8067,7 +8250,7 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
       </div>
     `;
   }
-  if (state.isOfficial) {
+  if (!isReadOnly && state.isOfficial) {
     bannersHtml += `
       <div class="ach-workspace-callout info">
         <span>🛡️</span>
@@ -8143,7 +8326,9 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         ? t("stats.applying_changes")
         : t("stats.btn_apply_changes");
 
-      const statsPendingBarHtml = `
+      const statsPendingBarHtml = isReadOnly
+        ? ""
+        : `
         <div class="ach-pending-bar stats-pending-bar ${hasStatsChangesOrErrors ? "has-changes" : ""}">
           <span class="ach-pending-summary-text stats-pending-summary-text">${escapeHtml(statsPendingText)}</span>
           <div class="ach-pending-bar-actions">
@@ -8159,12 +8344,18 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         </div>
       `;
 
-      const statFilterDefs = [
-        { id: "all", label: t("stats.tab_all"), count: statCounts.all },
-        { id: "modified", label: t("stats.tab_modified"), count: statCounts.modified },
-        { id: "protected", label: t("stats.tab_protected"), count: statCounts.protected },
-        { id: "increment_only", label: t("stats.tab_increment_only"), count: statCounts.increment_only },
-      ];
+      const statFilterDefs = isReadOnly
+        ? [
+            { id: "all", label: t("stats.tab_all"), count: statCounts.all },
+            { id: "protected", label: t("stats.tab_protected"), count: statCounts.protected },
+            { id: "increment_only", label: t("stats.tab_increment_only"), count: statCounts.increment_only },
+          ]
+        : [
+            { id: "all", label: t("stats.tab_all"), count: statCounts.all },
+            { id: "modified", label: t("stats.tab_modified"), count: statCounts.modified },
+            { id: "protected", label: t("stats.tab_protected"), count: statCounts.protected },
+            { id: "increment_only", label: t("stats.tab_increment_only"), count: statCounts.increment_only },
+          ];
 
       const statTabsHtml = `
         <div class="ach-filter-tabs stats-filter-tabs">
@@ -8268,6 +8459,10 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
                 </div>
               </div>
               <div class="stat-item-editor">
+                ${
+                  isReadOnly
+                    ? `<div class="stat-readonly-value-box select-text">${escapeHtml(currentFmt)}</div>`
+                    : `
                 <span class="stat-current-label">${escapeHtml(t("stats.current_value_label", { value: currentFmt }))}</span>
                 <input
                   type="text"
@@ -8279,6 +8474,8 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
                   ${st.isReadOnly ? "readonly disabled" : state.busy ? "disabled" : ""}
                 />
                 <div class="stat-inline-feedback">${inlineFeedbackHtml}</div>
+                `
+                }
               </div>
             </div>
           `;
@@ -8341,7 +8538,9 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
       </div>
     `;
 
-    const pendingBarHtml = `
+    const pendingBarHtml = isReadOnly
+      ? ""
+      : `
       <div class="ach-pending-bar ${hasPending ? "has-changes" : ""}">
         <span class="ach-pending-summary-text">${escapeHtml(pendingSummaryText)}</span>
         <div class="ach-pending-bar-actions">
@@ -8356,8 +8555,14 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
         <input type="text" class="text-input ach-toolbar-search ach-workspace-search-input" value="${escapeHtml(state.searchQuery)}" placeholder="${escapeHtml(t("achievements.search_placeholder"))}" />
         <div class="ach-toolbar-actions">
           <button type="button" class="btn btn-secondary btn-sm ach-act-reveal-global">${escapeHtml(revealGlobalLabel)}</button>
+          ${
+            isReadOnly
+              ? ""
+              : `
           <button type="button" class="btn btn-secondary btn-sm ach-act-select-visible" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_select_all_visible"))}</button>
           <button type="button" class="btn btn-secondary btn-sm ach-act-deselect-visible" ${state.busy ? "disabled" : ""}>${escapeHtml(t("achievements.btn_deselect_all_visible"))}</button>
+          `
+          }
         </div>
       </div>
     `;
@@ -8399,6 +8604,7 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
           : "";
         const rowClasses = [
           "ach-item-editable",
+          isReadOnly ? "ach-item-readonly" : "",
           item.effectiveUnlocked ? "unlocked" : "locked",
           pendingClass,
           isOfficialProtected ? "is-official-protected" : "",
@@ -8457,15 +8663,23 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
 
         let progressActionsHtml = "";
         if (item.progressBar && item.progress && item.progress.stat_name) {
-          const ft = item.fillTarget || { eligible: false, reason: "not_found" };
-          const fillDisabled = state.busy || !ft.eligible;
-          const disabledTitle = fillDisabled ? formatFillTargetDisabledReason(ft) : "";
-          progressActionsHtml = `
-            <div class="ach-progress-actions">
-              <button type="button" class="ach-progress-action-btn ach-act-fill-target" data-fill-target-ach="${escapeHtml(item.name)}" ${fillDisabled ? "disabled" : ""} ${disabledTitle ? `title="${escapeHtml(disabledTitle)}"` : ""}>${escapeHtml(t("stats.btn_fill_target"))}</button>
-              <button type="button" class="ach-progress-action-btn ach-act-focus-stat" data-focus-stat="${escapeHtml(item.progress.stat_name)}">${escapeHtml(t("stats.btn_view_stat"))}</button>
-            </div>
-          `;
+          if (isReadOnly) {
+            progressActionsHtml = `
+              <div class="ach-progress-actions">
+                <button type="button" class="ach-progress-action-btn ach-act-focus-stat" data-focus-stat="${escapeHtml(item.progress.stat_name)}">${escapeHtml(t("stats.btn_view_stat"))}</button>
+              </div>
+            `;
+          } else {
+            const ft = item.fillTarget || { eligible: false, reason: "not_found" };
+            const fillDisabled = state.busy || !ft.eligible;
+            const disabledTitle = fillDisabled ? formatFillTargetDisabledReason(ft) : "";
+            progressActionsHtml = `
+              <div class="ach-progress-actions">
+                <button type="button" class="ach-progress-action-btn ach-act-fill-target" data-fill-target-ach="${escapeHtml(item.name)}" ${fillDisabled ? "disabled" : ""} ${disabledTitle ? `title="${escapeHtml(disabledTitle)}"` : ""}>${escapeHtml(t("stats.btn_fill_target"))}</button>
+                <button type="button" class="ach-progress-action-btn ach-act-focus-stat" data-focus-stat="${escapeHtml(item.progress.stat_name)}">${escapeHtml(t("stats.btn_view_stat"))}</button>
+              </div>
+            `;
+          }
         }
 
         const progressHtml = item.progressBar
@@ -8488,11 +8702,15 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
           `
           : "";
 
+        const leadControlHtml = isReadOnly
+          ? `<span class="ach-readonly-status-pill ${item.unlocked ? "unlocked" : "locked"}">${escapeHtml(item.unlocked ? t("achievements.status_unlocked") : t("achievements.status_locked"))}</span>`
+          : `<div class="ach-item-checkbox-wrap">
+              <input type="checkbox" class="ach-item-checkbox" data-toggle-api="${escapeHtml(item.name)}" ${item.effectiveUnlocked ? "checked" : ""} ${checkboxDisabled ? "disabled" : ""} aria-label="${escapeHtml(item.spoilerMasked ? t("achievements.spoiler_hidden_title") : item.display_name || item.name)}" />
+            </div>`;
+
         listHtml += `
           <div class="${rowClasses}" data-ach-api="${escapeHtml(item.name)}">
-            <div class="ach-item-checkbox-wrap">
-              <input type="checkbox" class="ach-item-checkbox" data-toggle-api="${escapeHtml(item.name)}" ${item.effectiveUnlocked ? "checked" : ""} ${checkboxDisabled ? "disabled" : ""} aria-label="${escapeHtml(item.spoilerMasked ? t("achievements.spoiler_hidden_title") : item.display_name || item.name)}" />
-            </div>
+            ${leadControlHtml}
             <div class="ach-icon-box">${iconHtml}</div>
             <div class="ach-item-body">
               <div class="ach-item-top-line">
@@ -8540,9 +8758,7 @@ function renderAchievementsWorkspace(hostEl, controller, context = {}) {
   });
 
   // Header events
-  hostEl.querySelector(".ach-act-refresh")?.addEventListener("click", () => {
-    if (typeof context.onReload === "function") context.onReload(true);
-  });
+  bindRefreshButtons();
 
   hostEl.querySelector(".ach-act-reset-stats")?.addEventListener("click", () => {
     executeResetAllStats(controller, hostEl, context);
@@ -9236,95 +9452,312 @@ async function executeApplyAchievements(controller, hostEl, context = {}) {
   await doCommit(false);
 }
 
+function renderAchPageCloudAccountFilterSelect() {
+  const wrap = document.getElementById("ach-page-cloud-account-wrap");
+  const select = document.getElementById("ach-page-cloud-account-select");
+  if (!wrap || !select) return;
+
+  const accounts = Array.isArray(cloudDiscoveryState && cloudDiscoveryState.accountsFound)
+    ? cloudDiscoveryState.accountsFound.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+
+  const shouldShow =
+    accounts.length > 1 && (achPageOriginFilter === "cloud" || achPageShowAllGames === true);
+
+  if (shouldShow) {
+    const effLocal =
+      activeLocalSteamAccount || Number(cloudDiscoveryState.activeLocalAccount) || 0;
+    const optionsHtml = [
+      `<option value="all">${escapeHtml(t("games.cloud_account_all"))}</option>`,
+      ...accounts.map((acct) => {
+        const label =
+          effLocal > 0 && acct === effLocal
+            ? t("games.cloud_account_current", { account: acct })
+            : t("games.account_badge", { account: acct });
+        return `<option value="${acct}">${escapeHtml(label)}</option>`;
+      }),
+    ].join("");
+    select.innerHTML = optionsHtml;
+    select.value = selectedCloudAccountFilter;
+    wrap.style.display = "flex";
+  } else {
+    wrap.style.display = "none";
+  }
+}
+
+function openCloudOnlyGameInAchievementsPage(game) {
+  if (!game) return;
+
+  const gameAcct = Number(game.cloud_account_id || game.account_id) || 0;
+  const accounts = Array.isArray(cloudDiscoveryState && cloudDiscoveryState.accountsFound)
+    ? cloudDiscoveryState.accountsFound.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  if (
+    gameAcct > 0 &&
+    accounts.length > 1 &&
+    selectedCloudAccountFilter !== "all" &&
+    String(selectedCloudAccountFilter) !== String(gameAcct)
+  ) {
+    selectedCloudAccountFilter = String(gameAcct);
+  }
+
+  // Activate dedicated "Na Nuvem" filter without modifying achPageShowAllGames (AC-02 / AC-03)
+  achPageOriginFilter = "cloud";
+  const originBtns = document.querySelectorAll("#ach-page-origin-toggle .ach-origin-toggle-btn");
+  originBtns.forEach((b) => {
+    const isCloudBtn = b.getAttribute("data-origin") === "cloud";
+    b.classList.toggle("active", isCloudBtn);
+  });
+
+  // Clear sidebar search if current text would filter out the target game
+  const trimmedSearch = String(achPageGameSearch || "").trim().toLowerCase();
+  if (trimmedSearch) {
+    const gName = String(game.name || "").toLowerCase();
+    const gId = String(game.app_id || "").toLowerCase();
+    if (!gName.includes(trimmedSearch) && !gId.includes(trimmedSearch)) {
+      achPageGameSearch = "";
+      const searchInput = document.getElementById("ach-page-game-search");
+      if (searchInput) searchInput.value = "";
+    }
+  }
+
+  if (typeof navigateToPage === "function") {
+    navigateToPage("achievements");
+  }
+
+  achPageSelectedGame = game;
+  renderAchPageCloudAccountFilterSelect();
+  renderAchievementsPageGamesList();
+
+  const emptyEl = document.getElementById("ach-page-empty-selection");
+  const wsEl = document.getElementById("ach-page-workspace");
+  if (emptyEl) emptyEl.style.display = "none";
+  if (wsEl) wsEl.style.display = "flex";
+
+  const ctx = {
+    mode: "page",
+    isCloudOnly: true,
+    onReload: (force) =>
+      loadAchievementsIntoWorkspace(game, pageAchievementsController, wsEl, ctx, force),
+  };
+  loadAchievementsIntoWorkspace(game, pageAchievementsController, wsEl, ctx, false);
+}
+window.openCloudOnlyGameInAchievementsPage = openCloudOnlyGameInAchievementsPage;
+
 async function loadAchievementsIntoWorkspace(game, controller, hostEl, context = {}, forceLiveFetch = false) {
   if (!game || !hostEl || !controller) return;
 
+  const reqSeq = context.mode === "modal" ? ++achModalLoadSeq : ++achPageLoadSeq;
+  if (context.mode === "page") {
+    achPagePendingLangReload = false;
+  }
+  const isCloudOnly = isCloudOnlyGameHelper(game);
+  const effectiveContext = { ...context, isCloudOnly };
+
   if (context.mode === "modal") achModalLoading = true;
   else achPageLoading = true;
-  renderAchievementsWorkspace(hostEl, controller, { ...context, loading: true });
+  renderAchievementsWorkspace(hostEl, controller, { ...effectiveContext, loading: true });
 
   try {
     const { steamDir, vaultDir } = getEffectiveSteamAndVaultDirs();
     const currentLang = typeof getLocale === "function" ? getLocale() : "pt-BR";
-    const res = await invokeBackend("get_game_achievements_manager", {
-      appId: game.app_id,
-      steamDir: steamDir || null,
-      vaultDir: vaultDir || null,
-      lang: currentLang,
-      forceLiveFetch: Boolean(forceLiveFetch),
-    });
+    let res;
+    if (isCloudOnly) {
+      const acctId = Number(game.cloud_account_id || game.account_id) || 0;
+      res = await invokeBackend("get_cloud_only_achievements", {
+        appId: game.app_id,
+        accountId: acctId > 0 ? acctId : null,
+        steamDir: steamDir || null,
+        vaultDir: vaultDir || null,
+        lang: currentLang,
+        forceRefresh: Boolean(forceLiveFetch),
+      });
+    } else {
+      res = await invokeBackend("get_game_achievements_manager", {
+        appId: game.app_id,
+        steamDir: steamDir || null,
+        vaultDir: vaultDir || null,
+        lang: currentLang,
+        forceLiveFetch: Boolean(forceLiveFetch),
+      });
+    }
+
+    const activeSeq = context.mode === "modal" ? achModalLoadSeq : achPageLoadSeq;
+    if (reqSeq !== activeSeq) return;
 
     if (context.mode === "modal") achModalLoading = false;
     else achPageLoading = false;
 
-    controller.loadGame(game, res || { schema_status: "error", error: t("common.unknown_error") });
+    if (isCloudOnly && res && res.rate_limited && res.retry_after_ms) {
+      if (typeof scheduleCloudRateLimitCooldown === "function") {
+        scheduleCloudRateLimitCooldown(res.retry_after_ms, null, {
+          reason: "rateLimitExceeded",
+        });
+      } else if (
+        typeof cloudRateLimitCtrl !== "undefined" &&
+        cloudRateLimitCtrl &&
+        typeof cloudRateLimitCtrl.applyLocalRateLimit === "function"
+      ) {
+        cloudRateLimitCtrl.applyLocalRateLimit(res.retry_after_ms, {
+          reason: "rateLimitExceeded",
+        });
+      }
+      if (typeof updateCloudRateLimitActionControls === "function") {
+        updateCloudRateLimitActionControls();
+      }
+    }
+
+    controller.loadGame(
+      game,
+      res || {
+        schema_status: "error",
+        error: t("common.unknown_error"),
+        read_only: isCloudOnly,
+        cloud_only: isCloudOnly,
+      }
+    );
 
     if (context.mode === "modal") {
       const originBadge = document.getElementById("modal-ach-origin-badge");
-      const isOfficial = controller.getState().isOfficial;
+      const st = controller.getState();
+      const isOfficial = st.isOfficial;
+      const stCloud = Boolean(st.cloudOnly);
       if (originBadge) {
         originBadge.style.display = "inline-flex";
-        originBadge.className = `ach-badge-origin ${isOfficial ? "official" : "tools"}`;
-        originBadge.textContent = isOfficial
+        originBadge.className = `ach-badge-origin ${stCloud ? "cloud" : isOfficial ? "official" : "tools"}`;
+        originBadge.textContent = stCloud
+          ? t("achievements.badge_cloud")
+          : isOfficial
           ? t("achievements.badge_official")
           : t("achievements.badge_tools");
       }
       const syncWrap = document.getElementById("sync-ach-dropdown-wrapper");
       if (syncWrap) {
-        syncWrap.style.display = isOfficial ? "none" : "inline-flex";
+        syncWrap.style.display = isOfficial || stCloud ? "none" : "inline-flex";
       }
     }
 
-    renderAchievementsWorkspace(hostEl, controller, { ...context, loading: false });
+    renderAchievementsWorkspace(hostEl, controller, { ...effectiveContext, loading: false });
   } catch (err) {
+    const activeSeq = context.mode === "modal" ? achModalLoadSeq : achPageLoadSeq;
+    if (reqSeq !== activeSeq) return;
+
     if (context.mode === "modal") achModalLoading = false;
     else achPageLoading = false;
     controller.loadGame(game, {
       schema_status: "error",
       error: String(err),
+      read_only: isCloudOnly,
+      cloud_only: isCloudOnly,
     });
-    renderAchievementsWorkspace(hostEl, controller, { ...context, loading: false });
+    renderAchievementsWorkspace(hostEl, controller, { ...effectiveContext, loading: false });
   }
 }
 
+function isSameAchievementsGameSelection(a, b) {
+  if (!a || !b) return false;
+  if (a.catalog_key && b.catalog_key) {
+    return String(a.catalog_key) === String(b.catalog_key);
+  }
+  const sameApp = Number(a.app_id) === Number(b.app_id);
+  const aAcct = Number(a.cloud_account_id || a.account_id) || 0;
+  const bAcct = Number(b.cloud_account_id || b.account_id) || 0;
+  return sameApp && aAcct === bAcct;
+}
+
+function reconcileAchievementsSelectedGame(allGames) {
+  if (!achPageSelectedGame || !Array.isArray(allGames) || allGames.length === 0) return;
+  const prevWasCloud = isCloudOnlyGameHelper(achPageSelectedGame);
+  const updatedEntry =
+    allGames.find((g) => isSameAchievementsGameSelection(g, achPageSelectedGame)) ||
+    allGames.find((g) => Number(g.app_id) === Number(achPageSelectedGame.app_id));
+  if (updatedEntry && updatedEntry !== achPageSelectedGame) {
+    achPageSelectedGame = updatedEntry;
+    const nowIsCloud = isCloudOnlyGameHelper(updatedEntry);
+    if (prevWasCloud && !nowIsCloud) {
+      const wsEl = document.getElementById("ach-page-workspace");
+      if (wsEl && pageAchievementsController) {
+        const ctx = {
+          mode: "page",
+          isCloudOnly: false,
+          onReload: (force) =>
+            loadAchievementsIntoWorkspace(updatedEntry, pageAchievementsController, wsEl, ctx, force),
+        };
+        loadAchievementsIntoWorkspace(updatedEntry, pageAchievementsController, wsEl, ctx, false);
+      }
+    }
+  }
+}
+
+function getFilteredAchievementsPageGames(allGames) {
+  const hiddenAppIds =
+    typeof getHiddenAppIdsSet === "function" ? getHiddenAppIdsSet() : null;
+  const activeAcct =
+    activeLocalSteamAccount ||
+    Number((cloudDiscoveryState && cloudDiscoveryState.activeLocalAccount) || 0) ||
+    0;
+  if (
+    window.ChronoAchievementsManager &&
+    typeof window.ChronoAchievementsManager.filterCatalogGamesForAchievements === "function"
+  ) {
+    return window.ChronoAchievementsManager.filterCatalogGamesForAchievements(allGames, {
+      originFilter: achPageOriginFilter,
+      searchQuery: achPageGameSearch,
+      showAllGames: achPageShowAllGames,
+      hiddenAppIds,
+      cloudAccountFilter: selectedCloudAccountFilter,
+      activeAccountId: activeAcct,
+    });
+  }
+  return allGames;
+}
+
+function getAchievementsPageEmptyListMessage() {
+  if (achPageOriginFilter === "cloud") {
+    return appConfig && appConfig.gdrive_connected
+      ? t("achievements.cloud_empty_no_games")
+      : t("achievements.cloud_empty_not_connected");
+  }
+  return t("achievements.no_games_matching");
+}
+
 function renderAchievementsPageGamesList() {
+  renderAchPageCloudAccountFilterSelect();
+
   const listEl = document.getElementById("ach-page-games-list");
   if (!listEl) return;
 
   const allGames = gameCatalogStore ? gameCatalogStore.getAllGames() : [];
-  const hiddenAppIds =
-    typeof getHiddenAppIdsSet === "function" ? getHiddenAppIdsSet() : null;
-  const filtered =
-    window.ChronoAchievementsManager &&
-    typeof window.ChronoAchievementsManager.filterCatalogGamesForAchievements === "function"
-      ? window.ChronoAchievementsManager.filterCatalogGamesForAchievements(allGames, {
-          originFilter: achPageOriginFilter,
-          searchQuery: achPageGameSearch,
-          showAllGames: achPageShowAllGames,
-          hiddenAppIds,
-        })
-      : allGames;
+  reconcileAchievementsSelectedGame(allGames);
 
+  const filtered = getFilteredAchievementsPageGames(allGames);
   if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="state-placeholder"><p>${escapeHtml(t("achievements.no_games_matching"))}</p></div>`;
+    listEl.innerHTML = `<div class="state-placeholder"><p>${escapeHtml(getAchievementsPageEmptyListMessage())}</p></div>`;
     return;
   }
 
   listEl.innerHTML = filtered
     .map((g) => {
-      const isOff = String(g.origin || "").toLowerCase() === "official";
-      const isSelected = achPageSelectedGame && Number(achPageSelectedGame.app_id) === Number(g.app_id);
-      const badgeCls = isOff ? "official" : "tools";
-      const badgeText = isOff ? t("achievements.badge_official") : t("achievements.badge_tools");
-      const notInstalledHtml = !g.is_installed
-        ? `<span class="ach-badge-not-installed">${escapeHtml(t("games.badge_not_installed"))}</span>`
-        : "";
+      const isCloud = isCloudOnlyGameHelper(g);
+      const isOff = !isCloud && String(g.origin || "").toLowerCase() === "official";
+      const isSelected = isSameAchievementsGameSelection(achPageSelectedGame, g);
+      const badgeCls = isCloud ? "cloud" : isOff ? "official" : "tools";
+      const badgeText = isCloud
+        ? t("achievements.badge_cloud")
+        : isOff
+        ? t("achievements.badge_official")
+        : t("achievements.badge_tools");
+      const notInstalledHtml =
+        !g.is_installed && !isCloud
+          ? `<span class="ach-badge-not-installed">${escapeHtml(t("games.badge_not_installed"))}</span>`
+          : "";
       const thumbHtml = g.cover_url
         ? `<img class="ach-page-game-thumb" src="${escapeHtml(g.cover_url)}" alt="" loading="lazy" />`
         : `<div class="ach-page-game-thumb-fallback" aria-hidden="true">🎮</div>`;
+      const rowKey = g.catalog_key ? String(g.catalog_key) : String(g.app_id);
 
       return `
-        <button type="button" class="ach-page-game-row ${isSelected ? "selected" : ""}" data-ach-game-appid="${g.app_id}">
+        <button type="button" class="ach-page-game-row ${isSelected ? "selected" : ""}" data-ach-game-appid="${g.app_id}" data-ach-game-key="${escapeHtml(rowKey)}">
           ${thumbHtml}
           <div class="ach-page-game-info">
             <span class="ach-page-game-name">${escapeHtml(g.name || `AppID ${g.app_id}`)}</span>
@@ -9341,10 +9774,13 @@ function renderAchievementsPageGamesList() {
 
   listEl.querySelectorAll(".ach-page-game-row").forEach((row) => {
     row.addEventListener("click", () => {
+      const rowKey = row.getAttribute("data-ach-game-key") || "";
       const appId = Number(row.getAttribute("data-ach-game-appid"));
-      const targetGame = filtered.find((g) => Number(g.app_id) === appId);
+      const targetGame =
+        filtered.find((g) => g.catalog_key && String(g.catalog_key) === rowKey) ||
+        filtered.find((g) => Number(g.app_id) === appId);
       if (!targetGame) return;
-      if (achPageSelectedGame && Number(achPageSelectedGame.app_id) === appId) return;
+      if (isSameAchievementsGameSelection(achPageSelectedGame, targetGame)) return;
 
       confirmDiscardUnsavedAchievements(pageAchievementsController, () => {
         achPageSelectedGame = targetGame;
@@ -9355,6 +9791,7 @@ function renderAchievementsPageGamesList() {
         if (wsEl) wsEl.style.display = "flex";
         const ctx = {
           mode: "page",
+          isCloudOnly: isCloudOnlyGameHelper(targetGame),
           onReload: (force) =>
             loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, wsEl, ctx, force),
         };
@@ -9365,7 +9802,29 @@ function renderAchievementsPageGamesList() {
 }
 
 function onEnterAchievementsPage() {
+  renderAchPageCloudAccountFilterSelect();
   renderAchievementsPageGamesList();
+
+  if (
+    achPagePendingLangReload &&
+    achPageSelectedGame &&
+    isCloudOnlyGameHelper(achPageSelectedGame) &&
+    pageAchievementsController
+  ) {
+    achPagePendingLangReload = false;
+    const pageWs = document.getElementById("ach-page-workspace");
+    if (pageWs) {
+      const targetGame = achPageSelectedGame;
+      const ctx = {
+        mode: "page",
+        isCloudOnly: true,
+        onReload: (force) =>
+          loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, pageWs, ctx, force),
+      };
+      loadAchievementsIntoWorkspace(targetGame, pageAchievementsController, pageWs, ctx, false);
+    }
+  }
+
   const tasks = [];
   if (typeof loadHiddenGames === "function" && !hiddenGamesLoaded) {
     tasks.push(loadHiddenGames());
@@ -9375,6 +9834,7 @@ function onEnterAchievementsPage() {
   }
   if (tasks.length > 0) {
     Promise.all(tasks).then(() => {
+      renderAchPageCloudAccountFilterSelect();
       renderAchievementsPageGamesList();
     });
   }
@@ -9387,13 +9847,16 @@ function refreshAchievementsManagerLanguageUI() {
     const st = modalAchievementsController.getState();
     const originBadge = document.getElementById("modal-ach-origin-badge");
     if (originBadge && st.game) {
-      originBadge.textContent = st.isOfficial
+      originBadge.textContent = st.cloudOnly
+        ? t("achievements.badge_cloud")
+        : st.isOfficial
         ? t("achievements.badge_official")
         : t("achievements.badge_tools");
     }
     const ctx = {
       mode: "modal",
       loading: achModalLoading,
+      isCloudOnly: Boolean(st.cloudOnly),
       onReload: (force) =>
         st.game &&
         loadAchievementsIntoWorkspace(st.game, modalAchievementsController, modalWs, ctx, force),
@@ -9403,17 +9866,29 @@ function refreshAchievementsManagerLanguageUI() {
 
   const pageEl = document.getElementById("page-achievements");
   if (pageEl && pageEl.classList.contains("active")) {
+    renderAchPageCloudAccountFilterSelect();
     renderAchievementsPageGamesList();
     const pageWs = document.getElementById("ach-page-workspace");
     if (pageAchievementsController && pageWs && achPageSelectedGame) {
+      const selectedIsCloud = isCloudOnlyGameHelper(achPageSelectedGame);
       const ctx = {
         mode: "page",
         loading: achPageLoading,
+        isCloudOnly: selectedIsCloud,
         onReload: (force) =>
           loadAchievementsIntoWorkspace(achPageSelectedGame, pageAchievementsController, pageWs, ctx, force),
       };
-      renderAchievementsWorkspace(pageWs, pageAchievementsController, ctx);
+      if (selectedIsCloud) {
+        // Re-parse schema_b64 from local cache in the newly active language (0 HTTP — AC-13)
+        achPagePendingLangReload = false;
+        loadAchievementsIntoWorkspace(achPageSelectedGame, pageAchievementsController, pageWs, ctx, false);
+      } else {
+        renderAchievementsWorkspace(pageWs, pageAchievementsController, ctx);
+      }
     }
+  } else if (achPageSelectedGame && isCloudOnlyGameHelper(achPageSelectedGame)) {
+    // Language changed while on Settings page; re-parse cached schema_b64 on returning to Achievements (0 HTTP — AC-13)
+    achPagePendingLangReload = true;
   }
 
   const resetModal = document.getElementById("modal-reset-all-stats");
@@ -9498,6 +9973,46 @@ function setupAchievementsManagerModalsAndPage() {
     achShowAllEl.checked = achPageShowAllGames;
     achShowAllEl.addEventListener("change", (e) => {
       achPageShowAllGames = Boolean(e.target.checked);
+      renderAchievementsPageGamesList();
+    });
+  }
+
+  // Dedicated Achievements Page Steam profile selector (Cloud-only multi-account)
+  const achCloudAcctSelect = document.getElementById("ach-page-cloud-account-select");
+  if (achCloudAcctSelect) {
+    achCloudAcctSelect.addEventListener("change", (e) => {
+      setCloudAccountFilter(e.target.value, { userInitiated: true });
+      if (achPageSelectedGame && isCloudOnlyGameHelper(achPageSelectedGame)) {
+        const allGames = gameCatalogStore ? gameCatalogStore.getAllGames() : [];
+        const hiddenAppIds =
+          typeof getHiddenAppIdsSet === "function" ? getHiddenAppIdsSet() : null;
+        const activeAcct =
+          activeLocalSteamAccount ||
+          Number((cloudDiscoveryState && cloudDiscoveryState.activeLocalAccount) || 0) ||
+          0;
+        const filtered =
+          window.ChronoAchievementsManager &&
+          typeof window.ChronoAchievementsManager.filterCatalogGamesForAchievements === "function"
+            ? window.ChronoAchievementsManager.filterCatalogGamesForAchievements(allGames, {
+                originFilter: achPageOriginFilter,
+                searchQuery: achPageGameSearch,
+                showAllGames: achPageShowAllGames,
+                hiddenAppIds,
+                cloudAccountFilter: selectedCloudAccountFilter,
+                activeAccountId: activeAcct,
+              })
+            : allGames;
+        if (!filtered.some((g) => isSameAchievementsGameSelection(g, achPageSelectedGame))) {
+          achPageSelectedGame = null;
+          const emptyEl = document.getElementById("ach-page-empty-selection");
+          const wsEl = document.getElementById("ach-page-workspace");
+          if (wsEl) {
+            wsEl.style.display = "none";
+            wsEl.innerHTML = "";
+          }
+          if (emptyEl) emptyEl.style.display = "flex";
+        }
+      }
       renderAchievementsPageGamesList();
     });
   }
