@@ -31,7 +31,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const MAX_CLOUD_DISCOVERY_WORKERS: usize = 2;
 const MAX_CLOUD_RECURSION_DEPTH: usize = 10;
 
-fn current_global_rate_limit_ms() -> Option<u64> {
+pub(crate) fn current_global_rate_limit_ms() -> Option<u64> {
     let rem = cr_common::gdrive_rate_limit::remaining_pause_ms();
     if rem > 0 {
         Some(rem)
@@ -40,7 +40,7 @@ fn current_global_rate_limit_ms() -> Option<u64> {
     }
 }
 
-fn rate_limit_pause_message(is_pt: bool, rem_ms: u64) -> String {
+pub(crate) fn rate_limit_pause_message(is_pt: bool, rem_ms: u64) -> String {
     let secs = rem_ms.div_ceil(1_000).max(1);
     if is_pt {
         format!(
@@ -67,8 +67,20 @@ fn cloud_catalog_cache_lock() -> &'static Mutex<()> {
     CLOUD_CATALOG_CACHE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn gui_cloud_inspect_gate() -> &'static Mutex<()> {
+pub(crate) fn gui_cloud_inspect_gate() -> &'static Mutex<()> {
     GUI_CLOUD_INSPECT_GATE.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudStatsDescriptor {
+    pub account_id: u32,
+    pub app_id: u32,
+    pub folder_id: String,
+    pub has_stats: bool,
+    pub stats_file_id: Option<String>,
+    pub stats_md5: Option<String>,
+    pub stats_modified_ts: Option<u64>,
+    pub stats_meta_checked: bool,
 }
 
 fn rate_limit_cooldown_diagnostic(rem_ms: u64) -> String {
@@ -91,6 +103,16 @@ pub(crate) struct PersistedCloudCatalogItem {
     pub last_sync_ts: Option<u64>,
     pub files: Vec<CloudSaveFileDto>,
     pub inspected_at_ts: Option<u64>,
+    #[serde(default)]
+    pub has_stats: bool,
+    #[serde(default)]
+    pub stats_file_id: Option<String>,
+    #[serde(default)]
+    pub stats_md5: Option<String>,
+    #[serde(default)]
+    pub stats_modified_ts: Option<u64>,
+    #[serde(default)]
+    pub stats_meta_checked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -224,6 +246,11 @@ pub(crate) fn upsert_persisted_cloud_folders_at_path(
                 last_sync_ts: None,
                 files: Vec::new(),
                 inspected_at_ts: None,
+                has_stats: false,
+                stats_file_id: None,
+                stats_md5: None,
+                stats_modified_ts: None,
+                stats_meta_checked: false,
             });
         }
     }
@@ -272,17 +299,25 @@ pub(crate) fn upsert_persisted_cloud_item_details_at_path(
         },
     );
 
-    let existing_manifest_md5 = cache
+    let existing_item_ref = cache
         .items
         .iter()
-        .find(|it| it.account_id == app.account_id && it.app_id == app.app_id)
-        .and_then(|it| {
-            if app.has_manifest {
-                it.manifest_md5.clone()
-            } else {
-                None
-            }
-        });
+        .find(|it| it.account_id == app.account_id && it.app_id == app.app_id);
+
+    let existing_manifest_md5 = existing_item_ref.and_then(|it| {
+        if app.has_manifest {
+            it.manifest_md5.clone()
+        } else {
+            None
+        }
+    });
+    let existing_has_stats = existing_item_ref.map(|it| it.has_stats).unwrap_or(false);
+    let existing_stats_file_id = existing_item_ref.and_then(|it| it.stats_file_id.clone());
+    let existing_stats_md5 = existing_item_ref.and_then(|it| it.stats_md5.clone());
+    let existing_stats_modified_ts = existing_item_ref.and_then(|it| it.stats_modified_ts);
+    let existing_stats_meta_checked = existing_item_ref
+        .map(|it| it.stats_meta_checked)
+        .unwrap_or(false);
 
     let updated_item = PersistedCloudCatalogItem {
         account_id: app.account_id,
@@ -295,6 +330,11 @@ pub(crate) fn upsert_persisted_cloud_item_details_at_path(
         last_sync_ts: app.last_sync_ts,
         files: app.files.clone(),
         inspected_at_ts: Some(now),
+        has_stats: existing_has_stats,
+        stats_file_id: existing_stats_file_id,
+        stats_md5: existing_stats_md5,
+        stats_modified_ts: existing_stats_modified_ts,
+        stats_meta_checked: existing_stats_meta_checked,
     };
 
     if let Some(existing) = cache
@@ -354,6 +394,10 @@ pub(crate) struct CloudSnapshotAppEntry {
     pub manifest_file_id: Option<String>,
     pub manifest_md5: Option<String>,
     pub manifest_modified_ts: Option<u64>,
+    pub has_stats: bool,
+    pub stats_file_id: Option<String>,
+    pub stats_md5: Option<String>,
+    pub stats_modified_ts: Option<u64>,
     pub remote_files: Vec<RemoteDriveFile>,
     pub last_sync_ts: Option<u64>,
 }
@@ -620,14 +664,16 @@ pub(crate) fn build_cloud_tree_from_snapshot(
         folder_entries.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         let canonical_folder_id = folder_entries[0].1.to_string();
 
-        // Find newest manifest.tsv among direct children of all matching app folders
+        // Find newest manifest.tsv and stats.json among direct children of all matching app folders
         let mut best_manifest: Option<(&DriveSnapshotItem, Option<u64>)> = None;
+        let mut best_stats: Option<(&DriveSnapshotItem, Option<u64>)> = None;
         for &(_, fid) in &folder_entries {
             if let Some(children) = children_by_parent.get(fid) {
                 for ch in children {
-                    if ch.mime_type != DRIVE_FOLDER_MIME
-                        && ch.name.eq_ignore_ascii_case("manifest.tsv")
-                    {
+                    if ch.mime_type == DRIVE_FOLDER_MIME {
+                        continue;
+                    }
+                    if ch.name.eq_ignore_ascii_case("manifest.tsv") {
                         let ts = ch
                             .modified_time
                             .as_deref()
@@ -642,6 +688,21 @@ pub(crate) fn build_cloud_tree_from_snapshot(
                         if replace {
                             best_manifest = Some((ch, ts));
                         }
+                    } else if ch.name.eq_ignore_ascii_case("stats.json") {
+                        let ts = ch
+                            .modified_time
+                            .as_deref()
+                            .and_then(parse_rfc3339_to_unix_secs);
+                        let replace = match best_stats {
+                            None => true,
+                            Some((cur_item, cur_ts)) => {
+                                (ts.unwrap_or(0), ch.id.as_str())
+                                    > (cur_ts.unwrap_or(0), cur_item.id.as_str())
+                            }
+                        };
+                        if replace {
+                            best_stats = Some((ch, ts));
+                        }
                     }
                 }
             }
@@ -654,6 +715,18 @@ pub(crate) fn build_cloud_tree_from_snapshot(
                     Some(m_item.id.clone()),
                     m_item.md5_checksum.clone(),
                     m_ts,
+                )
+            } else {
+                (false, None, None, None)
+            };
+
+        let (has_stats, stats_file_id, stats_md5, stats_modified_ts) =
+            if let Some((s_item, s_ts)) = best_stats {
+                (
+                    true,
+                    Some(s_item.id.clone()),
+                    s_item.md5_checksum.clone(),
+                    s_ts,
                 )
             } else {
                 (false, None, None, None)
@@ -699,6 +772,10 @@ pub(crate) fn build_cloud_tree_from_snapshot(
             manifest_file_id,
             manifest_md5,
             manifest_modified_ts,
+            has_stats,
+            stats_file_id,
+            stats_md5,
+            stats_modified_ts,
             remote_files,
             last_sync_ts,
         });
@@ -805,6 +882,11 @@ pub(crate) fn upsert_persisted_cloud_snapshot_at_path(
             last_sync_ts: entry.last_sync_ts,
             files,
             inspected_at_ts: Some(now),
+            has_stats: entry.has_stats,
+            stats_file_id: entry.stats_file_id.clone(),
+            stats_md5: entry.stats_md5.clone(),
+            stats_modified_ts: entry.stats_modified_ts,
+            stats_meta_checked: true,
         });
     }
 
@@ -910,6 +992,137 @@ fn fetch_or_reuse_cloud_snapshot(
     fetch_or_reuse_cloud_snapshot_with_fetcher(fp, active_local_account, force_refresh, || {
         list_all_drive_items_status_with_options(token, opts)
     })
+}
+
+pub(crate) fn lookup_cloud_stats_descriptor_at_path(
+    cache_path: &Path,
+    expected_fingerprint: &str,
+    account_id: u32,
+    app_id: u32,
+) -> Option<CloudStatsDescriptor> {
+    if account_id == 0 || is_system_app_id(app_id) {
+        return None;
+    }
+    let cache = load_persisted_cloud_cache_from_path(cache_path, expected_fingerprint)?;
+    let item = cache
+        .items
+        .into_iter()
+        .find(|it| it.account_id == account_id && it.app_id == app_id)?;
+    Some(CloudStatsDescriptor {
+        account_id: item.account_id,
+        app_id: item.app_id,
+        folder_id: item.folder_id,
+        has_stats: item.has_stats,
+        stats_file_id: item.stats_file_id,
+        stats_md5: item.stats_md5,
+        stats_modified_ts: item.stats_modified_ts,
+        stats_meta_checked: item.stats_meta_checked,
+    })
+}
+
+pub(crate) fn lookup_cloud_stats_descriptor(
+    steam_path: &Path,
+    account_id: u32,
+    app_id: u32,
+) -> Option<CloudStatsDescriptor> {
+    if account_id == 0 || is_system_app_id(app_id) {
+        return None;
+    }
+    let token_path = crate::orphans::find_or_create_gdrive_token_file(steam_path)?;
+    let fp = compute_account_fingerprint(&token_path)?;
+
+    if let Ok(guard) = CLOUD_SNAPSHOT_CACHE.lock() {
+        if let Some(snap) = guard.as_ref() {
+            if snap.fingerprint == fp
+                && snap.cached_at.elapsed().as_secs() < CLOUD_DISCOVERY_RESULT_TTL_SECS
+            {
+                if let Some(entry) = snap
+                    .tree
+                    .apps
+                    .iter()
+                    .find(|e| e.account_id == account_id && e.app_id == app_id)
+                {
+                    return Some(CloudStatsDescriptor {
+                        account_id: entry.account_id,
+                        app_id: entry.app_id,
+                        folder_id: entry.folder_id.clone(),
+                        has_stats: entry.has_stats,
+                        stats_file_id: entry.stats_file_id.clone(),
+                        stats_md5: entry.stats_md5.clone(),
+                        stats_modified_ts: entry.stats_modified_ts,
+                        stats_meta_checked: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let _guard = cloud_catalog_cache_lock().lock().ok()?;
+    let cache_path = get_cloud_catalog_cache_path();
+    lookup_cloud_stats_descriptor_at_path(&cache_path, &fp, account_id, app_id)
+}
+
+pub(crate) fn refresh_cloud_stats_descriptor_from_snapshot(
+    steam_path: &Path,
+    vault_path: &Path,
+    token: &str,
+    fingerprint: Option<&str>,
+    account_id: u32,
+    app_id: u32,
+    force_refresh: bool,
+) -> Result<Option<CloudStatsDescriptor>, (bool, Option<u64>, String)> {
+    if account_id == 0 || is_system_app_id(app_id) {
+        return Ok(None);
+    }
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return Err((
+            true,
+            Some(rem_ms),
+            rate_limit_cooldown_diagnostic(rem_ms),
+        ));
+    }
+
+    let active_local_account = resolve_target_steam_account(steam_path, vault_path, None);
+    match fetch_or_reuse_cloud_snapshot(
+        token,
+        fingerprint,
+        active_local_account,
+        force_refresh,
+        UI_DRIVE_OPTS,
+    ) {
+        DriveListStatus::Ok(snap) => {
+            if let Some(fp) = fingerprint.filter(|s| !s.trim().is_empty()) {
+                let _ = upsert_persisted_cloud_snapshot(fp, active_local_account, &snap.tree);
+            }
+            let found = snap
+                .tree
+                .apps
+                .iter()
+                .find(|e| e.account_id == account_id && e.app_id == app_id)
+                .map(|entry| CloudStatsDescriptor {
+                    account_id: entry.account_id,
+                    app_id: entry.app_id,
+                    folder_id: entry.folder_id.clone(),
+                    has_stats: entry.has_stats,
+                    stats_file_id: entry.stats_file_id.clone(),
+                    stats_md5: entry.stats_md5.clone(),
+                    stats_modified_ts: entry.stats_modified_ts,
+                    stats_meta_checked: true,
+                });
+            Ok(found)
+        }
+        DriveListStatus::AuthExpired => Err((false, None, "auth_expired".to_string())),
+        DriveListStatus::Error(detail) => {
+            let is_rl =
+                is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some();
+            let rem_ms = if is_rl {
+                Some(current_global_rate_limit_ms().unwrap_or(15_000))
+            } else {
+                None
+            };
+            Err((is_rl, rem_ms, detail))
+        }
+    }
 }
 
 fn upsert_persisted_cloud_item_details(
@@ -1272,6 +1485,8 @@ pub struct CloudFolderGameDto {
     pub last_sync_ts: Option<u64>,
     pub change_number: u64,
     pub has_manifest: bool,
+    #[serde(default)]
+    pub has_stats: bool,
     pub cover_url: String,
     pub hero_url: String,
     pub header_url: String,
@@ -2503,6 +2718,8 @@ fn build_cloud_folder_game_dto(
             (0, 0, None, 0, false)
         };
 
+    let has_stats = cached_item.map(|it| it.has_stats).unwrap_or(false);
+
     CloudFolderGameDto {
         account_id: acct_id,
         app_id,
@@ -2516,6 +2733,7 @@ fn build_cloud_folder_game_dto(
         last_sync_ts,
         change_number,
         has_manifest,
+        has_stats,
         cover_url: format!(
             "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_600x900.jpg",
             app_id
@@ -2837,6 +3055,11 @@ where
                         last_sync_ts: entry.last_sync_ts,
                         files,
                         inspected_at_ts: Some(now),
+                        has_stats: entry.has_stats,
+                        stats_file_id: entry.stats_file_id.clone(),
+                        stats_md5: entry.stats_md5.clone(),
+                        stats_modified_ts: entry.stats_modified_ts,
+                        stats_meta_checked: true,
                     }
                 })
                 .collect();
@@ -3249,6 +3472,11 @@ where
                     last_sync_ts: entry.last_sync_ts,
                     files,
                     inspected_at_ts: Some(now),
+                    has_stats: entry.has_stats,
+                    stats_file_id: entry.stats_file_id.clone(),
+                    stats_md5: entry.stats_md5.clone(),
+                    stats_modified_ts: entry.stats_modified_ts,
+                    stats_meta_checked: true,
                 }
             })
             .collect()
@@ -3658,6 +3886,11 @@ fn discover_cloud_games_uncached(
                     last_sync_ts: entry.last_sync_ts,
                     files,
                     inspected_at_ts: Some(now),
+                    has_stats: entry.has_stats,
+                    stats_file_id: entry.stats_file_id.clone(),
+                    stats_md5: entry.stats_md5.clone(),
+                    stats_modified_ts: entry.stats_modified_ts,
+                    stats_meta_checked: true,
                 }
             })
             .collect()
@@ -6127,6 +6360,11 @@ mod tests {
                         sha1_hex: Some("abc123".to_string()),
                     }],
                     inspected_at_ts: Some(1_766_760_000),
+                    has_stats: false,
+                    stats_file_id: None,
+                    stats_md5: None,
+                    stats_modified_ts: None,
+                    stats_meta_checked: false,
                 },
                 // System AppID must be filtered out on load (R02)
                 PersistedCloudCatalogItem {
@@ -6140,6 +6378,11 @@ mod tests {
                     last_sync_ts: None,
                     files: Vec::new(),
                     inspected_at_ts: None,
+                    has_stats: false,
+                    stats_file_id: None,
+                    stats_md5: None,
+                    stats_modified_ts: None,
+                    stats_meta_checked: false,
                 },
             ],
         };
@@ -6912,6 +7155,11 @@ mod tests {
                     sha1_hex: Some("deadbeef00112233".to_string()),
                 }],
                 inspected_at_ts: Some(1_766_000_000),
+                has_stats: false,
+                stats_file_id: None,
+                stats_md5: None,
+                stats_modified_ts: None,
+                stats_meta_checked: false,
             }],
         };
         save_persisted_cloud_cache_to_path(&cache_path, &preseeded);
@@ -7028,6 +7276,11 @@ mod tests {
                 last_sync_ts: None,
                 files: Vec::new(),
                 inspected_at_ts: None,
+                has_stats: false,
+                stats_file_id: None,
+                stats_md5: None,
+                stats_modified_ts: None,
+                stats_meta_checked: false,
             }],
         };
         save_persisted_cloud_cache_to_path(&cache_path, &old_cache);
@@ -7088,6 +7341,135 @@ mod tests {
         assert_eq!(snapshot_calls, 1, "2nd call within TTL must make 0 HTTP calls");
         assert_eq!(second.status, "ready");
         assert_eq!(second.file_count, 100);
+
+        clear_cloud_discovery_cache();
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // S-01 (N9): Snapshot D6 captures stats.json metadata with 0 extra calls, excludes stats.json
+    // from remote_files, filters Valve system AppID 760, and legacy schema_version=1 cache
+    // deserializes safely with has_stats=false and stats_meta_checked=false.
+    #[test]
+    fn test_n9_snapshot_captures_stats_json_metadata_with_zero_extra_calls_and_excludes_from_saves() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("n9_s01");
+        let steam_dir = dir.join("Steam");
+        let _ = fs::create_dir_all(&steam_dir);
+        let cache_path = dir.join("cloud_catalog_cache.json");
+        let rl_path = dir.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        clear_cloud_discovery_cache();
+
+        let fp = "n9_s01_fp_123456";
+        let acct = 182447275u32;
+
+        // 1) Legacy schema_version = 1 cache without N9 stats fields must deserialize cleanly
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "account_fingerprint": fp,
+            "updated_at_ts": 1766000000u64,
+            "active_local_account": acct,
+            "accounts_found": [acct],
+            "multiple_accounts": false,
+            "items": [
+                {
+                    "account_id": acct,
+                    "app_id": 1245620,
+                    "folder_id": "f_1245620",
+                    "details_loaded": true,
+                    "change_number": 5,
+                    "has_manifest": true,
+                    "manifest_md5": "md5_old",
+                    "last_sync_ts": 1766000000u64,
+                    "files": [],
+                    "inspected_at_ts": 1766000000u64
+                }
+            ]
+        });
+        fs::write(&cache_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+        let legacy_desc = lookup_cloud_stats_descriptor_at_path(&cache_path, fp, acct, 1245620)
+            .expect("legacy cache must deserialize");
+        assert!(!legacy_desc.has_stats);
+        assert!(!legacy_desc.stats_meta_checked);
+        assert!(legacy_desc.stats_file_id.is_none());
+        assert!(legacy_desc.stats_md5.is_none());
+
+        // 2) Snapshot D6 with:
+        //    - Game 1 (1245620): manifest.tsv + stats.json (two versions -> newest wins) + save
+        //    - Game 2 (413150): manifest.tsv + save ONLY (no stats.json)
+        //    - System AppID 760: must be completely excluded
+        let snapshot_items = vec![
+            make_snap_folder("root_ck", "ChronoKeep", &[], Some("2025-01-01T00:00:00Z")),
+            make_snap_folder("f_acct", &acct.to_string(), &["root_ck"], Some("2025-01-02T00:00:00Z")),
+            make_snap_folder("f_1245620", "1245620", &["f_acct"], Some("2025-02-01T00:00:00Z")),
+            make_snap_folder("f_413150", "413150", &["f_acct"], Some("2025-02-02T00:00:00Z")),
+            make_snap_folder("f_760", "760", &["f_acct"], Some("2025-02-03T00:00:00Z")),
+            make_snap_file("m_1245620", "manifest.tsv", &["f_1245620"], 128, Some("md5_m1"), Some("2026-12-20T12:00:00Z")),
+            make_snap_file("st_1245620_old", "stats.json", &["f_1245620"], 2048, Some("md5_stats_old"), Some("2026-12-19T12:00:00Z")),
+            make_snap_file("st_1245620_new", "stats.json", &["f_1245620"], 4096, Some("md5_stats_new"), Some("2026-12-21T12:00:00Z")),
+            make_snap_file("save_1245620", "ER0000.sl2", &["f_1245620"], 8192, None, Some("2026-12-21T11:00:00Z")),
+            make_snap_file("m_413150", "manifest.tsv", &["f_413150"], 100, Some("md5_m2"), Some("2026-12-20T12:00:00Z")),
+            make_snap_file("save_413150", "Farm_12345", &["f_413150"], 4096, None, Some("2026-12-20T12:00:00Z")),
+            make_snap_file("st_760", "stats.json", &["f_760"], 512, Some("md5_760"), Some("2026-12-20T12:00:00Z")),
+        ];
+
+        let mut snapshot_calls = 0usize;
+        let res = discover_cloud_game_folders_with_snapshot(
+            &steam_dir,
+            &cache_path,
+            Some(fp),
+            acct,
+            true,
+            false,
+            || {
+                snapshot_calls += 1;
+                DriveListStatus::Ok(snapshot_items.clone())
+            },
+        );
+
+        assert_eq!(snapshot_calls, 1, "must perform exactly 1 snapshot call (0 extra calls)");
+        assert_eq!(res.games_count, 2, "system AppID 760 must be excluded");
+        assert!(res.games.iter().all(|g| g.app_id != 760));
+
+        let g1 = res.games.iter().find(|g| g.app_id == 1245620).expect("1245620 present");
+        assert!(g1.has_stats, "DTO must propagate has_stats = true");
+        assert_eq!(g1.file_count, 1, "stats.json must NOT be counted in save files");
+
+        let g2 = res.games.iter().find(|g| g.app_id == 413150).expect("413150 present");
+        assert!(!g2.has_stats, "DTO must propagate has_stats = false");
+        assert_eq!(g2.file_count, 1);
+
+        let desc1 = lookup_cloud_stats_descriptor_at_path(&cache_path, fp, acct, 1245620)
+            .expect("descriptor for 1245620");
+        assert!(desc1.has_stats);
+        assert!(desc1.stats_meta_checked);
+        assert_eq!(desc1.stats_file_id.as_deref(), Some("st_1245620_new"));
+        assert_eq!(desc1.stats_md5.as_deref(), Some("md5_stats_new"));
+        assert!(desc1.stats_modified_ts.is_some());
+
+        let desc2 = lookup_cloud_stats_descriptor_at_path(&cache_path, fp, acct, 413150)
+            .expect("descriptor for 413150");
+        assert!(!desc2.has_stats);
+        assert!(desc2.stats_meta_checked);
+        assert!(desc2.stats_file_id.is_none());
+
+        assert!(
+            lookup_cloud_stats_descriptor_at_path(&cache_path, fp, acct, 760).is_none(),
+            "system AppID 760 must return None"
+        );
+
+        let persisted = load_persisted_cloud_cache_from_path(&cache_path, fp)
+            .expect("persisted cache");
+        let item1 = persisted.items.iter().find(|it| it.app_id == 1245620).unwrap();
+        assert!(
+            item1.files.iter().all(|f| !f.filename.eq_ignore_ascii_case("stats.json")),
+            "stats.json must remain excluded from remote_files"
+        );
 
         clear_cloud_discovery_cache();
         cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();

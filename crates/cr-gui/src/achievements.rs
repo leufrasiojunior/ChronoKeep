@@ -5,6 +5,11 @@
 //! updates with `.bak` backups for Tools games when Steam is closed, and authoritative sync
 //! with the Local Vault and Google Drive exclusively for Tools games.
 
+use crate::cloud_discovery::{
+    compute_account_fingerprint, current_global_rate_limit_ms, gui_cloud_inspect_gate,
+    lookup_cloud_stats_descriptor, rate_limit_pause_message,
+    refresh_cloud_stats_descriptor_from_snapshot, CloudStatsDescriptor,
+};
 use crate::commands::{
     canonicalize_steam_icon_url, detect_default_vault_dir, is_system_app_id,
     load_preferred_steam_dir, parse_local_librarycache_achievements, resolve_target_steam_account,
@@ -16,8 +21,9 @@ use crate::stats_helper::{
     DEFAULT_HELPER_TIMEOUT_MS,
 };
 use cr_common::gdrive::{
-    download_drive_file, find_drive_file_meta, find_or_create_drive_folder, refresh_access_token,
-    DriveLookup,
+    download_drive_file, download_drive_file_status_with_options, find_drive_file_meta,
+    find_or_create_drive_folder, get_access_token_checked_with_options, is_rate_limited_diagnostic,
+    refresh_access_token, DriveListStatus, DriveLookup, DriveRequestOptions, DriveTokenStatus,
 };
 use cr_common::stats::{
     apply_changes_to_user_game_stats_bin, apply_reset_all_stats_to_user_game_stats_bin,
@@ -87,6 +93,20 @@ pub struct GameAchievementsManagerDto {
     pub achievements: Vec<ManagedAchievementItemDto>,
     pub stats: Vec<ManagedStatItemDto>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub cloud_only: bool,
+    #[serde(default)]
+    pub cloud_backup_kind: Option<String>,
+    #[serde(default)]
+    pub from_cache: bool,
+    #[serde(default)]
+    pub rate_limited: bool,
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default)]
+    pub stats_updated_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -96,6 +116,8 @@ pub struct ApplyAchievementsRequestDto {
     pub changes: HashMap<String, bool>,
     #[serde(default)]
     pub official_confirmed: bool,
+    #[serde(default)]
+    pub cloud_only: bool,
     #[serde(default)]
     pub steam_dir: Option<String>,
     #[serde(default)]
@@ -112,6 +134,8 @@ pub struct ApplyStatsRequestDto {
     #[serde(default)]
     pub official_confirmed: bool,
     #[serde(default)]
+    pub cloud_only: bool,
+    #[serde(default)]
     pub steam_dir: Option<String>,
     #[serde(default)]
     pub vault_dir: Option<String>,
@@ -126,6 +150,8 @@ pub struct ResetAllStatsRequestDto {
     pub achievements_too: bool,
     #[serde(default)]
     pub official_confirmed: bool,
+    #[serde(default)]
+    pub cloud_only: bool,
     #[serde(default)]
     pub steam_dir: Option<String>,
     #[serde(default)]
@@ -249,6 +275,68 @@ fn vault_any_account_has_app_data(vault_path: &Path, app_id: u32) -> bool {
         };
         if acct > 0 && vault_has_app_data(vault_path, acct, app_id) {
             return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_local_manageable_game_presence(
+    steam_path: &Path,
+    vault_path: &Path,
+    account_id: u32,
+    app_id: u32,
+) -> bool {
+    if is_system_app_id(app_id) {
+        return false;
+    }
+    if scan_installed_steam_apps(steam_path).contains_key(&app_id) {
+        return true;
+    }
+    if scan_local_tool_apps(steam_path).contains_key(&app_id) {
+        return true;
+    }
+    let has_vault = if account_id > 0 {
+        vault_has_app_data(vault_path, account_id, app_id)
+    } else {
+        vault_any_account_has_app_data(vault_path, app_id)
+    };
+    if has_vault {
+        return true;
+    }
+    if find_local_schema_path(steam_path, app_id).is_some() {
+        return true;
+    }
+    if account_id > 0 {
+        if user_game_stats_bin_path(steam_path, account_id, app_id).is_file() {
+            return true;
+        }
+        if librarycache_json_path(steam_path, account_id, app_id).is_file() {
+            return true;
+        }
+        let remote_dir = steam_path
+            .join("userdata")
+            .join(account_id.to_string())
+            .join(app_id.to_string())
+            .join("remote");
+        if fs::read_dir(&remote_dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+        {
+            return true;
+        }
+        let localconfig_path = steam_path
+            .join("userdata")
+            .join(account_id.to_string())
+            .join("config")
+            .join("localconfig.vdf");
+        if let Ok(content) = fs::read_to_string(&localconfig_path) {
+            let playtimes = cr_common::config::parse_localconfig_playtime(&content);
+            if let Some(info) = playtimes.get(&app_id) {
+                if info.playtime_minutes > 0 || info.last_played_ts > 0 {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -504,20 +592,27 @@ where
             Ok(v) => v,
             Err(e) => {
                 return GameAchievementsManagerDto {
-                app_id,
-                account_id,
-                is_official: true,
-                origin: "official".to_string(),
-                steam_running,
-                is_game_running,
-                data_source: "none".to_string(),
-                schema_status: "error".to_string(),
-                total: 0,
-                unlocked: 0,
-                achievements: Vec::new(),
-                stats: Vec::new(),
-                error: Some(e),
-            };
+                    app_id,
+                    account_id,
+                    is_official: true,
+                    origin: "official".to_string(),
+                    steam_running,
+                    is_game_running,
+                    data_source: "none".to_string(),
+                    schema_status: "error".to_string(),
+                    total: 0,
+                    unlocked: 0,
+                    achievements: Vec::new(),
+                    stats: Vec::new(),
+                    error: Some(e),
+                    read_only: false,
+                    cloud_only: false,
+                    cloud_backup_kind: None,
+                    from_cache: false,
+                    rate_limited: false,
+                    retry_after_ms: None,
+                    stats_updated_at: None,
+                };
         }
     };
     let origin = if is_official {
@@ -671,6 +766,13 @@ where
                     achievements,
                     stats,
                     error: None,
+                    read_only: false,
+                    cloud_only: false,
+                    cloud_backup_kind: None,
+                    from_cache: false,
+                    rate_limited: false,
+                    retry_after_ms: None,
+                    stats_updated_at: None,
                 };
             }
             Err(parse_err) => {
@@ -688,6 +790,13 @@ where
                     achievements: Vec::new(),
                     stats: Vec::new(),
                     error: Some(parse_err),
+                    read_only: false,
+                    cloud_only: false,
+                    cloud_backup_kind: None,
+                    from_cache: false,
+                    rate_limited: false,
+                    retry_after_ms: None,
+                    stats_updated_at: None,
                 };
             }
         }
@@ -712,6 +821,13 @@ where
                         achievements: Vec::new(),
                         stats: Vec::new(),
                         error: None,
+                        read_only: false,
+                        cloud_only: false,
+                        cloud_backup_kind: None,
+                        from_cache: false,
+                        rate_limited: false,
+                        retry_after_ms: None,
+                        stats_updated_at: None,
                     };
                 }
 
@@ -772,6 +888,13 @@ where
                     achievements,
                     stats: Vec::new(),
                     error: None,
+                    read_only: false,
+                    cloud_only: false,
+                    cloud_backup_kind: None,
+                    from_cache: false,
+                    rate_limited: false,
+                    retry_after_ms: None,
+                    stats_updated_at: None,
                 };
             }
         }
@@ -827,6 +950,13 @@ where
                     achievements,
                     stats: Vec::new(),
                     error: None,
+                    read_only: false,
+                    cloud_only: false,
+                    cloud_backup_kind: None,
+                    from_cache: false,
+                    rate_limited: false,
+                    retry_after_ms: None,
+                    stats_updated_at: None,
                 };
             }
         }
@@ -891,18 +1021,62 @@ where
         achievements: Vec::new(),
         stats: Vec::new(),
         error: Some(missing_msg),
+        read_only: false,
+        cloud_only: false,
+        cloud_backup_kind: None,
+        from_cache: false,
+        rate_limited: false,
+        retry_after_ms: None,
+        stats_updated_at: None,
     }
 }
 
 /// Core reusable applier for both Eixo 1 (Achievements) and Eixo 2 (Stats & ResetAllStats).
 /// Accepts injectable `live_runner` and `cloud_syncer` callbacks for deterministic testing.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn apply_game_stats_and_achievements_with_deps<F, G>(
     app_id: u32,
     ach_changes: &HashMap<String, bool>,
     stat_changes: &HashMap<String, f64>,
     reset_all_stats: Option<bool>,
     official_confirmed: bool,
+    steam_path: &Path,
+    vault_path: &Path,
+    lang: Option<&str>,
+    steam_running: bool,
+    running_app_id: Option<u32>,
+    live_runner: F,
+    cloud_syncer: G,
+) -> ApplyAchievementsResultDto
+where
+    F: Fn(&Path, &StatsHelperRequest) -> StatsHelperResponse,
+    G: Fn(u32, u32, &GameStatsData, &[u8]) -> Result<Option<GameStatsData>, String>,
+{
+    apply_game_stats_and_achievements_with_cloud_flag(
+        app_id,
+        ach_changes,
+        stat_changes,
+        reset_all_stats,
+        official_confirmed,
+        false,
+        steam_path,
+        vault_path,
+        lang,
+        steam_running,
+        running_app_id,
+        live_runner,
+        cloud_syncer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_game_stats_and_achievements_with_cloud_flag<F, G>(
+    app_id: u32,
+    ach_changes: &HashMap<String, bool>,
+    stat_changes: &HashMap<String, f64>,
+    reset_all_stats: Option<bool>,
+    official_confirmed: bool,
+    cloud_only_requested: bool,
     steam_path: &Path,
     vault_path: &Path,
     lang: Option<&str>,
@@ -945,6 +1119,34 @@ where
                 };
             }
         };
+
+    // Guard 0: Cloud-only games (without local manageable presence or flagged cloud_only) are strictly read-only
+    if cloud_only_requested
+        || !has_local_manageable_game_presence(steam_path, vault_path, account_id, app_id)
+    {
+        let msg = if is_pt {
+            "Este jogo está disponível apenas na nuvem (Somente leitura — Nuvem). Reinstale o jogo localmente para desbloquear, editar ou redefinir conquistas e estatísticas.".to_string()
+        } else {
+            "This game is available in the cloud only (Read-only — Cloud). Reinstall the game locally to unlock, edit, or reset achievements and stats.".to_string()
+        };
+        return ApplyAchievementsResultDto {
+            ok: false,
+            outcome: "CloudOnlyReadOnly".to_string(),
+            mode_used: "none".to_string(),
+            is_official: false,
+            is_game_running: false,
+            applied_count: 0,
+            rejected_achievements: Vec::new(),
+            rejected_stats: Vec::new(),
+            vault_synced: false,
+            cloud_sync_status: "skipped_cloud_only".to_string(),
+            cloud_sync_error: None,
+            updated_achievements: Vec::new(),
+            updated_stats: Vec::new(),
+            message: msg.clone(),
+            error: Some(msg),
+        };
+    }
 
     // Guard 1: Official game requires explicit user confirmation
     if is_official && !official_confirmed {
@@ -2268,6 +2470,13 @@ pub async fn get_game_achievements_manager(
         achievements: Vec::new(),
         stats: Vec::new(),
         error: Some(e.to_string()),
+        read_only: false,
+        cloud_only: false,
+        cloud_backup_kind: None,
+        from_cache: false,
+        rate_limited: false,
+        retry_after_ms: None,
+        stats_updated_at: None,
     })
 }
 
@@ -2297,12 +2506,13 @@ pub async fn apply_game_achievements(
 
         let sp_for_cloud = steam_path.clone();
         let is_pt_for_cloud = resolve_is_pt(&steam_path, req.lang.as_deref());
-        apply_game_stats_and_achievements_with_deps(
+        apply_game_stats_and_achievements_with_cloud_flag(
             req.app_id,
             &req.changes,
             &HashMap::new(),
             None,
             req.official_confirmed,
+            req.cloud_only,
             &steam_path,
             &vault_path,
             req.lang.as_deref(),
@@ -2358,12 +2568,13 @@ pub async fn apply_game_stats(req: ApplyStatsRequestDto) -> ApplyAchievementsRes
 
         let sp_for_cloud = steam_path.clone();
         let is_pt_for_cloud = resolve_is_pt(&steam_path, req.lang.as_deref());
-        apply_game_stats_and_achievements_with_deps(
+        apply_game_stats_and_achievements_with_cloud_flag(
             req.app_id,
             &HashMap::new(),
             &req.changes,
             None,
             req.official_confirmed,
+            req.cloud_only,
             &steam_path,
             &vault_path,
             req.lang.as_deref(),
@@ -2419,12 +2630,13 @@ pub async fn reset_game_stats(req: ResetAllStatsRequestDto) -> ApplyAchievements
 
         let sp_for_cloud = steam_path.clone();
         let is_pt_for_cloud = resolve_is_pt(&steam_path, req.lang.as_deref());
-        apply_game_stats_and_achievements_with_deps(
+        apply_game_stats_and_achievements_with_cloud_flag(
             req.app_id,
             &HashMap::new(),
             &HashMap::new(),
             Some(req.achievements_too),
             req.official_confirmed,
+            req.cloud_only,
             &steam_path,
             &vault_path,
             req.lang.as_deref(),
@@ -2454,6 +2666,833 @@ pub async fn reset_game_stats(req: ResetAllStatsRequestDto) -> ApplyAchievements
         message: e.to_string(),
         error: Some(e.to_string()),
     })
+}
+
+const CLOUD_STATS_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedCloudStatsEntry {
+    pub schema_version: u32,
+    pub account_fingerprint: String,
+    pub account_id: u32,
+    pub app_id: u32,
+    pub stats_file_id: String,
+    #[serde(default)]
+    pub stats_md5: Option<String>,
+    #[serde(default)]
+    pub stats_modified_ts: Option<u64>,
+    pub cached_at_ts: u64,
+    pub raw_stats_json: String,
+}
+
+pub(crate) fn get_cloud_stats_cache_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata)
+            .join("ChronoKeep")
+            .join("cloud_stats_cache");
+        let _ = fs::create_dir_all(&p);
+        return p;
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            let p = parent.join("cloud_stats_cache");
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let p = PathBuf::from("cloud_stats_cache");
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
+fn cloud_stats_cache_file_path(cache_dir: &Path, account_id: u32, app_id: u32) -> PathBuf {
+    cache_dir.join(format!("{}_{}.json", account_id, app_id))
+}
+
+pub(crate) fn load_cached_cloud_stats_at_dir(
+    cache_dir: &Path,
+    fingerprint: &str,
+    descriptor: &CloudStatsDescriptor,
+) -> Option<CachedCloudStatsEntry> {
+    if fingerprint.trim().is_empty()
+        || descriptor.account_id == 0
+        || is_system_app_id(descriptor.app_id)
+    {
+        return None;
+    }
+    let expected_file_id = descriptor.stats_file_id.as_deref()?.trim();
+    if expected_file_id.is_empty() {
+        return None;
+    }
+    let path = cloud_stats_cache_file_path(cache_dir, descriptor.account_id, descriptor.app_id);
+    let content = fs::read_to_string(&path).ok()?;
+    let entry: CachedCloudStatsEntry = serde_json::from_str(&content).ok()?;
+
+    if entry.schema_version != CLOUD_STATS_CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    if entry.account_fingerprint != fingerprint
+        || entry.account_id != descriptor.account_id
+        || entry.app_id != descriptor.app_id
+        || entry.stats_file_id != expected_file_id
+    {
+        return None;
+    }
+
+    if descriptor.stats_md5.is_some() {
+        if entry.stats_md5 != descriptor.stats_md5 {
+            return None;
+        }
+    } else if entry.stats_modified_ts != descriptor.stats_modified_ts {
+        return None;
+    }
+
+    Some(entry)
+}
+
+pub(crate) fn save_cached_cloud_stats_at_dir(cache_dir: &Path, entry: &CachedCloudStatsEntry) {
+    if entry.account_fingerprint.trim().is_empty()
+        || entry.account_id == 0
+        || is_system_app_id(entry.app_id)
+    {
+        return;
+    }
+    let _ = fs::create_dir_all(cache_dir);
+    let path = cloud_stats_cache_file_path(cache_dir, entry.account_id, entry.app_id);
+    let Ok(json) = serde_json::to_string_pretty(entry) else {
+        return;
+    };
+    let tmp_path = path.with_extension("json.tmp");
+    if fs::write(&tmp_path, json.as_bytes()).is_ok() {
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(&path, json.as_bytes());
+            }
+        }
+    } else {
+        let _ = fs::write(&path, json.as_bytes());
+    }
+}
+
+fn cloud_only_saves_only_dto(
+    app_id: u32,
+    account_id: u32,
+    from_cache: bool,
+    stats_updated_at: Option<u64>,
+) -> GameAchievementsManagerDto {
+    GameAchievementsManagerDto {
+        app_id,
+        account_id,
+        is_official: false,
+        origin: "cloud".to_string(),
+        steam_running: false,
+        is_game_running: false,
+        data_source: "cloud_stats_json".to_string(),
+        schema_status: "cloud_saves_only".to_string(),
+        total: 0,
+        unlocked: 0,
+        achievements: Vec::new(),
+        stats: Vec::new(),
+        error: None,
+        read_only: true,
+        cloud_only: true,
+        cloud_backup_kind: Some("saves_only".to_string()),
+        from_cache,
+        rate_limited: false,
+        retry_after_ms: None,
+        stats_updated_at,
+    }
+}
+
+fn cloud_only_rate_limited_dto(
+    app_id: u32,
+    account_id: u32,
+    rem_ms: u64,
+    is_pt: bool,
+) -> GameAchievementsManagerDto {
+    GameAchievementsManagerDto {
+        app_id,
+        account_id,
+        is_official: false,
+        origin: "cloud".to_string(),
+        steam_running: false,
+        is_game_running: false,
+        data_source: "cloud_stats_json".to_string(),
+        schema_status: "rate_limited".to_string(),
+        total: 0,
+        unlocked: 0,
+        achievements: Vec::new(),
+        stats: Vec::new(),
+        error: Some(rate_limit_pause_message(is_pt, rem_ms)),
+        read_only: true,
+        cloud_only: true,
+        cloud_backup_kind: None,
+        from_cache: false,
+        rate_limited: true,
+        retry_after_ms: Some(rem_ms),
+        stats_updated_at: None,
+    }
+}
+
+fn cloud_only_error_dto(
+    app_id: u32,
+    account_id: u32,
+    error_msg: String,
+) -> GameAchievementsManagerDto {
+    GameAchievementsManagerDto {
+        app_id,
+        account_id,
+        is_official: false,
+        origin: "cloud".to_string(),
+        steam_running: false,
+        is_game_running: false,
+        data_source: "cloud_stats_json".to_string(),
+        schema_status: "error".to_string(),
+        total: 0,
+        unlocked: 0,
+        achievements: Vec::new(),
+        stats: Vec::new(),
+        error: Some(error_msg),
+        read_only: true,
+        cloud_only: true,
+        cloud_backup_kind: None,
+        from_cache: false,
+        rate_limited: false,
+        retry_after_ms: None,
+        stats_updated_at: None,
+    }
+}
+
+fn friendly_cloud_stats_error(is_pt: bool, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("auth_expired") || lower.contains("unauthorized") || lower.contains("401") {
+        if is_pt {
+            "Sua sessão do Google Drive expirou. Reconecte o Google Drive nas Configurações para consultar backups na nuvem.".to_string()
+        } else {
+            "Your Google Drive session has expired. Reconnect Google Drive in Settings to view cloud backups.".to_string()
+        }
+    } else if lower.contains("invalid_json") || lower.contains("corrupt") || lower.contains("utf8")
+    {
+        if is_pt {
+            "O arquivo de conquistas/estatísticas deste backup na nuvem está ilegível ou corrompido.".to_string()
+        } else {
+            "The achievements/stats file in this cloud backup is unreadable or corrupted.".to_string()
+        }
+    } else if is_pt {
+        "Não foi possível baixar os dados de conquistas e estatísticas do Google Drive. Verifique sua conexão e tente novamente.".to_string()
+    } else {
+        "Could not download achievements and stats data from Google Drive. Check your connection and try again.".to_string()
+    }
+}
+
+pub(crate) fn build_cloud_only_dto_from_stats_data(
+    app_id: u32,
+    account_id: u32,
+    stats_data: &GameStatsData,
+    lang_param: &str,
+    from_cache: bool,
+) -> GameAchievementsManagerDto {
+    let stats_updated_at = (stats_data.updated_at > 0).then_some(stats_data.updated_at);
+
+    let parsed_schema_opt = stats_data
+        .schema_b64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(base64_decode)
+        .and_then(|bytes| parse_user_game_stats_schema(&bytes, lang_param).ok())
+        .filter(|s| !s.achievements.is_empty() || !s.stats.is_empty());
+
+    let parsed_lc_opt = stats_data
+        .librarycache_achievements_b64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(base64_decode)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| parse_local_librarycache_achievements(&s));
+
+    // Level 1: Complete backup (valid schema_b64)
+    if let Some(schema) = parsed_schema_opt {
+        let mut ach_states: HashMap<String, (bool, u64)> = HashMap::new();
+        let mut stat_values: HashMap<String, f64> = HashMap::new();
+
+        if let Some(raw_b64) = stats_data
+            .raw_user_game_stats_b64
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(bin_bytes) = base64_decode(raw_b64) {
+                if let Ok(user_state) = read_user_game_stats_bin(&bin_bytes, &schema) {
+                    for (k, (u, ts)) in user_state.achievements {
+                        ach_states.insert(k, (u, ts as u64));
+                    }
+                    for (k, v) in user_state.stats {
+                        stat_values.insert(k, v);
+                    }
+                }
+            }
+        }
+
+        // Merge stats_data.achievements (respecting manual_override and keeping highest unlock_time)
+        for rec in &stats_data.achievements {
+            if rec.id.trim().is_empty() {
+                continue;
+            }
+            if rec.manual_override {
+                ach_states.insert(
+                    rec.id.clone(),
+                    (rec.unlocked, if rec.unlocked { rec.unlock_time } else { 0 }),
+                );
+            } else {
+                match ach_states.get_mut(&rec.id) {
+                    Some(existing) => {
+                        if rec.unlocked {
+                            existing.0 = true;
+                            existing.1 = existing.1.max(rec.unlock_time);
+                        }
+                    }
+                    None => {
+                        ach_states.insert(
+                            rec.id.clone(),
+                            (rec.unlocked, if rec.unlocked { rec.unlock_time } else { 0 }),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Merge stats_data.stats mapped by stat_id -> schema api_name
+        let stat_def_by_id: HashMap<u32, &StatDefinition> =
+            schema.stats.iter().map(|s| (s.stat_id, s)).collect();
+        for rec in &stats_data.stats {
+            if let Some(def) = stat_def_by_id.get(&rec.stat_id) {
+                let val = if rec.is_float || def.stat_type != StatValueType::Integer {
+                    f32::from_bits(rec.value) as f64
+                } else {
+                    (rec.value as i32) as f64
+                };
+                if val.is_finite() {
+                    stat_values.insert(def.api_name.clone(), val);
+                }
+            }
+        }
+
+        // Complement missing unlock_time via librarycache_achievements_b64
+        if let Some((ref lc_map, _)) = parsed_lc_opt {
+            for (api_name, &(lc_unlocked, lc_ts, _hidden)) in lc_map {
+                if !lc_unlocked {
+                    continue;
+                }
+                match ach_states.get_mut(api_name) {
+                    Some(existing) => {
+                        if existing.0 && existing.1 == 0 {
+                            if let Some(t) = lc_ts.filter(|&t| t > 0) {
+                                existing.1 = t;
+                            }
+                        }
+                    }
+                    None => {
+                        ach_states.insert(api_name.clone(), (true, lc_ts.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+
+        let (achievements, stats) =
+            build_managed_items_from_schema(app_id, &schema, &ach_states, &stat_values);
+        let total = achievements.len();
+        let unlocked = achievements.iter().filter(|a| a.unlocked).count();
+
+        return GameAchievementsManagerDto {
+            app_id,
+            account_id,
+            is_official: false,
+            origin: "cloud".to_string(),
+            steam_running: false,
+            is_game_running: false,
+            data_source: "cloud_stats_json".to_string(),
+            schema_status: "ok".to_string(),
+            total,
+            unlocked,
+            achievements,
+            stats,
+            error: None,
+            read_only: true,
+            cloud_only: true,
+            cloud_backup_kind: Some("complete".to_string()),
+            from_cache,
+            rate_limited: false,
+            retry_after_ms: None,
+            stats_updated_at,
+        };
+    }
+
+    // Level 2: Partial backup (librarycache and/or raw achievements/stats without valid schema_b64)
+    let mut ach_by_id: HashMap<String, ManagedAchievementItemDto> = HashMap::new();
+    if let Some((_, lc_entries)) = parsed_lc_opt {
+        for entry in lc_entries {
+            if entry.strID.trim().is_empty() {
+                continue;
+            }
+            let is_unlocked = entry.bAchieved.unwrap_or(false);
+            let raw_icon = entry.get_icon_raw().unwrap_or_default();
+            let raw_gray = entry
+                .get_icon_gray_raw()
+                .unwrap_or_else(|| raw_icon.clone());
+            let display_name = entry
+                .strName
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| entry.strID.clone());
+            ach_by_id.insert(
+                entry.strID.clone(),
+                ManagedAchievementItemDto {
+                    name: entry.strID,
+                    display_name,
+                    description: entry.strDescription.unwrap_or_default(),
+                    icon: canonicalize_steam_icon_url(app_id, &raw_icon),
+                    icon_gray: canonicalize_steam_icon_url(app_id, &raw_gray),
+                    unlocked: is_unlocked,
+                    unlock_time: if is_unlocked {
+                        entry.rtUnlocked.filter(|&t| t > 0)
+                    } else {
+                        None
+                    },
+                    hidden: entry.bHidden.unwrap_or(false),
+                    protected: false,
+                    permission: 0,
+                    stat_id: 0,
+                    bit: 0,
+                    progress: None,
+                },
+            );
+        }
+    }
+
+    for rec in &stats_data.achievements {
+        if rec.id.trim().is_empty() {
+            continue;
+        }
+        match ach_by_id.get_mut(&rec.id) {
+            Some(existing) => {
+                if existing.stat_id == 0 {
+                    existing.stat_id = rec.stat_id;
+                    existing.bit = rec.bit;
+                }
+                if rec.manual_override {
+                    existing.unlocked = rec.unlocked;
+                    existing.unlock_time = if rec.unlocked && rec.unlock_time > 0 {
+                        Some(rec.unlock_time)
+                    } else {
+                        None
+                    };
+                } else if rec.unlocked {
+                    existing.unlocked = true;
+                    let best_ts = existing.unlock_time.unwrap_or(0).max(rec.unlock_time);
+                    existing.unlock_time = (best_ts > 0).then_some(best_ts);
+                }
+            }
+            None => {
+                ach_by_id.insert(
+                    rec.id.clone(),
+                    ManagedAchievementItemDto {
+                        name: rec.id.clone(),
+                        display_name: rec.id.clone(),
+                        description: String::new(),
+                        icon: String::new(),
+                        icon_gray: String::new(),
+                        unlocked: rec.unlocked,
+                        unlock_time: if rec.unlocked && rec.unlock_time > 0 {
+                            Some(rec.unlock_time)
+                        } else {
+                            None
+                        },
+                        hidden: false,
+                        protected: false,
+                        permission: 0,
+                        stat_id: rec.stat_id,
+                        bit: rec.bit,
+                        progress: None,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut achievements: Vec<ManagedAchievementItemDto> = ach_by_id.into_values().collect();
+    achievements.sort_by(|a, b| {
+        b.unlocked
+            .cmp(&a.unlocked)
+            .then_with(|| b.unlock_time.unwrap_or(0).cmp(&a.unlock_time.unwrap_or(0)))
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut stats_by_id: HashMap<u32, ManagedStatItemDto> = HashMap::new();
+    for rec in &stats_data.stats {
+        let raw_val = if rec.is_float {
+            f32::from_bits(rec.value) as f64
+        } else {
+            (rec.value as i32) as f64
+        };
+        let current_value = if raw_val.is_finite() { raw_val } else { 0.0 };
+        stats_by_id.insert(
+            rec.stat_id,
+            ManagedStatItemDto {
+                stat_id: rec.stat_id,
+                api_name: format!("stat_{}", rec.stat_id),
+                display_name: format!("Stat #{}", rec.stat_id),
+                stat_type: if rec.is_float {
+                    StatValueType::Float
+                } else {
+                    StatValueType::Integer
+                },
+                current_value,
+                min_val: None,
+                max_val: None,
+                default_val: 0.0,
+                increment_only: false,
+                protected: false,
+                permission: 0,
+            },
+        );
+    }
+    let mut stats: Vec<ManagedStatItemDto> = stats_by_id.into_values().collect();
+    stats.sort_by_key(|s| s.stat_id);
+
+    if !achievements.is_empty() || !stats.is_empty() {
+        let total = achievements.len();
+        let unlocked = achievements.iter().filter(|a| a.unlocked).count();
+        return GameAchievementsManagerDto {
+            app_id,
+            account_id,
+            is_official: false,
+            origin: "cloud".to_string(),
+            steam_running: false,
+            is_game_running: false,
+            data_source: "cloud_stats_json".to_string(),
+            schema_status: "cloud_partial".to_string(),
+            total,
+            unlocked,
+            achievements,
+            stats,
+            error: None,
+            read_only: true,
+            cloud_only: true,
+            cloud_backup_kind: Some("partial".to_string()),
+            from_cache,
+            rate_limited: false,
+            retry_after_ms: None,
+            stats_updated_at,
+        };
+    }
+
+    // Level 3: Saves-only backup
+    cloud_only_saves_only_dto(app_id, account_id, from_cache, stats_updated_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_cloud_only_achievements_with_ops<FDownload, FRefreshDesc>(
+    app_id: u32,
+    account_id: u32,
+    steam_path: &Path,
+    cache_dir: &Path,
+    account_fingerprint: &str,
+    lang: Option<&str>,
+    force_refresh: bool,
+    initial_descriptor: Option<CloudStatsDescriptor>,
+    rate_limit_remaining_ms: Option<u64>,
+    mut refresh_descriptor: FRefreshDesc,
+    mut download_file: FDownload,
+) -> GameAchievementsManagerDto
+where
+    FDownload: FnMut(&str) -> DriveListStatus<Vec<u8>>,
+    FRefreshDesc: FnMut() -> Result<Option<CloudStatsDescriptor>, (bool, Option<u64>, String)>,
+{
+    let is_pt = resolve_is_pt(steam_path, lang);
+    let lang_param = if is_pt { "brazilian" } else { "english" };
+
+    if is_system_app_id(app_id) {
+        let msg = if is_pt {
+            format!(
+                "O AppID {} é um AppID interno protegido da Steam/Valve e não pode ser consultado.",
+                app_id
+            )
+        } else {
+            format!(
+                "AppID {} is a protected Steam/Valve system AppID and cannot be inspected.",
+                app_id
+            )
+        };
+        return cloud_only_error_dto(app_id, account_id, msg);
+    }
+
+    if account_id == 0 {
+        let msg = if is_pt {
+            "Conta Steam não identificada para consultar o backup na nuvem.".to_string()
+        } else {
+            "Steam account not identified to inspect the cloud backup.".to_string()
+        };
+        return cloud_only_error_dto(app_id, 0, msg);
+    }
+
+    let need_descriptor_refresh = !matches!(
+        initial_descriptor,
+        Some(ref desc) if desc.stats_meta_checked && !force_refresh
+    );
+
+    let descriptor = if !need_descriptor_refresh {
+        initial_descriptor
+    } else if let Some(rem_ms) = rate_limit_remaining_ms {
+        if initial_descriptor
+            .as_ref()
+            .map(|d| d.stats_meta_checked)
+            .unwrap_or(false)
+        {
+            initial_descriptor
+        } else {
+            return cloud_only_rate_limited_dto(app_id, account_id, rem_ms, is_pt);
+        }
+    } else {
+        match refresh_descriptor() {
+            Ok(desc_opt) => desc_opt,
+            Err((true, rem_opt, _detail)) => {
+                let rem_ms = rem_opt.unwrap_or(15_000);
+                return cloud_only_rate_limited_dto(app_id, account_id, rem_ms, is_pt);
+            }
+            Err((false, _, detail)) => {
+                return cloud_only_error_dto(
+                    app_id,
+                    account_id,
+                    friendly_cloud_stats_error(is_pt, &detail),
+                );
+            }
+        }
+    };
+
+    let Some(desc) = descriptor else {
+        return cloud_only_saves_only_dto(app_id, account_id, false, None);
+    };
+
+    let stats_file_id = match desc.stats_file_id.as_deref().map(str::trim) {
+        Some(fid) if desc.has_stats && !fid.is_empty() => fid.to_string(),
+        _ => return cloud_only_saves_only_dto(app_id, account_id, false, None),
+    };
+
+    // Cache hit check (also works during rate-limit pause!)
+    if !force_refresh || rate_limit_remaining_ms.is_some() {
+        if let Some(cached) =
+            load_cached_cloud_stats_at_dir(cache_dir, account_fingerprint, &desc)
+        {
+            if let Ok(stats_data) = serde_json::from_str::<GameStatsData>(&cached.raw_stats_json) {
+                return build_cloud_only_dto_from_stats_data(
+                    app_id,
+                    account_id,
+                    &stats_data,
+                    lang_param,
+                    true,
+                );
+            }
+        }
+    }
+
+    if let Some(rem_ms) = rate_limit_remaining_ms {
+        return cloud_only_rate_limited_dto(app_id, account_id, rem_ms, is_pt);
+    }
+
+    match download_file(&stats_file_id) {
+        DriveListStatus::Ok(bytes) => {
+            let Ok(raw_json) = String::from_utf8(bytes) else {
+                return cloud_only_error_dto(
+                    app_id,
+                    account_id,
+                    friendly_cloud_stats_error(is_pt, "utf8"),
+                );
+            };
+            let Ok(stats_data) = serde_json::from_str::<GameStatsData>(&raw_json) else {
+                return cloud_only_error_dto(
+                    app_id,
+                    account_id,
+                    friendly_cloud_stats_error(is_pt, "invalid_json"),
+                );
+            };
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let entry = CachedCloudStatsEntry {
+                schema_version: CLOUD_STATS_CACHE_SCHEMA_VERSION,
+                account_fingerprint: account_fingerprint.to_string(),
+                account_id,
+                app_id,
+                stats_file_id,
+                stats_md5: desc.stats_md5.clone(),
+                stats_modified_ts: desc.stats_modified_ts,
+                cached_at_ts: now_ts,
+                raw_stats_json: raw_json,
+            };
+            save_cached_cloud_stats_at_dir(cache_dir, &entry);
+            build_cloud_only_dto_from_stats_data(app_id, account_id, &stats_data, lang_param, false)
+        }
+        DriveListStatus::AuthExpired => cloud_only_error_dto(
+            app_id,
+            account_id,
+            friendly_cloud_stats_error(is_pt, "auth_expired"),
+        ),
+        DriveListStatus::Error(detail) => {
+            if is_rate_limited_diagnostic(&detail) {
+                let rem_ms = current_global_rate_limit_ms().unwrap_or(15_000);
+                cloud_only_rate_limited_dto(app_id, account_id, rem_ms, is_pt)
+            } else {
+                cloud_only_error_dto(
+                    app_id,
+                    account_id,
+                    friendly_cloud_stats_error(is_pt, &detail),
+                )
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_cloud_only_achievements(
+    app_id: u32,
+    account_id: Option<u32>,
+    steam_dir: Option<String>,
+    vault_dir: Option<String>,
+    lang: Option<String>,
+    force_refresh: Option<bool>,
+) -> GameAchievementsManagerDto {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_dir = steam_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(load_preferred_steam_dir);
+        let v_dir = vault_dir
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| detect_default_vault_dir(None).to_string_lossy().into_owned());
+        let steam_path = Path::new(&s_dir);
+        let vault_path = Path::new(&v_dir);
+        let is_pt = resolve_is_pt(steam_path, lang.as_deref());
+
+        let effective_account = account_id
+            .filter(|&a| a > 0)
+            .unwrap_or_else(|| resolve_target_steam_account(steam_path, vault_path, None));
+
+        if is_system_app_id(app_id) {
+            return load_cloud_only_achievements_with_ops(
+                app_id,
+                effective_account,
+                steam_path,
+                &get_cloud_stats_cache_dir(),
+                "",
+                lang.as_deref(),
+                false,
+                None,
+                None,
+                || Ok(None),
+                |_| DriveListStatus::Error("unreachable".to_string()),
+            );
+        }
+
+        let Some(token_path) = crate::orphans::find_or_create_gdrive_token_file(steam_path) else {
+            let msg = if is_pt {
+                "Google Drive não conectado.".to_string()
+            } else {
+                "Google Drive not connected.".to_string()
+            };
+            return cloud_only_error_dto(app_id, effective_account, msg);
+        };
+
+        let fp = compute_account_fingerprint(&token_path).unwrap_or_default();
+        let initial_descriptor =
+            lookup_cloud_stats_descriptor(steam_path, effective_account, app_id);
+        let cache_dir = get_cloud_stats_cache_dir();
+        let rl_rem = current_global_rate_limit_ms();
+        let opts = DriveRequestOptions::interactive();
+
+        let token_path_ref = &token_path;
+        let fp_ref = fp.as_str();
+
+        let force_refresh_flag = force_refresh.unwrap_or(false);
+        load_cloud_only_achievements_with_ops(
+            app_id,
+            effective_account,
+            steam_path,
+            &cache_dir,
+            fp_ref,
+            lang.as_deref(),
+            force_refresh_flag,
+            initial_descriptor,
+            rl_rem,
+            || {
+                let _gate = gui_cloud_inspect_gate()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rem) = current_global_rate_limit_ms() {
+                    return Err((true, Some(rem), "rate_limit_cooldown".to_string()));
+                }
+                let access_token = match get_access_token_checked_with_options(token_path_ref, opts)
+                {
+                    DriveTokenStatus::Valid(tok) => tok,
+                    DriveTokenStatus::AuthExpired => {
+                        return Err((false, None, "auth_expired".to_string()));
+                    }
+                    DriveTokenStatus::NotConfigured => {
+                        return Err((false, None, "not_connected".to_string()));
+                    }
+                    DriveTokenStatus::NetworkError => {
+                        let is_rl = current_global_rate_limit_ms().is_some();
+                        let rem = if is_rl {
+                            Some(current_global_rate_limit_ms().unwrap_or(15_000))
+                        } else {
+                            None
+                        };
+                        return Err((is_rl, rem, "network_error".to_string()));
+                    }
+                };
+                refresh_cloud_stats_descriptor_from_snapshot(
+                    steam_path,
+                    vault_path,
+                    &access_token,
+                    (!fp_ref.is_empty()).then_some(fp_ref),
+                    effective_account,
+                    app_id,
+                    force_refresh_flag,
+                )
+            },
+            |file_id| {
+                let _gate = gui_cloud_inspect_gate()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rem) = current_global_rate_limit_ms() {
+                    return DriveListStatus::Error(format!(
+                        "rate_limit_cooldown retry_after={}s",
+                        rem.div_ceil(1_000).max(1)
+                    ));
+                }
+                let access_token = match get_access_token_checked_with_options(token_path_ref, opts)
+                {
+                    DriveTokenStatus::Valid(tok) => tok,
+                    DriveTokenStatus::AuthExpired => return DriveListStatus::AuthExpired,
+                    DriveTokenStatus::NotConfigured => {
+                        return DriveListStatus::Error("not_connected".to_string());
+                    }
+                    DriveTokenStatus::NetworkError => {
+                        if let Some(rem) = current_global_rate_limit_ms() {
+                            return DriveListStatus::Error(format!(
+                                "rate_limit_cooldown retry_after={}s",
+                                rem.div_ceil(1_000).max(1)
+                            ));
+                        }
+                        return DriveListStatus::Error("network_error".to_string());
+                    }
+                };
+                download_drive_file_status_with_options(&access_token, file_id, opts)
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|e| cloud_only_error_dto(app_id, account_id.unwrap_or(0), e.to_string()))
 }
 
 #[tauri::command]
@@ -4332,6 +5371,899 @@ mod tests {
         assert_eq!(res.updated_achievements.len(), 1);
         assert_eq!(res.updated_achievements[0].name, "ACH_DIRECT");
         assert!(res.updated_achievements[0].unlocked);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-02 (N9): Complete cloud backup parses translated names (pt-BR/en-US), icons, spoilers,
+    // unlock_time, progress bar, and stats in strict read-only mode.
+    #[test]
+    fn test_n9_complete_backup_parses_translated_names_icons_spoilers_progress_and_stats() {
+        let app_id = 555100u32;
+        let account_id = 12345u32;
+        let schema_bytes = build_schema_with_progress_hidden_protected(app_id);
+
+        let base_stats_for_bin = GameStatsData {
+            app_id,
+            account_id,
+            stats: vec![StatRecord {
+                stat_id: 1,
+                value: 32,
+                is_float: false,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            achievements: vec![AchievementUnlockRecord {
+                id: "ACH_OPEN".to_string(),
+                stat_id: 80,
+                bit: 0,
+                unlocked: true,
+                unlock_time: 1_710_000_123,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            ..Default::default()
+        };
+        let base_bin = export_user_game_stats_bin(&base_stats_for_bin);
+
+        let stats_data = GameStatsData {
+            app_id,
+            account_id,
+            playtime_minutes: 240,
+            playtime_windows: 240,
+            last_played_ts: 1_710_000_500,
+            stats: vec![StatRecord {
+                stat_id: 1,
+                value: 35,
+                is_float: false,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            achievements: vec![
+                AchievementUnlockRecord {
+                    id: "ACH_OPEN".to_string(),
+                    stat_id: 80,
+                    bit: 0,
+                    unlocked: true,
+                    unlock_time: 1_710_000_200,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+                AchievementUnlockRecord {
+                    id: "ACH_SECRET".to_string(),
+                    stat_id: 80,
+                    bit: 1,
+                    unlocked: false,
+                    unlock_time: 0,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+            ],
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            raw_user_game_stats_b64: Some(base64_encode(&base_bin)),
+            librarycache_achievements_b64: None,
+            updated_at: 1_710_000_999,
+            manual_revision: 0,
+            stats_bin_mtime: 1_710_000_500,
+        };
+
+        let dto_pt =
+            build_cloud_only_dto_from_stats_data(app_id, account_id, &stats_data, "brazilian", false);
+        assert!(dto_pt.read_only);
+        assert!(dto_pt.cloud_only);
+        assert!(!dto_pt.is_official);
+        assert_eq!(dto_pt.origin, "cloud");
+        assert_eq!(dto_pt.schema_status, "ok");
+        assert_eq!(dto_pt.cloud_backup_kind.as_deref(), Some("complete"));
+        assert_eq!(dto_pt.stats_updated_at, Some(1_710_000_999));
+        assert!(!dto_pt.from_cache);
+        assert!(dto_pt.error.is_none());
+        assert_eq!(dto_pt.total, 3);
+        assert_eq!(dto_pt.unlocked, 1);
+
+        let open_pt = dto_pt
+            .achievements
+            .iter()
+            .find(|a| a.name == "ACH_OPEN")
+            .expect("ACH_OPEN");
+        assert_eq!(open_pt.display_name, "Colecionador");
+        assert!(open_pt.unlocked);
+        assert_eq!(open_pt.unlock_time, Some(1_710_000_200));
+        assert!(open_pt.icon.contains("open.jpg"));
+        let prog = open_pt.progress.as_ref().expect("progress bar");
+        assert_eq!(prog.stat_name, "STAT_GEMS");
+        assert_eq!(prog.max, 50.0);
+        assert_eq!(prog.current_value, 35.0);
+
+        let secret_pt = dto_pt
+            .achievements
+            .iter()
+            .find(|a| a.name == "ACH_SECRET")
+            .expect("ACH_SECRET");
+        assert!(secret_pt.hidden);
+        assert!(!secret_pt.unlocked);
+
+        assert_eq!(dto_pt.stats.len(), 1);
+        assert_eq!(dto_pt.stats[0].api_name, "STAT_GEMS");
+        assert_eq!(dto_pt.stats[0].current_value, 35.0);
+
+        // Same stats_data re-parsed in en-US must produce English names
+        let dto_en =
+            build_cloud_only_dto_from_stats_data(app_id, account_id, &stats_data, "english", true);
+        assert!(dto_en.from_cache);
+        let open_en = dto_en
+            .achievements
+            .iter()
+            .find(|a| a.name == "ACH_OPEN")
+            .unwrap();
+        assert_eq!(open_en.display_name, "Collector");
+    }
+
+    // S-03 (N9): Partial backup without schema_b64 degrades gracefully with librarycache and raw records.
+    #[test]
+    fn test_n9_partial_backup_degrades_gracefully_with_librarycache_and_raw_records() {
+        let app_id = 555200u32;
+        let account_id = 12345u32;
+
+        // Case A: librarycache_achievements_b64 present, schema_b64 absent
+        let lc_json = serde_json::json!([
+            ["achievements", {
+                "data": {
+                    "vecHighlight": [
+                        {
+                            "strID": "ACH_LC_1",
+                            "strName": "First Steps",
+                            "strDescription": "Finish the tutorial",
+                            "strImage": "lc1.jpg",
+                            "bAchieved": true,
+                            "rtUnlocked": 1700001111u64,
+                            "bHidden": false
+                        }
+                    ],
+                    "vecUnachieved": [
+                        {
+                            "strID": "ACH_LC_2",
+                            "strName": "Hidden Boss",
+                            "strDescription": "Defeat the secret boss",
+                            "bAchieved": false,
+                            "bHidden": true
+                        }
+                    ]
+                }
+            }]
+        ]);
+        let stats_lc = GameStatsData {
+            app_id,
+            account_id,
+            librarycache_achievements_b64: Some(base64_encode(lc_json.to_string().as_bytes())),
+            achievements: vec![AchievementUnlockRecord {
+                id: "ACH_RAW_EXTRA".to_string(),
+                stat_id: 80,
+                bit: 5,
+                unlocked: true,
+                unlock_time: 1_700_002_222,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            stats: vec![StatRecord {
+                stat_id: 7,
+                value: 42,
+                is_float: false,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            ..Default::default()
+        };
+
+        let dto_lc =
+            build_cloud_only_dto_from_stats_data(app_id, account_id, &stats_lc, "english", false);
+        assert!(dto_lc.read_only);
+        assert!(dto_lc.cloud_only);
+        assert_eq!(dto_lc.schema_status, "cloud_partial");
+        assert_eq!(dto_lc.cloud_backup_kind.as_deref(), Some("partial"));
+        assert_eq!(dto_lc.total, 3);
+        assert_eq!(dto_lc.unlocked, 2);
+        let lc1 = dto_lc.achievements.iter().find(|a| a.name == "ACH_LC_1").unwrap();
+        assert_eq!(lc1.display_name, "First Steps");
+        assert!(lc1.unlocked);
+        assert_eq!(lc1.unlock_time, Some(1_700_001_111));
+        let extra = dto_lc
+            .achievements
+            .iter()
+            .find(|a| a.name == "ACH_RAW_EXTRA")
+            .unwrap();
+        assert_eq!(extra.display_name, "ACH_RAW_EXTRA");
+        assert!(extra.unlocked);
+        assert_eq!(dto_lc.stats.len(), 1);
+        assert_eq!(dto_lc.stats[0].api_name, "stat_7");
+        assert_eq!(dto_lc.stats[0].display_name, "Stat #7");
+        assert_eq!(dto_lc.stats[0].current_value, 42.0);
+
+        // Case B: only raw achievements & float stat (no schema, no librarycache)
+        let stats_raw = GameStatsData {
+            app_id,
+            account_id,
+            achievements: vec![AchievementUnlockRecord {
+                id: "RAW_ACH_0".to_string(),
+                stat_id: 10,
+                bit: 0,
+                unlocked: true,
+                unlock_time: 1_705_000_000,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            stats: vec![StatRecord {
+                stat_id: 3,
+                value: 12.5f32.to_bits(),
+                is_float: true,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            ..Default::default()
+        };
+        let dto_raw =
+            build_cloud_only_dto_from_stats_data(app_id, account_id, &stats_raw, "brazilian", false);
+        assert!(dto_raw.read_only);
+        assert_eq!(dto_raw.schema_status, "cloud_partial");
+        assert_eq!(dto_raw.cloud_backup_kind.as_deref(), Some("partial"));
+        assert_eq!(dto_raw.total, 1);
+        assert_eq!(dto_raw.unlocked, 1);
+        assert_eq!(dto_raw.stats[0].stat_type, StatValueType::Float);
+        assert!((dto_raw.stats[0].current_value - 12.5).abs() < 1e-5);
+    }
+
+    // S-04 (N9): Saves-only backup returns informative empty state with 0 downloads and no error.
+    #[test]
+    fn test_n9_saves_only_backup_returns_informative_empty_state_with_zero_downloads() {
+        let (root, steam, _vault) = make_temp_env("n9_s04");
+        let cache_dir = root.join("cloud_stats_cache");
+        let app_id = 555300u32;
+        let account_id = 12345u32;
+
+        // 1) Descriptor already confirms has_stats=false, stats_meta_checked=true -> 0 downloads
+        let desc = CloudStatsDescriptor {
+            account_id,
+            app_id,
+            folder_id: "f_555300".to_string(),
+            has_stats: false,
+            stats_file_id: None,
+            stats_md5: None,
+            stats_modified_ts: None,
+            stats_meta_checked: true,
+        };
+        let mut dl_calls = 0usize;
+        let dto = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            "fp_s04",
+            Some("pt-BR"),
+            false,
+            Some(desc),
+            None,
+            || panic!("must not refresh when stats_meta_checked is true"),
+            |_| {
+                dl_calls += 1;
+                DriveListStatus::Ok(Vec::new())
+            },
+        );
+        assert_eq!(dl_calls, 0);
+        assert!(dto.read_only);
+        assert!(dto.cloud_only);
+        assert_eq!(dto.schema_status, "cloud_saves_only");
+        assert_eq!(dto.cloud_backup_kind.as_deref(), Some("saves_only"));
+        assert!(dto.error.is_none());
+
+        // 2) stats.json containing only playtime (no schema/achievements/stats) -> saves_only
+        let playtime_only = GameStatsData {
+            app_id,
+            account_id,
+            playtime_minutes: 90,
+            ..Default::default()
+        };
+        let dto_pt_only = build_cloud_only_dto_from_stats_data(
+            app_id,
+            account_id,
+            &playtime_only,
+            "english",
+            false,
+        );
+        assert_eq!(dto_pt_only.schema_status, "cloud_saves_only");
+        assert_eq!(dto_pt_only.cloud_backup_kind.as_deref(), Some("saves_only"));
+        assert!(dto_pt_only.error.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-05 (N9): On-demand cache hit, offline language re-parse (0 HTTP), MD5 invalidation,
+    // vault isolation, and cache preservation on corrupt/network errors.
+    #[test]
+    fn test_n9_on_demand_cache_hit_invalidation_on_md5_change_and_vault_isolation() {
+        let (root, steam, vault) = make_temp_env("n9_s05");
+        let cache_dir = root.join("cloud_stats_cache");
+        let app_id = 555400u32;
+        let account_id = 12345u32;
+        let fp = "fp_s05_account";
+        let schema_bytes = build_schema_with_progress_hidden_protected(app_id);
+
+        let v1_data = GameStatsData {
+            app_id,
+            account_id,
+            achievements: vec![AchievementUnlockRecord {
+                id: "ACH_OPEN".to_string(),
+                stat_id: 80,
+                bit: 0,
+                unlocked: true,
+                unlock_time: 1_710_000_100,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            updated_at: 1_710_000_100,
+            ..Default::default()
+        };
+        let v1_bytes = serde_json::to_vec(&v1_data).unwrap();
+
+        let v2_data = GameStatsData {
+            app_id,
+            account_id,
+            achievements: vec![
+                AchievementUnlockRecord {
+                    id: "ACH_OPEN".to_string(),
+                    stat_id: 80,
+                    bit: 0,
+                    unlocked: true,
+                    unlock_time: 1_710_000_100,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+                AchievementUnlockRecord {
+                    id: "ACH_SECRET".to_string(),
+                    stat_id: 80,
+                    bit: 1,
+                    unlocked: true,
+                    unlock_time: 1_710_000_900,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+            ],
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            updated_at: 1_710_000_900,
+            ..Default::default()
+        };
+        let v2_bytes = serde_json::to_vec(&v2_data).unwrap();
+
+        let desc_v1 = CloudStatsDescriptor {
+            account_id,
+            app_id,
+            folder_id: "f_555400".to_string(),
+            has_stats: true,
+            stats_file_id: Some("file_v1".to_string()),
+            stats_md5: Some("md5_v1".to_string()),
+            stats_modified_ts: Some(1_710_000_100),
+            stats_meta_checked: true,
+        };
+
+        // 1st open -> downloads once and caches in cloud_stats_cache/
+        let mut downloads = 0usize;
+        let first = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("pt-BR"),
+            false,
+            Some(desc_v1.clone()),
+            None,
+            || panic!("no refresh needed"),
+            |_| {
+                downloads += 1;
+                DriveListStatus::Ok(v1_bytes.clone())
+            },
+        );
+        assert_eq!(downloads, 1);
+        assert!(!first.from_cache);
+        assert_eq!(first.unlocked, 1);
+        assert_eq!(
+            first.achievements.iter().find(|a| a.name == "ACH_OPEN").unwrap().display_name,
+            "Colecionador"
+        );
+        assert!(cache_dir.join(format!("{}_{}.json", account_id, app_id)).is_file());
+        // Vault MUST remain completely untouched!
+        assert!(
+            fs::read_dir(&vault).unwrap().next().is_none(),
+            "ChronoKeepVault must remain 100% untouched"
+        );
+
+        // 2nd open with same MD5 and different language (pt-BR -> en-US) -> 0 downloads, re-translated!
+        let second = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc_v1.clone()),
+            None,
+            || panic!("no refresh needed"),
+            |_| {
+                downloads += 1;
+                DriveListStatus::Ok(v1_bytes.clone())
+            },
+        );
+        assert_eq!(downloads, 1, "cache hit must make 0 downloads");
+        assert!(second.from_cache);
+        assert_eq!(
+            second.achievements.iter().find(|a| a.name == "ACH_OPEN").unwrap().display_name,
+            "Collector"
+        );
+
+        // Transient error / corrupt JSON on forced refresh must NOT destroy valid cache
+        let mut corrupt_refresh_calls = 0usize;
+        let corrupt = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            true,
+            Some(desc_v1.clone()),
+            None,
+            || {
+                corrupt_refresh_calls += 1;
+                Ok(Some(desc_v1.clone()))
+            },
+            |_| DriveListStatus::Ok(b"{not valid json".to_vec()),
+        );
+        assert_eq!(
+            corrupt_refresh_calls, 1,
+            "force_refresh=true must refresh descriptor from snapshot even when stats_meta_checked=true"
+        );
+        assert_eq!(corrupt.schema_status, "error");
+        let after_corrupt = load_cached_cloud_stats_at_dir(&cache_dir, fp, &desc_v1);
+        assert!(after_corrupt.is_some(), "valid cache must survive corrupt download");
+
+        // force_refresh=true on a game previously cached as saves_only must discover new stats.json
+        let desc_saves_only = CloudStatsDescriptor {
+            account_id,
+            app_id,
+            folder_id: "f_555400".to_string(),
+            has_stats: false,
+            stats_file_id: None,
+            stats_md5: None,
+            stats_modified_ts: None,
+            stats_meta_checked: true,
+        };
+        let mut saves_to_complete_refreshes = 0usize;
+        let upgraded = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            true,
+            Some(desc_saves_only),
+            None,
+            || {
+                saves_to_complete_refreshes += 1;
+                Ok(Some(desc_v1.clone()))
+            },
+            |_| {
+                downloads += 1;
+                DriveListStatus::Ok(v1_bytes.clone())
+            },
+        );
+        assert_eq!(saves_to_complete_refreshes, 1);
+        assert_eq!(upgraded.schema_status, "ok");
+        assert_eq!(upgraded.cloud_backup_kind.as_deref(), Some("complete"));
+        assert_eq!(downloads, 2);
+
+        // MD5 changes -> invalidates cache and triggers next download
+        let desc_v2 = CloudStatsDescriptor {
+            stats_md5: Some("md5_v2".to_string()),
+            stats_modified_ts: Some(1_710_000_900),
+            ..desc_v1
+        };
+        let third = load_cloud_only_achievements_with_ops(
+            app_id,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc_v2),
+            None,
+            || panic!("no refresh needed"),
+            |_| {
+                downloads += 1;
+                DriveListStatus::Ok(v2_bytes.clone())
+            },
+        );
+        assert_eq!(downloads, 3, "MD5 change must trigger new download");
+        assert!(!third.from_cache);
+        assert_eq!(third.unlocked, 2);
+        assert!(
+            fs::read_dir(&vault).unwrap().next().is_none(),
+            "ChronoKeepVault must still be untouched"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-06 (N9): Rate limit blocks uncached downloads with 0 HTTP calls, while cached games still open.
+    #[test]
+    fn test_n9_rate_limit_blocks_uncached_download_and_allows_cached_read() {
+        let (root, steam, _vault) = make_temp_env("n9_s06");
+        let cache_dir = root.join("cloud_stats_cache");
+        let app_uncached = 555501u32;
+        let app_cached = 555502u32;
+        let account_id = 12345u32;
+        let fp = "fp_s06";
+
+        let desc_uncached = CloudStatsDescriptor {
+            account_id,
+            app_id: app_uncached,
+            folder_id: "f_uncached".to_string(),
+            has_stats: true,
+            stats_file_id: Some("fid_uncached".to_string()),
+            stats_md5: Some("md5_u".to_string()),
+            stats_modified_ts: Some(1_700_000_000),
+            stats_meta_checked: true,
+        };
+
+        let http_calls = AtomicUsize::new(0);
+        let blocked = load_cloud_only_achievements_with_ops(
+            app_uncached,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("pt-BR"),
+            false,
+            Some(desc_uncached),
+            Some(25_000),
+            || {
+                http_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            |_| {
+                http_calls.fetch_add(1, Ordering::SeqCst);
+                DriveListStatus::Ok(Vec::new())
+            },
+        );
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(blocked.schema_status, "rate_limited");
+        assert!(blocked.rate_limited);
+        assert_eq!(blocked.retry_after_ms, Some(25_000));
+        assert!(blocked.error.as_deref().unwrap_or("").contains("25s"));
+
+        // Seed cache for app_cached and open it DURING rate-limit pause
+        let schema_bytes = build_schema_with_progress_hidden_protected(app_cached);
+        let cached_stats = GameStatsData {
+            app_id: app_cached,
+            account_id,
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            ..Default::default()
+        };
+        let desc_cached = CloudStatsDescriptor {
+            account_id,
+            app_id: app_cached,
+            folder_id: "f_cached".to_string(),
+            has_stats: true,
+            stats_file_id: Some("fid_cached".to_string()),
+            stats_md5: Some("md5_c".to_string()),
+            stats_modified_ts: Some(1_700_000_000),
+            stats_meta_checked: true,
+        };
+        save_cached_cloud_stats_at_dir(
+            &cache_dir,
+            &CachedCloudStatsEntry {
+                schema_version: CLOUD_STATS_CACHE_SCHEMA_VERSION,
+                account_fingerprint: fp.to_string(),
+                account_id,
+                app_id: app_cached,
+                stats_file_id: "fid_cached".to_string(),
+                stats_md5: Some("md5_c".to_string()),
+                stats_modified_ts: Some(1_700_000_000),
+                cached_at_ts: 1_700_000_000,
+                raw_stats_json: serde_json::to_string(&cached_stats).unwrap(),
+            },
+        );
+
+        let served = load_cloud_only_achievements_with_ops(
+            app_cached,
+            account_id,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc_cached),
+            Some(25_000),
+            || {
+                http_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            |_| {
+                http_calls.fetch_add(1, Ordering::SeqCst);
+                DriveListStatus::Ok(Vec::new())
+            },
+        );
+        assert_eq!(http_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(served.schema_status, "ok");
+        assert!(served.from_cache);
+        assert!(!served.rate_limited);
+        assert!(served.read_only);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-07 (N9): Backend blocks all mutations and resets for cloud-only games (pt-BR/en-US,
+    // Steam open & closed) with CloudOnlyReadOnly and 0 side effects; rejects Valve system AppIDs.
+    #[test]
+    fn test_n9_backend_blocks_all_mutations_and_resets_for_cloud_only_games_and_system_app_ids() {
+        let (root, steam, vault) = make_temp_env("n9_s07");
+        let cache_dir = root.join("cloud_stats_cache");
+        let cloud_only_app_id = 555600u32;
+
+        // Verify game has NO local manageable presence
+        assert!(!has_local_manageable_game_presence(
+            &steam,
+            &vault,
+            12345,
+            cloud_only_app_id
+        ));
+
+        for (lang, expected_substr) in [
+            ("pt-BR", "Somente leitura"),
+            ("en-US", "Read-only"),
+        ] {
+            for steam_running in [false, true] {
+                let live_calls = Arc::new(AtomicUsize::new(0));
+                let cloud_calls = Arc::new(AtomicUsize::new(0));
+
+                // 1) apply_game_achievements
+                let l1 = live_calls.clone();
+                let c1 = cloud_calls.clone();
+                let r_ach = apply_game_stats_and_achievements_with_deps(
+                    cloud_only_app_id,
+                    &HashMap::from([("ACH_1".to_string(), true)]),
+                    &HashMap::new(),
+                    None,
+                    true,
+                    &steam,
+                    &vault,
+                    Some(lang),
+                    steam_running,
+                    None,
+                    move |_, _| {
+                        l1.fetch_add(1, Ordering::SeqCst);
+                        panic!("live runner must never be called for cloud-only game")
+                    },
+                    move |_, _, _, _| {
+                        c1.fetch_add(1, Ordering::SeqCst);
+                        panic!("cloud syncer must never be called for cloud-only game")
+                    },
+                );
+                assert!(!r_ach.ok);
+                assert_eq!(r_ach.outcome, "CloudOnlyReadOnly");
+                assert!(!r_ach.vault_synced);
+                assert_eq!(r_ach.cloud_sync_status, "skipped_cloud_only");
+                assert!(r_ach.message.contains(expected_substr));
+
+                // 2) apply_game_stats
+                let l2 = live_calls.clone();
+                let c2 = cloud_calls.clone();
+                let r_stat = apply_game_stats_and_achievements_with_deps(
+                    cloud_only_app_id,
+                    &HashMap::new(),
+                    &HashMap::from([("STAT_1".to_string(), 99.0)]),
+                    None,
+                    true,
+                    &steam,
+                    &vault,
+                    Some(lang),
+                    steam_running,
+                    None,
+                    move |_, _| {
+                        l2.fetch_add(1, Ordering::SeqCst);
+                        panic!("live runner must never be called for cloud-only game")
+                    },
+                    move |_, _, _, _| {
+                        c2.fetch_add(1, Ordering::SeqCst);
+                        panic!("cloud syncer must never be called for cloud-only game")
+                    },
+                );
+                assert!(!r_stat.ok);
+                assert_eq!(r_stat.outcome, "CloudOnlyReadOnly");
+                assert!(!r_stat.vault_synced);
+
+                // 3) reset_game_stats
+                let l3 = live_calls.clone();
+                let c3 = cloud_calls.clone();
+                let r_reset = apply_game_stats_and_achievements_with_deps(
+                    cloud_only_app_id,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    Some(true),
+                    true,
+                    &steam,
+                    &vault,
+                    Some(lang),
+                    steam_running,
+                    None,
+                    move |_, _| {
+                        l3.fetch_add(1, Ordering::SeqCst);
+                        panic!("live runner must never be called for cloud-only game")
+                    },
+                    move |_, _, _, _| {
+                        c3.fetch_add(1, Ordering::SeqCst);
+                        panic!("cloud syncer must never be called for cloud-only game")
+                    },
+                );
+                assert!(!r_reset.ok);
+                assert_eq!(r_reset.outcome, "CloudOnlyReadOnly");
+                assert!(!r_reset.vault_synced);
+                assert_eq!(live_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        // Vault and stats bin must have 0 writes
+        assert!(fs::read_dir(&vault).unwrap().next().is_none());
+        assert!(!user_game_stats_bin_path(&steam, 12345, cloud_only_app_id).exists());
+
+        // Valve internal system AppIDs must be rejected by cloud-only loader (R02)
+        for sys_id in [0u32, 7, 760, 241100, 241300] {
+            let res = load_cloud_only_achievements_with_ops(
+                sys_id,
+                12345,
+                &steam,
+                &cache_dir,
+                "fp_s07",
+                Some("en-US"),
+                false,
+                None,
+                None,
+                || panic!("must not refresh system AppID"),
+                |_| panic!("must not download system AppID"),
+            );
+            assert_eq!(res.schema_status, "error");
+            assert!(res.error.is_some());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // S-08 (N9): Multi-account isolation caches per account_id without cross-account leakage.
+    #[test]
+    fn test_n9_multi_account_isolation_caches_per_account_id() {
+        let (root, steam, _vault) = make_temp_env("n9_s08");
+        let cache_dir = root.join("cloud_stats_cache");
+        let app_id = 555700u32;
+        let fp = "fp_s08";
+        let schema_bytes = build_schema_with_progress_hidden_protected(app_id);
+
+        let acct1_data = GameStatsData {
+            app_id,
+            account_id: 1001,
+            achievements: vec![AchievementUnlockRecord {
+                id: "ACH_OPEN".to_string(),
+                stat_id: 80,
+                bit: 0,
+                unlocked: true,
+                unlock_time: 1_710_000_001,
+                manual_override: false,
+                manual_updated_at: 0,
+            }],
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            ..Default::default()
+        };
+        let acct2_data = GameStatsData {
+            app_id,
+            account_id: 2002,
+            achievements: vec![
+                AchievementUnlockRecord {
+                    id: "ACH_OPEN".to_string(),
+                    stat_id: 80,
+                    bit: 0,
+                    unlocked: true,
+                    unlock_time: 1_710_000_002,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+                AchievementUnlockRecord {
+                    id: "ACH_SECRET".to_string(),
+                    stat_id: 80,
+                    bit: 1,
+                    unlocked: true,
+                    unlock_time: 1_710_000_003,
+                    manual_override: false,
+                    manual_updated_at: 0,
+                },
+            ],
+            schema_b64: Some(base64_encode(&schema_bytes)),
+            ..Default::default()
+        };
+
+        let desc1 = CloudStatsDescriptor {
+            account_id: 1001,
+            app_id,
+            folder_id: "f_1001".to_string(),
+            has_stats: true,
+            stats_file_id: Some("fid_1001".to_string()),
+            stats_md5: Some("md5_1001".to_string()),
+            stats_modified_ts: Some(1_710_000_001),
+            stats_meta_checked: true,
+        };
+        let desc2 = CloudStatsDescriptor {
+            account_id: 2002,
+            app_id,
+            folder_id: "f_2002".to_string(),
+            has_stats: true,
+            stats_file_id: Some("fid_2002".to_string()),
+            stats_md5: Some("md5_2002".to_string()),
+            stats_modified_ts: Some(1_710_000_002),
+            stats_meta_checked: true,
+        };
+
+        let r1 = load_cloud_only_achievements_with_ops(
+            app_id,
+            1001,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc1.clone()),
+            None,
+            || panic!("no refresh"),
+            |_| DriveListStatus::Ok(serde_json::to_vec(&acct1_data).unwrap()),
+        );
+        let r2 = load_cloud_only_achievements_with_ops(
+            app_id,
+            2002,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc2.clone()),
+            None,
+            || panic!("no refresh"),
+            |_| DriveListStatus::Ok(serde_json::to_vec(&acct2_data).unwrap()),
+        );
+
+        assert_eq!(r1.account_id, 1001);
+        assert_eq!(r1.unlocked, 1);
+        assert_eq!(r2.account_id, 2002);
+        assert_eq!(r2.unlocked, 2);
+
+        assert!(cache_dir.join(format!("1001_{}.json", app_id)).is_file());
+        assert!(cache_dir.join(format!("2002_{}.json", app_id)).is_file());
+
+        // Re-reading account 1001 from cache must still return 1 unlocked (no bleed from 2002)
+        let r1_cached = load_cloud_only_achievements_with_ops(
+            app_id,
+            1001,
+            &steam,
+            &cache_dir,
+            fp,
+            Some("en-US"),
+            false,
+            Some(desc1),
+            None,
+            || panic!("no refresh"),
+            |_| panic!("must hit cache"),
+        );
+        assert!(r1_cached.from_cache);
+        assert_eq!(r1_cached.unlocked, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

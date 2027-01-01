@@ -3684,7 +3684,7 @@ input:checked + .slider:before {
 
 .ach-page-origin-toggle {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   background: var(--bg-subtle);
@@ -6230,6 +6230,178 @@ input:checked + .slider:before {
   border-color: rgba(0, 103, 192, 0.45);
   color: var(--accent-color);
 }
+
+/* ==========================================================================
+   N9: Cloud-Only Achievements & Stats Read-Only Viewer (Theme-Safe Fluent)
+   ========================================================================== */
+
+.ach-page-cloud-account-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--card-border);
+}
+
+.ach-page-cloud-account-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ach-page-cloud-account-select {
+  width: 100%;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.ach-badge-origin.cloud {
+  background: color-mix(in srgb, var(--accent-color) 16%, transparent);
+  color: var(--accent-color);
+  border-color: color-mix(in srgb, var(--accent-color) 38%, transparent);
+}
+
+.ach-mode-badge.readonly-cloud {
+  background: color-mix(in srgb, var(--accent-bg) 18%, transparent);
+  color: var(--accent-color);
+  border-color: color-mix(in srgb, var(--accent-color) 42%, transparent);
+}
+
+.ach-cloud-readonly-banner {
+  border-left: 3px solid var(--accent-color);
+  background: color-mix(in srgb, var(--accent-color) 10%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--accent-color) 30%, var(--card-border));
+}
+
+.ach-cloud-partial-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--warning-color) 10%, var(--card-bg));
+  border: 1px solid color-mix(in srgb, var(--warning-color) 32%, var(--card-border));
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.ach-cloud-partial-banner strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--warning-color);
+}
+
+.ach-cloud-saves-only-state,
+.ach-cloud-rate-limit-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 24px;
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  color: var(--text-primary);
+}
+
+.ach-cloud-saves-only-state .ach-cloud-state-icon,
+.ach-cloud-rate-limit-state .ach-cloud-state-icon {
+  font-size: 32px;
+  line-height: 1;
+}
+
+.ach-cloud-saves-only-state h4,
+.ach-cloud-rate-limit-state h4 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ach-cloud-saves-only-state p,
+.ach-cloud-rate-limit-state p {
+  margin: 0;
+  max-width: 460px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.ach-cloud-rate-limit-state {
+  background: color-mix(in srgb, var(--warning-color) 8%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--warning-color) 34%, var(--card-border));
+}
+
+.ach-item-readonly {
+  cursor: default;
+}
+
+.ach-readonly-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--card-border);
+}
+
+.ach-readonly-status-pill.unlocked {
+  background: color-mix(in srgb, var(--success-color) 16%, transparent);
+  color: var(--success-color);
+  border-color: color-mix(in srgb, var(--success-color) 38%, transparent);
+}
+
+.ach-readonly-status-pill.locked {
+  background: var(--bg-subtle-active);
+  color: var(--text-secondary);
+  border-color: var(--card-border-strong);
+}
+
+.stat-readonly-value-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 84px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--card-border);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="light"] .ach-badge-origin.cloud {
+  background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 34%, transparent);
+}
+
+[data-theme="light"] .ach-mode-badge.readonly-cloud {
+  background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 36%, transparent);
+}
+
+[data-theme="light"] .ach-cloud-partial-banner {
+  background: color-mix(in srgb, var(--warning-color) 12%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--warning-color) 38%, var(--card-border));
+}
+
+[data-theme="light"] .ach-cloud-rate-limit-state {
+  background: color-mix(in srgb, var(--warning-color) 10%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--warning-color) 38%, var(--card-border));
+}
+/* === End N9 === */
 
 
 

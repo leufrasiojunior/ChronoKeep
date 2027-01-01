@@ -401,6 +401,7 @@
         cloud_details_state: cloudDetailsState,
         cloud_details_error: raw.cloud_details_error || null,
         cloud_has_cached_details: cloudHasCachedDetails,
+        cloud_has_stats: isCloudSource ? Boolean(raw.has_stats || raw.cloud_has_stats) : false,
         multiple_accounts_entry: Boolean(opts && opts.multipleAccountsEntry),
         cloud_file_count: isCloudSource ? rawFileCount : 0,
         cloud_total_bytes: isCloudSource ? rawTotalBytes : 0,
@@ -529,6 +530,9 @@
 
       if (isCloudSource) {
         existing.has_remote_cloud = true;
+        if (raw.has_stats !== undefined || raw.cloud_has_stats !== undefined) {
+          existing.cloud_has_stats = Boolean(raw.has_stats || raw.cloud_has_stats);
+        }
         const incomingFolderId = raw.folder_id || raw.cloud_folder_id || "";
         if (incomingFolderId) {
           existing.cloud_folder_id = incomingFolderId;
