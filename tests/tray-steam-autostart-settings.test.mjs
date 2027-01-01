@@ -14,6 +14,7 @@ const uiDir = path.join(crGuiDir, "ui");
 function loadSources() {
   return {
     tauriConfSource: fs.readFileSync(path.join(crGuiDir, "tauri.conf.json"), "utf8"),
+    cargoTomlSource: fs.readFileSync(path.join(crGuiDir, "Cargo.toml"), "utf8"),
     htmlSource: fs.readFileSync(path.join(uiDir, "index.html"), "utf8"),
     cssSource: fs.readFileSync(path.join(uiDir, "styles.css"), "utf8"),
     i18nSource: fs.readFileSync(path.join(uiDir, "i18n.js"), "utf8"),
@@ -281,11 +282,13 @@ test("app.js and i18n.js parse with valid JavaScript syntax", () => {
   assert.doesNotThrow(() => new vm.Script(appSource, { filename: "app.js" }));
 });
 
-// S-18: tauri.conf.json sets main window visible: false and preserves version
+// S-18: tauri.conf.json sets main window visible: false and matches cr-gui Cargo.toml version
 test("S-18: tauri.conf.json defines visible:false on main window and preserves version", () => {
-  const { tauriConfSource } = loadSources();
+  const { tauriConfSource, cargoTomlSource } = loadSources();
   const parsed = JSON.parse(tauriConfSource);
-  assert.equal(parsed.version, "1.1.0");
+  const cargoVersionMatch = cargoTomlSource.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(cargoVersionMatch, "crates/cr-gui/Cargo.toml must declare a package version");
+  assert.equal(parsed.version, cargoVersionMatch[1]);
   assert.ok(Array.isArray(parsed.app?.windows) && parsed.app.windows.length >= 1);
   assert.equal(parsed.app.windows[0].title, "ChronoKeep");
   assert.equal(parsed.app.windows[0].visible, false);

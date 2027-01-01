@@ -55,6 +55,19 @@
           <span class="nav-label" data-i18n="nav.games">Jogos</span>
         </button>
 
+        <button class="nav-item" data-page="achievements">
+          <div class="nav-indicator"></div>
+          <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"></path>
+            <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"></path>
+            <path d="M4 22h16"></path>
+            <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"></path>
+            <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"></path>
+            <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"></path>
+          </svg>
+          <span class="nav-label" data-i18n="nav.achievements">Conquistas</span>
+        </button>
+
         <button class="nav-item" data-page="providers">
           <div class="nav-indicator"></div>
           <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1236,6 +1249,49 @@
         </div>
       </section>
 
+      <!-- PAGE: GERENCIADOR DE CONQUISTAS -->
+      <section class="page" id="page-achievements">
+        <div class="page-title-row">
+          <div>
+            <h1 class="page-title" data-i18n="achievements.page_title">Gerenciador de Conquistas</h1>
+            <p class="page-subtitle" data-i18n="achievements.page_subtitle">Visualize, filtre, desbloqueie ou bloqueie conquistas de jogos Tools e Steam Oficiais</p>
+          </div>
+          <div class="page-actions">
+            <button type="button" class="btn btn-secondary" id="btn-refresh-ach-page-games" data-i18n="achievements.btn_refresh">Atualizar</button>
+          </div>
+        </div>
+
+        <div class="ach-page-layout">
+          <aside class="ach-page-sidebar">
+            <div class="ach-page-origin-toggle" id="ach-page-origin-toggle" role="tablist">
+              <button type="button" class="ach-origin-toggle-btn active" data-origin="tools" data-i18n="achievements.toggle_tools">Tools</button>
+              <button type="button" class="ach-origin-toggle-btn" data-origin="official" data-i18n="achievements.toggle_official">Oficiais</button>
+              <button type="button" class="ach-origin-toggle-btn" data-origin="all" data-i18n="achievements.toggle_all">Todos</button>
+            </div>
+            <div class="ach-page-search-box">
+              <input type="text" id="ach-page-game-search" class="text-input" placeholder="Buscar jogo por nome ou AppID..." data-i18n-placeholder="achievements.games_search_placeholder" />
+            </div>
+            <label class="ach-page-show-all-row" data-i18n-title="games.toggle_show_all_title" title="Incluir jogos não instalados">
+              <span class="toggle-switch">
+                <input type="checkbox" id="ach-page-show-all" />
+                <span class="slider"></span>
+              </span>
+              <span class="ach-page-show-all-label" data-i18n="games.toggle_show_all">Mostrar todos os jogos</span>
+            </label>
+            <div id="ach-page-games-list" class="ach-page-games-list"></div>
+          </aside>
+
+          <div class="ach-page-main">
+            <div id="ach-page-empty-selection" class="ach-page-empty-state">
+              <div class="empty-icon">🏆</div>
+              <h3 data-i18n="achievements.select_game_prompt">Selecione um jogo para gerenciar conquistas</h3>
+              <p data-i18n="achievements.select_game_desc">Escolha um jogo Tools ou Steam Oficial na lista à esquerda para visualizar e editar suas conquistas.</p>
+            </div>
+            <div id="ach-page-workspace" class="ach-workspace-host" style="display: none;"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- PAGE 4: LOGS DO SISTEMA -->
       <section class="page" id="page-logs">
         <div class="page-title-row">
@@ -1840,6 +1896,7 @@
             <h2 id="modal-ach-title" class="dialog-title select-text" data-i18n="achievements.title">Conquistas</h2>
             <div class="ach-game-subtitle-row">
               <p id="modal-ach-game-name" class="dialog-subtitle select-text">Nome do Jogo</p>
+              <span id="modal-ach-origin-badge" class="ach-badge-origin tools" style="display: none;">Tools</span>
               <button class="copy-badge-pill btn-copy-ach-appid" id="btn-copy-ach-appid" data-i18n-title="common.copy_appid" title="Copiar AppID">
                 <span id="ach-badge-appid">AppID</span>
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
@@ -1856,7 +1913,10 @@
       </div>
 
       <div class="dialog-body ach-dialog-body">
-        <!-- Summary / Progress Bar -->
+        <!-- Unified Editable Achievements Manager Workspace -->
+        <div id="ach-modal-workspace" class="ach-workspace-host"></div>
+
+        <!-- Legacy API Key fallback (hidden by default; no longer required when Steam is open) -->
         <div id="ach-progress-container" class="ach-progress-box" style="display: none;">
           <div class="ach-progress-labels">
             <span class="ach-progress-text" id="ach-progress-text">0 de 0 conquistas (0%)</span>
@@ -1867,7 +1927,6 @@
           </div>
         </div>
 
-        <!-- Filter Tabs (Todas, Conquistadas, Bloqueadas) -->
         <div class="ach-tabs-row" id="ach-tabs-row" style="display: none;">
           <button class="ach-tab-btn active" id="tab-ach-all" data-filter="all">
             <span data-i18n="achievements.tab_all">Todas</span>
@@ -1883,7 +1942,6 @@
           </button>
         </div>
 
-        <!-- State 1: Missing API Key Tutorial Card -->
         <div id="ach-key-missing-card" class="ach-tutorial-card" style="display: none;">
           <div class="dialog-callout warning">
             <div class="callout-icon">🔑</div>
@@ -2028,12 +2086,100 @@
     </div>
   </div>
 
+  <!-- MODAL: CONFIRMAÇÃO DE JOGO STEAM OFICIAL (AC-09, reutilizável pelo Eixo 2) -->
+  <div id="modal-official-ach-confirm" class="fluent-dialog-overlay ach-confirm-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="official-ach-confirm-title">
+    <div class="fluent-dialog ach-confirm-dialog">
+      <div class="dialog-header">
+        <div>
+          <h2 id="official-ach-confirm-title" class="dialog-title" data-i18n="achievements.official_confirm_title">Confirmar Alteração na Conta Steam Oficial</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="btn-close-official-ach-modal" data-i18n-title="common.close" title="Fechar">&times;</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-callout warning">
+          <div class="callout-icon">⚠️</div>
+          <div class="callout-text">
+            <p id="official-ach-confirm-desc" class="select-text"></p>
+            <p id="official-ach-confirm-warning" data-i18n="achievements.official_confirm_warning">Esta ação atualiza seu perfil oficial na Steam e NÃO é salva no Cofre Local nem no Google Drive do ChronoKeep.</p>
+          </div>
+        </div>
+        <div class="ach-confirm-summary-box" id="official-ach-confirm-summary"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="btn-official-ach-cancel" data-i18n="common.cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="btn-official-ach-confirm" data-i18n="achievements.official_confirm_btn">Confirmar e Aplicar na Steam</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ALTERAÇÕES NÃO SALVAS -->
+  <div id="modal-unsaved-ach-confirm" class="fluent-dialog-overlay ach-confirm-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="unsaved-ach-confirm-title">
+    <div class="fluent-dialog ach-confirm-dialog">
+      <div class="dialog-header">
+        <div>
+          <h2 id="unsaved-ach-confirm-title" class="dialog-title" data-i18n="achievements.unsaved_title">Alterações Não Salvas</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="btn-close-unsaved-ach-modal" data-i18n-title="common.close" title="Fechar">&times;</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-callout info">
+          <div class="callout-icon">💾</div>
+          <div class="callout-text">
+            <p id="unsaved-ach-confirm-desc"></p>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="btn-unsaved-ach-discard" data-i18n="achievements.unsaved_btn_discard">Descartar e sair</button>
+        <button type="button" class="btn btn-primary" id="btn-unsaved-ach-stay" data-i18n="achievements.unsaved_btn_stay">Ficar e revisar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: REDEFINIR ESTATÍSTICAS (ResetAllStats — Eixo 2) -->
+  <div id="modal-reset-all-stats" class="fluent-dialog-overlay ach-confirm-modal" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="reset-stats-modal-title">
+    <div class="fluent-dialog ach-confirm-dialog">
+      <div class="dialog-header">
+        <div>
+          <h2 id="reset-stats-modal-title" class="dialog-title" data-i18n="reset_stats.modal_title">Redefinir Estatísticas (ResetAllStats)</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="btn-close-reset-stats-modal" data-i18n-title="common.close" title="Fechar">&times;</button>
+      </div>
+      <div class="dialog-body">
+        <p id="reset-stats-game-name" class="reset-stats-game-label select-text"></p>
+        <div id="reset-stats-warnings-box" class="dialog-callout error">
+          <div class="callout-icon">⚠️</div>
+          <div id="reset-stats-warning" class="callout-text"></div>
+        </div>
+
+        <label class="reset-stats-checkbox-card" for="chk-reset-achievements-too">
+          <input type="checkbox" id="chk-reset-achievements-too" class="ach-item-checkbox" />
+          <div class="reset-stats-checkbox-copy">
+            <span class="reset-stats-checkbox-title" data-i18n="reset_stats.chk_achievements_too">Também redefinir (bloquear) todas as conquistas</span>
+            <span class="reset-stats-checkbox-hint" data-i18n="reset_stats.chk_achievements_too_hint">Desmarcado por padrão: mantém todas as conquistas desbloqueadas intactas e zera apenas as estatísticas.</span>
+          </div>
+        </label>
+
+        <label class="reset-stats-ack-card" for="chk-reset-acknowledge">
+          <input type="checkbox" id="chk-reset-acknowledge" class="ach-item-checkbox" />
+          <span class="reset-stats-ack-text" data-i18n="reset_stats.chk_acknowledge">Entendo que esta ação redefinirá os dados permanentemente</span>
+        </label>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="btn-reset-stats-cancel" data-i18n="common.cancel">Cancelar</button>
+        <button type="button" class="btn btn-danger" id="btn-reset-stats-confirm" data-i18n="reset_stats.btn_confirm" disabled>Redefinir permanentemente</button>
+      </div>
+    </div>
+  </div>
+
   <!-- CONTEXT MENU: AÇÕES DO JOGO (BOTÃO DIREITO) -->
   <div id="game-context-menu" class="fluent-context-menu" role="menu" aria-hidden="true" style="display: none;"></div>
 
   <script src="i18n.js"></script>
   <script src="games-catalog-store.js"></script>
   <script src="onboarding-wizard.js"></script>
+  <script src="achievements-manager.js"></script>
+  <script src="cloud-rate-limit.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -8,12 +8,11 @@ use crate::games_catalog::is_placeholder_app_name;
 use cr_common::config::detect_default_vault_dir;
 use cr_common::fs_utils::{collect_files_recursive, format_size};
 use cr_common::gdrive::{
-    clear_folder_cache, download_drive_file, download_drive_file_status_with_options,
-    find_all_drive_folders_status_with_options, find_drive_folder_status_with_options,
-    get_access_token_checked, get_access_token_checked_with_options, is_rate_limited_diagnostic,
-    list_drive_files_status_with_options, list_drive_folders_all_status_with_options,
-    list_drive_folders_status_with_options, parse_rfc3339_to_unix_secs, DriveFileItem,
-    DriveListStatus, DriveRequestOptions, DriveTokenStatus,
+    clear_folder_cache, download_drive_file_status_with_options,
+    get_access_token_checked, get_access_token_checked_with_options,
+    hydrate_folder_cache_from_snapshot, is_rate_limited_diagnostic,
+    list_all_drive_items_status_with_options, parse_rfc3339_to_unix_secs, DriveFileItem,
+    DriveListStatus, DriveRequestOptions, DriveSnapshotItem, DriveTokenStatus,
 };
 use cr_common::http::extract_json_str;
 use cr_common::manifest::{parse_manifest, serialize_manifest, ManifestData, ManifestFileRecord};
@@ -24,12 +23,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_CLOUD_DISCOVERY_WORKERS: usize = 4;
+#[allow(dead_code)]
+const MAX_CLOUD_DISCOVERY_WORKERS: usize = 2;
 const MAX_CLOUD_RECURSION_DEPTH: usize = 10;
+
+fn current_global_rate_limit_ms() -> Option<u64> {
+    let rem = cr_common::gdrive_rate_limit::remaining_pause_ms();
+    if rem > 0 {
+        Some(rem)
+    } else {
+        None
+    }
+}
+
+fn rate_limit_pause_message(is_pt: bool, rem_ms: u64) -> String {
+    let secs = rem_ms.div_ceil(1_000).max(1);
+    if is_pt {
+        format!(
+            "O Google Drive solicitou uma pausa temporária por limite de taxa. Retomando automaticamente em {}s.",
+            secs
+        )
+    } else {
+        format!(
+            "Google Drive requested a temporary rate-limit pause. Resuming automatically in {}s.",
+            secs
+        )
+    }
+}
 const CLOUD_CACHE_TTL_SECS: u64 = 300;
 const CLOUD_DISCOVERY_RESULT_TTL_SECS: u64 = 45;
 const CLOUD_CATALOG_CACHE_SCHEMA_VERSION: u32 = 1;
@@ -37,9 +61,21 @@ const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const UI_DRIVE_OPTS: DriveRequestOptions = DriveRequestOptions::interactive();
 
 static CLOUD_CATALOG_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static GUI_CLOUD_INSPECT_GATE: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn cloud_catalog_cache_lock() -> &'static Mutex<()> {
     CLOUD_CATALOG_CACHE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn gui_cloud_inspect_gate() -> &'static Mutex<()> {
+    GUI_CLOUD_INSPECT_GATE.get_or_init(|| Mutex::new(()))
+}
+
+fn rate_limit_cooldown_diagnostic(rem_ms: u64) -> String {
+    format!(
+        "rate_limit_cooldown retry_after={}s",
+        rem_ms.div_ceil(1_000).max(1)
+    )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -50,6 +86,8 @@ pub(crate) struct PersistedCloudCatalogItem {
     pub details_loaded: bool,
     pub change_number: u64,
     pub has_manifest: bool,
+    #[serde(default)]
+    pub manifest_md5: Option<String>,
     pub last_sync_ts: Option<u64>,
     pub files: Vec<CloudSaveFileDto>,
     pub inspected_at_ts: Option<u64>,
@@ -182,6 +220,7 @@ pub(crate) fn upsert_persisted_cloud_folders_at_path(
                 details_loaded: false,
                 change_number: 0,
                 has_manifest: false,
+                manifest_md5: None,
                 last_sync_ts: None,
                 files: Vec::new(),
                 inspected_at_ts: None,
@@ -233,6 +272,18 @@ pub(crate) fn upsert_persisted_cloud_item_details_at_path(
         },
     );
 
+    let existing_manifest_md5 = cache
+        .items
+        .iter()
+        .find(|it| it.account_id == app.account_id && it.app_id == app.app_id)
+        .and_then(|it| {
+            if app.has_manifest {
+                it.manifest_md5.clone()
+            } else {
+                None
+            }
+        });
+
     let updated_item = PersistedCloudCatalogItem {
         account_id: app.account_id,
         app_id: app.app_id,
@@ -240,6 +291,7 @@ pub(crate) fn upsert_persisted_cloud_item_details_at_path(
         details_loaded: true,
         change_number: app.change_number,
         has_manifest: app.has_manifest,
+        manifest_md5: existing_manifest_md5,
         last_sync_ts: app.last_sync_ts,
         files: app.files.clone(),
         inspected_at_ts: Some(now),
@@ -272,6 +324,7 @@ fn load_persisted_cloud_cache(expected_fingerprint: &str) -> Option<PersistedClo
     load_persisted_cloud_cache_from_path(&path, expected_fingerprint)
 }
 
+#[allow(dead_code)]
 fn upsert_persisted_cloud_folders(
     account_fingerprint: &str,
     active_local_account: u32,
@@ -290,6 +343,573 @@ fn upsert_persisted_cloud_folders(
         accounts_found,
         discovered_pairs,
     ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudSnapshotAppEntry {
+    pub account_id: u32,
+    pub app_id: u32,
+    pub folder_id: String,
+    pub has_manifest: bool,
+    pub manifest_file_id: Option<String>,
+    pub manifest_md5: Option<String>,
+    pub manifest_modified_ts: Option<u64>,
+    pub remote_files: Vec<RemoteDriveFile>,
+    pub last_sync_ts: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloudSnapshotTree {
+    pub accounts_found: Vec<u32>,
+    pub apps: Vec<CloudSnapshotAppEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDriveSnapshot {
+    fingerprint: String,
+    active_local_account: u32,
+    #[allow(dead_code)]
+    items: Vec<DriveSnapshotItem>,
+    tree: CloudSnapshotTree,
+    cached_at: Instant,
+}
+
+static CLOUD_SNAPSHOT_CACHE: Mutex<Option<Arc<CachedDriveSnapshot>>> = Mutex::new(None);
+
+fn walk_snapshot_app_folder<'a>(
+    folder_id: &str,
+    children_by_parent: &HashMap<&'a str, Vec<&'a DriveSnapshotItem>>,
+    prefix: &str,
+    current_root_token: &str,
+    depth: usize,
+    visited_folders: &mut HashSet<String>,
+    dedup_files: &mut HashMap<(String, String), RemoteDriveFile>,
+) {
+    if depth > MAX_CLOUD_RECURSION_DEPTH {
+        return;
+    }
+    if !visited_folders.insert(folder_id.to_string()) {
+        return;
+    }
+    let Some(children) = children_by_parent.get(folder_id) else {
+        return;
+    };
+
+    for item in children {
+        if item.mime_type == DRIVE_FOLDER_MIME {
+            if item.id.trim().is_empty() {
+                continue;
+            }
+            let (next_prefix, next_token) = if is_token_folder_name(&item.name) {
+                let tok = if current_root_token.is_empty() {
+                    item.name.trim().to_string()
+                } else {
+                    current_root_token.to_string()
+                };
+                (prefix.to_string(), tok)
+            } else {
+                let p = if prefix.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{}/{}", prefix, item.name)
+                };
+                (p, current_root_token.to_string())
+            };
+            walk_snapshot_app_folder(
+                &item.id,
+                children_by_parent,
+                &next_prefix,
+                &next_token,
+                depth + 1,
+                visited_folders,
+                dedup_files,
+            );
+        } else {
+            let raw_rel = if prefix.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{}/{}", prefix, item.name)
+            };
+            let (tok_from_rel, clean) = split_root_token(&raw_rel);
+            let rel = sanitize_rel_path(&clean);
+            if is_ignored_save_rel_path(&rel) {
+                continue;
+            }
+            let effective_token = if !current_root_token.is_empty() {
+                current_root_token.to_string()
+            } else {
+                tok_from_rel
+            };
+            let ts = item
+                .modified_time
+                .as_deref()
+                .and_then(parse_rfc3339_to_unix_secs);
+            let key = (effective_token.clone(), rel.clone());
+            let candidate = RemoteDriveFile {
+                file_id: item.id.clone(),
+                rel_path: rel,
+                root_token: effective_token,
+                size: item.size,
+                timestamp: ts,
+            };
+            match dedup_files.get_mut(&key) {
+                Some(existing) => {
+                    if candidate.timestamp.unwrap_or(0) > existing.timestamp.unwrap_or(0) {
+                        *existing = candidate;
+                    }
+                }
+                None => {
+                    dedup_files.insert(key, candidate);
+                }
+            }
+        }
+    }
+}
+
+/// Reconstructs the complete ChronoKeep cloud tree in memory from a flat `drive.file` snapshot
+/// (1–3 paginated `files.list` calls total), preserving:
+/// - R02: strict exclusion of Valve system AppIDs (`0`, `7`, `760`, `241100`, `241300`)
+/// - R04: AutoCloud `%Token%` subfolders without token duplication
+/// - Deterministic merging of duplicate `ChronoKeep` and `<account_id>` folders (oldest canonical)
+/// - Legacy `ChronoKeep/<app_id>` folders mapped to `active_local_account`
+/// - Cycle protection (`visited_folders`) and depth bound (`MAX_CLOUD_RECURSION_DEPTH`)
+pub(crate) fn build_cloud_tree_from_snapshot(
+    items: &[DriveSnapshotItem],
+    active_local_account: u32,
+) -> CloudSnapshotTree {
+    let mut folder_ids: HashSet<&str> = HashSet::new();
+    let mut children_by_parent: HashMap<&str, Vec<&DriveSnapshotItem>> = HashMap::new();
+
+    for item in items {
+        if item.id.trim().is_empty() {
+            continue;
+        }
+        if item.mime_type == DRIVE_FOLDER_MIME {
+            folder_ids.insert(item.id.as_str());
+        }
+        for pid in &item.parents {
+            if !pid.trim().is_empty() {
+                children_by_parent
+                    .entry(pid.as_str())
+                    .or_default()
+                    .push(item);
+            }
+        }
+    }
+
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            a.created_time
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.created_time.as_deref().unwrap_or(""))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let mut chronokeep_roots: Vec<&DriveSnapshotItem> = items
+        .iter()
+        .filter(|item| {
+            item.mime_type == DRIVE_FOLDER_MIME
+                && !item.id.trim().is_empty()
+                && item.name == "ChronoKeep"
+                && (item.parents.is_empty()
+                    || !item
+                        .parents
+                        .iter()
+                        .any(|pid| folder_ids.contains(pid.as_str())))
+        })
+        .collect();
+    chronokeep_roots.sort_by(|a, b| {
+        a.created_time
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.created_time.as_deref().unwrap_or(""))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen_root_ids: HashSet<&str> = HashSet::new();
+    chronokeep_roots.retain(|r| seen_root_ids.insert(r.id.as_str()));
+
+    // Map (account_id, app_id) -> list of (created_time, folder_id)
+    let mut app_folders: HashMap<(u32, u32), Vec<(&str, &str)>> = HashMap::new();
+
+    for root in chronokeep_roots {
+        let Some(direct_children) = children_by_parent.get(root.id.as_str()) else {
+            continue;
+        };
+        for child in direct_children {
+            if child.mime_type != DRIVE_FOLDER_MIME || child.id.trim().is_empty() {
+                continue;
+            }
+            let Ok(num_id) = child.name.trim().parse::<u32>() else {
+                continue;
+            };
+            if num_id == 0 {
+                continue;
+            }
+
+            let grand_children = children_by_parent
+                .get(child.id.as_str())
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+
+            let mut has_numeric_subfolder = false;
+            let mut has_direct_content_or_non_numeric_subdir = false;
+
+            for gc in grand_children {
+                if gc.mime_type == DRIVE_FOLDER_MIME {
+                    if let Ok(sub_num) = gc.name.trim().parse::<u32>() {
+                        if sub_num > 0 {
+                            has_numeric_subfolder = true;
+                        } else {
+                            has_direct_content_or_non_numeric_subdir = true;
+                        }
+                    } else {
+                        has_direct_content_or_non_numeric_subdir = true;
+                    }
+                } else {
+                    has_direct_content_or_non_numeric_subdir = true;
+                }
+            }
+
+            if has_numeric_subfolder || !has_direct_content_or_non_numeric_subdir {
+                // Standard layout: ChronoKeep/<account_id>/<app_id>
+                let acct_id = num_id;
+                for gc in grand_children {
+                    if gc.mime_type != DRIVE_FOLDER_MIME || gc.id.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(app_id) = gc.name.trim().parse::<u32>() {
+                        if app_id > 0 && !is_system_app_id(app_id) {
+                            let list = app_folders.entry((acct_id, app_id)).or_default();
+                            if !list.iter().any(|(_, fid)| *fid == gc.id.as_str()) {
+                                list.push((gc.created_time.as_deref().unwrap_or(""), gc.id.as_str()));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Legacy layout: ChronoKeep/<app_id>/... (contains manifest.tsv, save files, or non-numeric subdirs)
+                let app_id = num_id;
+                if active_local_account > 0 && !is_system_app_id(app_id) {
+                    let list = app_folders.entry((active_local_account, app_id)).or_default();
+                    if !list.iter().any(|(_, fid)| *fid == child.id.as_str()) {
+                        list.push((
+                            child.created_time.as_deref().unwrap_or(""),
+                            child.id.as_str(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keys: Vec<(u32, u32)> = app_folders.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut accounts_found: Vec<u32> = Vec::new();
+    let mut apps: Vec<CloudSnapshotAppEntry> = Vec::with_capacity(keys.len());
+
+    for (acct_id, app_id) in keys {
+        let Some(mut folder_entries) = app_folders.remove(&(acct_id, app_id)) else {
+            continue;
+        };
+        if folder_entries.is_empty() {
+            continue;
+        }
+        folder_entries.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let canonical_folder_id = folder_entries[0].1.to_string();
+
+        // Find newest manifest.tsv among direct children of all matching app folders
+        let mut best_manifest: Option<(&DriveSnapshotItem, Option<u64>)> = None;
+        for &(_, fid) in &folder_entries {
+            if let Some(children) = children_by_parent.get(fid) {
+                for ch in children {
+                    if ch.mime_type != DRIVE_FOLDER_MIME
+                        && ch.name.eq_ignore_ascii_case("manifest.tsv")
+                    {
+                        let ts = ch
+                            .modified_time
+                            .as_deref()
+                            .and_then(parse_rfc3339_to_unix_secs);
+                        let replace = match best_manifest {
+                            None => true,
+                            Some((cur_item, cur_ts)) => {
+                                (ts.unwrap_or(0), ch.id.as_str())
+                                    > (cur_ts.unwrap_or(0), cur_item.id.as_str())
+                            }
+                        };
+                        if replace {
+                            best_manifest = Some((ch, ts));
+                        }
+                    }
+                }
+            }
+        }
+
+        let (has_manifest, manifest_file_id, manifest_md5, manifest_modified_ts) =
+            if let Some((m_item, m_ts)) = best_manifest {
+                (
+                    true,
+                    Some(m_item.id.clone()),
+                    m_item.md5_checksum.clone(),
+                    m_ts,
+                )
+            } else {
+                (false, None, None, None)
+            };
+
+        let mut visited_folders: HashSet<String> = HashSet::new();
+        let mut dedup_files: HashMap<(String, String), RemoteDriveFile> = HashMap::new();
+        for &(_, fid) in &folder_entries {
+            walk_snapshot_app_folder(
+                fid,
+                &children_by_parent,
+                "",
+                "",
+                0,
+                &mut visited_folders,
+                &mut dedup_files,
+            );
+        }
+
+        let mut remote_files: Vec<RemoteDriveFile> = dedup_files.into_values().collect();
+        remote_files.sort_by(|a, b| {
+            a.rel_path
+                .cmp(&b.rel_path)
+                .then_with(|| a.root_token.cmp(&b.root_token))
+        });
+
+        let mut last_sync_ts = manifest_modified_ts;
+        for rf in &remote_files {
+            if let Some(t) = rf.timestamp {
+                last_sync_ts = Some(last_sync_ts.map_or(t, |cur| cur.max(t)));
+            }
+        }
+
+        if !accounts_found.contains(&acct_id) {
+            accounts_found.push(acct_id);
+        }
+
+        apps.push(CloudSnapshotAppEntry {
+            account_id: acct_id,
+            app_id,
+            folder_id: canonical_folder_id,
+            has_manifest,
+            manifest_file_id,
+            manifest_md5,
+            manifest_modified_ts,
+            remote_files,
+            last_sync_ts,
+        });
+    }
+
+    accounts_found.sort_unstable();
+    accounts_found.dedup();
+
+    CloudSnapshotTree {
+        accounts_found,
+        apps,
+    }
+}
+
+fn snapshot_entry_to_save_dtos(
+    entry: &CloudSnapshotAppEntry,
+    prev_item: Option<&PersistedCloudCatalogItem>,
+) -> (u64, Vec<CloudSaveFileDto>) {
+    let md5_matches = entry.has_manifest
+        && entry.manifest_md5.is_some()
+        && prev_item
+            .and_then(|p| p.manifest_md5.as_ref())
+            .map(|m| Some(m) == entry.manifest_md5.as_ref())
+            .unwrap_or(false);
+
+    let preserved_cn = if md5_matches {
+        prev_item.map(|p| p.change_number).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut prev_sha1_by_key: HashMap<(&str, &str), &str> = HashMap::new();
+    if md5_matches {
+        if let Some(prev) = prev_item {
+            for pf in &prev.files {
+                if let Some(ref sha1) = pf.sha1_hex {
+                    prev_sha1_by_key
+                        .insert((pf.root_token.as_str(), pf.filename.as_str()), sha1.as_str());
+                }
+            }
+        }
+    }
+
+    let mut files: Vec<CloudSaveFileDto> = entry
+        .remote_files
+        .iter()
+        .map(|rf| {
+            let sha1_hex = prev_sha1_by_key
+                .get(&(rf.root_token.as_str(), rf.rel_path.as_str()))
+                .map(|s| (*s).to_string());
+            CloudSaveFileDto {
+                filename: rf.rel_path.clone(),
+                root_token: rf.root_token.clone(),
+                size: rf.size,
+                size_formatted: format_size(rf.size),
+                timestamp: rf.timestamp,
+                sha1_hex,
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| a.filename.cmp(&b.filename));
+    (preserved_cn, files)
+}
+
+pub(crate) fn upsert_persisted_cloud_snapshot_at_path(
+    path: &Path,
+    account_fingerprint: &str,
+    active_local_account: u32,
+    tree: &CloudSnapshotTree,
+) -> PersistedCloudCatalogCache {
+    let existing = load_persisted_cloud_cache_from_path(path, account_fingerprint);
+    let mut existing_by_key: HashMap<(u32, u32), PersistedCloudCatalogItem> = HashMap::new();
+    if let Some(prev) = existing {
+        for item in prev.items {
+            existing_by_key.insert((item.account_id, item.app_id), item);
+        }
+    }
+
+    let now = current_unix_secs();
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    let mut items: Vec<PersistedCloudCatalogItem> = Vec::with_capacity(tree.apps.len());
+    let mut accounts_found: Vec<u32> = Vec::new();
+
+    for entry in &tree.apps {
+        if entry.account_id == 0
+            || is_system_app_id(entry.app_id)
+            || !seen.insert((entry.account_id, entry.app_id))
+        {
+            continue;
+        }
+        if !accounts_found.contains(&entry.account_id) {
+            accounts_found.push(entry.account_id);
+        }
+        let prev_item = existing_by_key.get(&(entry.account_id, entry.app_id));
+        let (change_number, files) = snapshot_entry_to_save_dtos(entry, prev_item);
+        items.push(PersistedCloudCatalogItem {
+            account_id: entry.account_id,
+            app_id: entry.app_id,
+            folder_id: entry.folder_id.clone(),
+            details_loaded: true,
+            change_number,
+            has_manifest: entry.has_manifest,
+            manifest_md5: entry.manifest_md5.clone(),
+            last_sync_ts: entry.last_sync_ts,
+            files,
+            inspected_at_ts: Some(now),
+        });
+    }
+
+    accounts_found.sort_unstable();
+    accounts_found.dedup();
+    let multiple_accounts = accounts_found.len() > 1;
+
+    let cache = PersistedCloudCatalogCache {
+        schema_version: CLOUD_CATALOG_CACHE_SCHEMA_VERSION,
+        account_fingerprint: account_fingerprint.to_string(),
+        updated_at_ts: now,
+        active_local_account,
+        accounts_found,
+        multiple_accounts,
+        items,
+    };
+    save_persisted_cloud_cache_to_path(path, &cache);
+    cache
+}
+
+fn upsert_persisted_cloud_snapshot(
+    account_fingerprint: &str,
+    active_local_account: u32,
+    tree: &CloudSnapshotTree,
+) -> Option<PersistedCloudCatalogCache> {
+    if account_fingerprint.trim().is_empty() {
+        return None;
+    }
+    let _guard = cloud_catalog_cache_lock().lock().ok()?;
+    let path = get_cloud_catalog_cache_path();
+    Some(upsert_persisted_cloud_snapshot_at_path(
+        &path,
+        account_fingerprint,
+        active_local_account,
+        tree,
+    ))
+}
+
+fn cache_get_cloud_snapshot(
+    fingerprint: &str,
+    active_local_account: u32,
+) -> Option<Arc<CachedDriveSnapshot>> {
+    let guard = CLOUD_SNAPSHOT_CACHE.lock().ok()?;
+    let snap = guard.as_ref()?;
+    if snap.fingerprint == fingerprint
+        && snap.active_local_account == active_local_account
+        && snap.cached_at.elapsed().as_secs() < CLOUD_DISCOVERY_RESULT_TTL_SECS
+    {
+        Some(Arc::clone(snap))
+    } else {
+        None
+    }
+}
+
+fn cache_put_cloud_snapshot(snap: Arc<CachedDriveSnapshot>) {
+    if let Ok(mut guard) = CLOUD_SNAPSHOT_CACHE.lock() {
+        *guard = Some(snap);
+    }
+}
+
+fn fetch_or_reuse_cloud_snapshot_with_fetcher<F>(
+    fingerprint: &str,
+    active_local_account: u32,
+    force_refresh: bool,
+    mut fetch_items: F,
+) -> DriveListStatus<Arc<CachedDriveSnapshot>>
+where
+    F: FnMut() -> DriveListStatus<Vec<DriveSnapshotItem>>,
+{
+    if !force_refresh {
+        if let Some(cached) = cache_get_cloud_snapshot(fingerprint, active_local_account) {
+            return DriveListStatus::Ok(cached);
+        }
+    }
+
+    match fetch_items() {
+        DriveListStatus::Ok(items) => {
+            hydrate_folder_cache_from_snapshot(&items);
+            let tree = build_cloud_tree_from_snapshot(&items, active_local_account);
+            let snap = Arc::new(CachedDriveSnapshot {
+                fingerprint: fingerprint.to_string(),
+                active_local_account,
+                items,
+                tree,
+                cached_at: Instant::now(),
+            });
+            cache_put_cloud_snapshot(Arc::clone(&snap));
+            DriveListStatus::Ok(snap)
+        }
+        DriveListStatus::AuthExpired => DriveListStatus::AuthExpired,
+        DriveListStatus::Error(detail) => DriveListStatus::Error(detail),
+    }
+}
+
+fn fetch_or_reuse_cloud_snapshot(
+    token: &str,
+    fingerprint_opt: Option<&str>,
+    active_local_account: u32,
+    force_refresh: bool,
+    opts: DriveRequestOptions,
+) -> DriveListStatus<Arc<CachedDriveSnapshot>> {
+    let fp = fingerprint_opt.unwrap_or("");
+    fetch_or_reuse_cloud_snapshot_with_fetcher(fp, active_local_account, force_refresh, || {
+        list_all_drive_items_status_with_options(token, opts)
+    })
 }
 
 fn upsert_persisted_cloud_item_details(
@@ -356,17 +976,20 @@ pub(crate) fn format_cloud_error_code(code: &str, detail: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct AccountFolderResolution {
     pub app_folders_by_account: HashMap<u32, Vec<(u32, String)>>,
     pub account_apps_pairs: Vec<(u32, Vec<u32>)>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AccountFolderResolutionError {
     AuthExpired,
     Failed { code: &'static str, detail: String },
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_account_app_folders<FLookup, FList>(
     active_local_account: u32,
     root_folder_id: &str,
@@ -517,6 +1140,7 @@ where
 
 /// Phase 1 complete discovery across ALL `"ChronoKeep"` root folders and ALL valid Steam account
 /// folders (including duplicate folders with distinct IDs), excluding Steam system AppIDs (R02).
+#[allow(dead_code)]
 pub(crate) fn discover_all_cloud_account_app_folders<FList>(
     root_folder_ids: &[String],
     mut list_folders_all: FList,
@@ -842,6 +1466,9 @@ pub(crate) fn clear_discovery_result_cache() {
 
 pub(crate) fn clear_cloud_discovery_cache() {
     if let Ok(mut guard) = CLOUD_DISCOVERY_CACHE.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = CLOUD_SNAPSHOT_CACHE.lock() {
         *guard = None;
     }
     clear_discovery_result_cache();
@@ -1413,7 +2040,7 @@ pub(crate) fn promote_staged_saves_to_vault(
     Ok(final_manifest)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemoteDriveFile {
     pub file_id: String,
     pub rel_path: String,
@@ -1535,6 +2162,7 @@ pub(crate) fn reconcile_remote_files_with_manifest(
     Ok(items)
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_drive_files_recursive_with_lister<FList>(
     items: Vec<DriveFileItem>,
     prefix: &str,
@@ -1549,7 +2177,13 @@ where
     if depth > MAX_CLOUD_RECURSION_DEPTH {
         return DriveListStatus::Ok(());
     }
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return DriveListStatus::Error(rate_limit_cooldown_diagnostic(rem_ms));
+    }
     for item in items {
+        if let Some(rem_ms) = current_global_rate_limit_ms() {
+            return DriveListStatus::Error(rate_limit_cooldown_diagnostic(rem_ms));
+        }
         if item.mime_type == DRIVE_FOLDER_MIME {
             let (next_prefix, next_token) = if is_token_folder_name(&item.name) {
                 let tok = if current_root_token.is_empty() {
@@ -1615,26 +2249,48 @@ where
     DriveListStatus::Ok(())
 }
 
-fn collect_drive_files_recursive_from_items(
-    token: &str,
-    items: Vec<DriveFileItem>,
-    prefix: &str,
-    current_root_token: &str,
-    depth: usize,
-    opts: DriveRequestOptions,
-    out: &mut Vec<RemoteDriveFile>,
-) -> DriveListStatus<()> {
-    let mut lister = |folder_id: &str| list_drive_files_status_with_options(token, folder_id, opts, false);
-    collect_drive_files_recursive_with_lister(
-        items,
-        prefix,
-        current_root_token,
-        depth,
-        &mut lister,
-        out,
-    )
+fn manifest_to_cloud_save_dtos(
+    manifest: &ManifestData,
+    manifest_modified_ts: Option<u64>,
+) -> (Vec<CloudSaveFileDto>, Option<u64>) {
+    let mut files: Vec<CloudSaveFileDto> = Vec::new();
+    let mut max_ts: Option<u64> = None;
+
+    for rec in manifest.files.values() {
+        let (_, clean) = split_root_token(&rec.filename);
+        let safe_rel = sanitize_rel_path(&clean);
+        if is_ignored_save_rel_path(&safe_rel) {
+            continue;
+        }
+        let ts = if rec.timestamp > 0 {
+            Some(rec.timestamp)
+        } else {
+            None
+        };
+        if let Some(t) = ts {
+            max_ts = Some(max_ts.map_or(t, |cur| cur.max(t)));
+        }
+        let root_token = if !rec.root_token.is_empty() {
+            rec.root_token.clone()
+        } else {
+            manifest.default_root_token.clone()
+        };
+        files.push(CloudSaveFileDto {
+            filename: safe_rel,
+            root_token,
+            size: rec.raw_size,
+            size_formatted: format_size(rec.raw_size),
+            timestamp: ts,
+            sha1_hex: Some(to_hex(&rec.sha1)),
+        });
+    }
+
+    files.sort_by(|a, b| a.filename.cmp(&b.filename));
+    let last_sync_ts = max_ts.or(manifest_modified_ts);
+    (files, last_sync_ts)
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_cloud_app_folder_with_ops<FList, FDownload>(
     account_id: u32,
     app_id: u32,
@@ -1646,6 +2302,10 @@ where
     FList: FnMut(&str) -> DriveListStatus<Vec<DriveFileItem>>,
     FDownload: FnMut(&str) -> DriveListStatus<Vec<u8>>,
 {
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return DriveListStatus::Error(rate_limit_cooldown_diagnostic(rem_ms));
+    }
+
     let root_items = match list_files(app_folder_id) {
         DriveListStatus::Ok(items) => items,
         DriveListStatus::AuthExpired => return DriveListStatus::AuthExpired,
@@ -1768,21 +2428,6 @@ where
         manifest_opt: None,
         cached_at: Instant::now(),
     })
-}
-
-fn inspect_cloud_app_folder(
-    token: &str,
-    account_id: u32,
-    app_id: u32,
-    app_folder_id: &str,
-) -> DriveListStatus<CachedCloudApp> {
-    inspect_cloud_app_folder_with_ops(
-        account_id,
-        app_id,
-        app_folder_id,
-        |folder_id| list_drive_files_status_with_options(token, folder_id, UI_DRIVE_OPTS, false),
-        |file_id| download_drive_file_status_with_options(token, file_id, UI_DRIVE_OPTS),
-    )
 }
 
 fn build_local_acf_names_map(steam_path: &Path) -> HashMap<u32, String> {
@@ -2067,6 +2712,218 @@ fn load_cached_cloud_catalog_impl(
     }
 }
 
+pub(crate) fn discover_cloud_game_folders_with_snapshot<F>(
+    steam_path: &Path,
+    cache_path: &Path,
+    account_fingerprint: Option<&str>,
+    active_local_account: u32,
+    force_refresh: bool,
+    is_pt: bool,
+    fetch_snapshot_items: F,
+) -> CloudFoldersDiscoveryResultDto
+where
+    F: FnMut() -> DriveListStatus<Vec<DriveSnapshotItem>>,
+{
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return empty_folders_discovery_result(
+            "error",
+            "none",
+            active_local_account,
+            false,
+            true,
+            Some(rem_ms),
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
+    let _inspect_gate = gui_cloud_inspect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return empty_folders_discovery_result(
+            "error",
+            "none",
+            active_local_account,
+            false,
+            true,
+            Some(rem_ms),
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
+    let fp_str = account_fingerprint.unwrap_or("");
+    let snap = match fetch_or_reuse_cloud_snapshot_with_fetcher(
+        fp_str,
+        active_local_account,
+        force_refresh,
+        fetch_snapshot_items,
+    ) {
+        DriveListStatus::Ok(s) => s,
+        DriveListStatus::AuthExpired => {
+            return empty_folders_discovery_result(
+                "auth_expired",
+                "none",
+                active_local_account,
+                false,
+                false,
+                None,
+                if is_pt {
+                    "Sessão do Google Drive expirada. Reconecte sua conta para consultar seus backups.".to_string()
+                } else {
+                    "Google Drive session expired. Reconnect your account to inspect your backups.".to_string()
+                },
+                Some("auth_expired".to_string()),
+            );
+        }
+        DriveListStatus::Error(detail) => {
+            let rate_limited =
+                is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some();
+            let rem_ms = if rate_limited {
+                Some(current_global_rate_limit_ms().unwrap_or(15_000))
+            } else {
+                None
+            };
+            let message = if let Some(ms) = rem_ms {
+                rate_limit_pause_message(is_pt, ms)
+            } else if is_pt {
+                "Erro ao consultar os jogos salvos no Google Drive. Tente novamente.".to_string()
+            } else {
+                "Error querying saved games on Google Drive. Please try again.".to_string()
+            };
+            return empty_folders_discovery_result(
+                "error",
+                "none",
+                active_local_account,
+                false,
+                rate_limited,
+                rem_ms,
+                message,
+                Some(format_cloud_error_code("drive_snapshot_list_error", &detail)),
+            );
+        }
+    };
+
+    let (accounts_found, persisted_items): (Vec<u32>, Vec<PersistedCloudCatalogItem>) =
+        if let Some(fp) = account_fingerprint.filter(|s| !s.trim().is_empty()) {
+            let _guard = cloud_catalog_cache_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let persisted = upsert_persisted_cloud_snapshot_at_path(
+                cache_path,
+                fp,
+                active_local_account,
+                &snap.tree,
+            );
+            (persisted.accounts_found, persisted.items)
+        } else {
+            let now = current_unix_secs();
+            let items: Vec<PersistedCloudCatalogItem> = snap
+                .tree
+                .apps
+                .iter()
+                .map(|entry| {
+                    let (change_number, files) = snapshot_entry_to_save_dtos(entry, None);
+                    PersistedCloudCatalogItem {
+                        account_id: entry.account_id,
+                        app_id: entry.app_id,
+                        folder_id: entry.folder_id.clone(),
+                        details_loaded: true,
+                        change_number,
+                        has_manifest: entry.has_manifest,
+                        manifest_md5: entry.manifest_md5.clone(),
+                        last_sync_ts: entry.last_sync_ts,
+                        files,
+                        inspected_at_ts: Some(now),
+                    }
+                })
+                .collect();
+            (snap.tree.accounts_found.clone(), items)
+        };
+
+    if persisted_items.is_empty() {
+        return empty_folders_discovery_result(
+            "empty",
+            "none",
+            active_local_account,
+            false,
+            false,
+            None,
+            if is_pt {
+                "Nenhum jogo ou save encontrado no Google Drive.".to_string()
+            } else {
+                "No games or saves found on Google Drive.".to_string()
+            },
+            None,
+        );
+    }
+
+    let acf_names = build_local_acf_names_map(steam_path);
+    let cached_names = load_app_names_cache();
+
+    let mut games: Vec<CloudFolderGameDto> = Vec::with_capacity(persisted_items.len());
+    let mut saves_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    for item in &persisted_items {
+        hydrate_memory_cache_from_persisted_item(item);
+        let dto = build_cloud_folder_game_dto(
+            item.account_id,
+            item.app_id,
+            item.folder_id.clone(),
+            "ready",
+            Some(item),
+            &acf_names,
+            &cached_names,
+        );
+        saves_count = saves_count.saturating_add(dto.file_count);
+        total_bytes = total_bytes.saturating_add(dto.total_bytes);
+        games.push(dto);
+    }
+
+    sort_cloud_folder_games(&mut games, active_local_account);
+
+    let account_mode = determine_phase1_account_mode(active_local_account, &accounts_found);
+    let multiple_accounts = accounts_found.len() > 1;
+    let games_count = games.len();
+    let ready_count = games_count;
+    let pending_count = 0usize;
+    let total_size_formatted = format_size(total_bytes);
+    let message = if is_pt {
+        format!(
+            "{} jogo(s) e {} arquivo(s) de save ({}) encontrados no Google Drive.",
+            games_count, saves_count, total_size_formatted
+        )
+    } else {
+        format!(
+            "{} game(s) and {} save file(s) ({}) found on Google Drive.",
+            games_count, saves_count, total_size_formatted
+        )
+    };
+
+    CloudFoldersDiscoveryResultDto {
+        status: "found".to_string(),
+        account_mode: account_mode.to_string(),
+        active_local_account,
+        accounts_found,
+        multiple_accounts,
+        games_count,
+        ready_count,
+        pending_count,
+        saves_count,
+        total_bytes,
+        total_size_formatted,
+        from_cache: false,
+        rate_limited: false,
+        retry_after_ms: None,
+        games,
+        message,
+        error: None,
+    }
+}
+
 fn discover_cloud_game_folders_impl(
     steam_path: &Path,
     vault_path: &Path,
@@ -2096,6 +2953,20 @@ fn discover_cloud_game_folders_impl(
     };
 
     let fp = compute_account_fingerprint(&token_path);
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return empty_folders_discovery_result(
+            "error",
+            "none",
+            active_local_account,
+            false,
+            true,
+            Some(rem_ms),
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
     let (_active_guard, prev_active) = DiscoveryActiveGuard::enter();
 
     if force_refresh {
@@ -2157,312 +3028,16 @@ fn discover_cloud_game_folders_impl(
         }
     };
 
-    let root_folders =
-        match find_all_drive_folders_status_with_options(&token, "ChronoKeep", None, UI_DRIVE_OPTS)
-        {
-            DriveListStatus::Ok(folders) => folders,
-            DriveListStatus::AuthExpired => {
-                return empty_folders_discovery_result(
-                    "auth_expired",
-                    "none",
-                    active_local_account,
-                    false,
-                    false,
-                    None,
-                    if is_pt {
-                        "Sessão do Google Drive expirada. Reconecte sua conta para consultar seus backups.".to_string()
-                    } else {
-                        "Google Drive session expired. Reconnect your account to inspect your backups.".to_string()
-                    },
-                    Some("auth_expired".to_string()),
-                );
-            }
-            DriveListStatus::Error(detail) => {
-                let rate_limited = is_rate_limited_diagnostic(&detail);
-                return empty_folders_discovery_result(
-                    "error",
-                    "none",
-                    active_local_account,
-                    false,
-                    rate_limited,
-                    if rate_limited { Some(2_000) } else { None },
-                    if is_pt {
-                        "Falha ao consultar a pasta do ChronoKeep no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Failed to query the ChronoKeep folder on Google Drive. Please try again.".to_string()
-                    },
-                    Some(format_cloud_error_code("drive_root_lookup_error", &detail)),
-                );
-            }
-        };
-
-    if root_folders.is_empty() {
-        if let Some(ref fingerprint) = fp {
-            let _ = upsert_persisted_cloud_folders(
-                fingerprint,
-                active_local_account,
-                Vec::new(),
-                &[],
-            );
-        }
-        return empty_folders_discovery_result(
-            "empty",
-            "none",
-            active_local_account,
-            false,
-            false,
-            None,
-            if is_pt {
-                "Nenhum jogo ou save encontrado no Google Drive.".to_string()
-            } else {
-                "No games or saves found on Google Drive.".to_string()
-            },
-            None,
-        );
-    }
-
-    let root_ids: Vec<String> = root_folders.into_iter().map(|f| f.id).collect();
-    let resolution = match discover_all_cloud_account_app_folders(&root_ids, |parent_id| {
-        list_drive_folders_all_status_with_options(&token, parent_id, UI_DRIVE_OPTS)
-    }) {
-        Ok(res) => res,
-        Err(AccountFolderResolutionError::AuthExpired) => {
-            return empty_folders_discovery_result(
-                "auth_expired",
-                "none",
-                active_local_account,
-                false,
-                false,
-                None,
-                if is_pt {
-                    "Sessão do Google Drive expirada. Reconecte sua conta para consultar seus backups.".to_string()
-                } else {
-                    "Google Drive session expired. Reconnect your account to inspect your backups.".to_string()
-                },
-                Some("auth_expired".to_string()),
-            );
-        }
-        Err(AccountFolderResolutionError::Failed { code, detail }) => {
-            let rate_limited = is_rate_limited_diagnostic(&detail);
-            let message = match code {
-                "drive_accounts_list_error" => {
-                    if is_pt {
-                        "Falha ao listar contas de backup no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Failed to list backup accounts on Google Drive. Please try again.".to_string()
-                    }
-                }
-                _ => {
-                    if is_pt {
-                        "Erro ao consultar os jogos salvos no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Error querying saved games on Google Drive. Please try again.".to_string()
-                    }
-                }
-            };
-            return empty_folders_discovery_result(
-                "error",
-                "none",
-                active_local_account,
-                false,
-                rate_limited,
-                if rate_limited { Some(2_000) } else { None },
-                message,
-                Some(format_cloud_error_code(code, &detail)),
-            );
-        }
-    };
-
-    let mut discovered_pairs: Vec<(u32, u32, String)> = Vec::new();
-    let mut accounts_found: Vec<u32> = Vec::new();
-    for (acct_id, apps) in &resolution.app_folders_by_account {
-        if *acct_id == 0 {
-            continue;
-        }
-        let mut added_for_acct = false;
-        for (app_id, folder_id) in apps {
-            if !is_system_app_id(*app_id) {
-                discovered_pairs.push((*acct_id, *app_id, folder_id.clone()));
-                added_for_acct = true;
-            }
-        }
-        if added_for_acct && !accounts_found.contains(acct_id) {
-            accounts_found.push(*acct_id);
-        }
-    }
-    accounts_found.sort_unstable();
-
-    let existing_cache = fp.as_deref().and_then(load_persisted_cloud_cache);
-    let mut existing_map: HashMap<(u32, u32), PersistedCloudCatalogItem> = HashMap::new();
-    if let Some(prev) = existing_cache {
-        for item in prev.items {
-            existing_map.insert((item.account_id, item.app_id), item);
-        }
-    }
-
-    if let Some(ref fingerprint) = fp {
-        let _ = upsert_persisted_cloud_folders(
-            fingerprint,
-            active_local_account,
-            accounts_found.clone(),
-            &discovered_pairs,
-        );
-    }
-
-    if discovered_pairs.is_empty() {
-        return empty_folders_discovery_result(
-            "empty",
-            "none",
-            active_local_account,
-            false,
-            false,
-            None,
-            if is_pt {
-                "Nenhum jogo ou save encontrado no Google Drive.".to_string()
-            } else {
-                "No games or saves found on Google Drive.".to_string()
-            },
-            None,
-        );
-    }
-
-    let acf_names = build_local_acf_names_map(steam_path);
-    let cached_names = load_app_names_cache();
-
-    let mut games: Vec<CloudFolderGameDto> = Vec::with_capacity(discovered_pairs.len());
-    let mut ready_count: usize = 0;
-    let mut pending_count: usize = 0;
-    let mut saves_count: usize = 0;
-    let mut total_bytes: u64 = 0;
-
-    for (acct_id, app_id, folder_id) in discovered_pairs {
-        let prev_item = existing_map.get(&(acct_id, app_id));
-        let is_ready = !force_refresh && prev_item.map(|it| it.details_loaded).unwrap_or(false);
-        let details_state = if is_ready {
-            if let Some(it) = prev_item {
-                let mut cloned = it.clone();
-                cloned.folder_id = folder_id.clone();
-                hydrate_memory_cache_from_persisted_item(&cloned);
-            }
-            ready_count += 1;
-            "ready"
-        } else {
-            pending_count += 1;
-            "pending"
-        };
-
-        let dto = build_cloud_folder_game_dto(
-            acct_id,
-            app_id,
-            folder_id,
-            details_state,
-            prev_item,
-            &acf_names,
-            &cached_names,
-        );
-        if is_ready {
-            saves_count = saves_count.saturating_add(dto.file_count);
-            total_bytes = total_bytes.saturating_add(dto.total_bytes);
-        }
-        games.push(dto);
-    }
-
-    sort_cloud_folder_games(&mut games, active_local_account);
-
-    let account_mode = determine_phase1_account_mode(active_local_account, &accounts_found);
-    let multiple_accounts = accounts_found.len() > 1;
-    let games_count = games.len();
-    let total_size_formatted = format_size(total_bytes);
-    let message = if pending_count > 0 {
-        if is_pt {
-            format!(
-                "Encontrados {} jogo(s) no Google Drive. Carregando detalhes em segundo plano...",
-                games_count
-            )
-        } else {
-            format!(
-                "Found {} game(s) on Google Drive. Loading details in the background...",
-                games_count
-            )
-        }
-    } else if is_pt {
-        format!(
-            "{} jogo(s) e {} arquivo(s) de save ({}) encontrados no Google Drive.",
-            games_count, saves_count, total_size_formatted
-        )
-    } else {
-        format!(
-            "{} game(s) and {} save file(s) ({}) found on Google Drive.",
-            games_count, saves_count, total_size_formatted
-        )
-    };
-
-    CloudFoldersDiscoveryResultDto {
-        status: "found".to_string(),
-        account_mode: account_mode.to_string(),
+    let cache_path = get_cloud_catalog_cache_path();
+    discover_cloud_game_folders_with_snapshot(
+        steam_path,
+        &cache_path,
+        fp.as_deref(),
         active_local_account,
-        accounts_found,
-        multiple_accounts,
-        games_count,
-        ready_count,
-        pending_count,
-        saves_count,
-        total_bytes,
-        total_size_formatted,
-        from_cache: false,
-        rate_limited: false,
-        retry_after_ms: None,
-        games,
-        message,
-        error: None,
-    }
-}
-
-fn lookup_app_folder_id_in_drive(
-    token: &str,
-    account_id: u32,
-    app_id: u32,
-) -> DriveListStatus<Option<String>> {
-    let root_folders =
-        match find_all_drive_folders_status_with_options(token, "ChronoKeep", None, UI_DRIVE_OPTS) {
-            DriveListStatus::Ok(folders) => folders,
-            DriveListStatus::AuthExpired => return DriveListStatus::AuthExpired,
-            DriveListStatus::Error(detail) => return DriveListStatus::Error(detail),
-        };
-    if root_folders.is_empty() {
-        return DriveListStatus::Ok(None);
-    }
-
-    let acct_name = account_id.to_string();
-    let app_name = app_id.to_string();
-
-    for root in root_folders {
-        let acct_folders = match find_all_drive_folders_status_with_options(
-            token,
-            &acct_name,
-            Some(&root.id),
-            UI_DRIVE_OPTS,
-        ) {
-            DriveListStatus::Ok(list) => list,
-            DriveListStatus::AuthExpired => return DriveListStatus::AuthExpired,
-            DriveListStatus::Error(detail) => return DriveListStatus::Error(detail),
-        };
-        for acct in acct_folders {
-            match find_drive_folder_status_with_options(
-                token,
-                &app_name,
-                Some(&acct.id),
-                UI_DRIVE_OPTS,
-            ) {
-                DriveListStatus::Ok(Some(app_fid)) => return DriveListStatus::Ok(Some(app_fid)),
-                DriveListStatus::Ok(None) => {}
-                DriveListStatus::AuthExpired => return DriveListStatus::AuthExpired,
-                DriveListStatus::Error(detail) => return DriveListStatus::Error(detail),
-            }
-        }
-    }
-
-    DriveListStatus::Ok(None)
+        force_refresh,
+        is_pt,
+        || list_all_drive_items_status_with_options(&token, UI_DRIVE_OPTS),
+    )
 }
 
 fn make_inspect_result_error(
@@ -2489,6 +3064,231 @@ fn make_inspect_result_error(
         rate_limited,
         retry_after_ms,
         error,
+    }
+}
+
+pub(crate) fn inspect_cloud_game_item_with_snapshot<F>(
+    app_id: u32,
+    effective_account: u32,
+    active_local_account: u32,
+    folder_id: Option<String>,
+    cache_path: &Path,
+    account_fingerprint: Option<&str>,
+    force_refresh: bool,
+    fetch_snapshot_items: F,
+) -> CloudGameInspectResultDto
+where
+    F: FnMut() -> DriveListStatus<Vec<DriveSnapshotItem>>,
+{
+    if is_system_app_id(app_id) || effective_account == 0 {
+        return make_inspect_result_error(
+            "no_cloud_backup",
+            effective_account,
+            app_id,
+            None,
+            false,
+            None,
+            None,
+        );
+    }
+
+    let fp_clean = account_fingerprint.filter(|s| !s.trim().is_empty());
+
+    let check_cached = || -> Option<CloudGameInspectResultDto> {
+        if force_refresh {
+            return None;
+        }
+        if let Some(cached) = cache_get_cloud_app(effective_account, app_id) {
+            let total_bytes: u64 = cached.files.iter().map(|f| f.size).sum();
+            return Some(CloudGameInspectResultDto {
+                status: "ready".to_string(),
+                account_id: effective_account,
+                app_id,
+                folder_id: Some(cached.app_folder_id),
+                file_count: cached.files.len(),
+                total_bytes,
+                total_size_formatted: format_size(total_bytes),
+                last_sync_ts: cached.last_sync_ts,
+                change_number: cached.change_number,
+                has_manifest: cached.has_manifest,
+                files: cached.files,
+                rate_limited: false,
+                retry_after_ms: None,
+                error: None,
+            });
+        }
+        if let Some(fp) = fp_clean {
+            let _guard = cloud_catalog_cache_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = load_persisted_cloud_cache_from_path(cache_path, fp) {
+                if let Some(item) = cache.items.into_iter().find(|it| {
+                    it.account_id == effective_account && it.app_id == app_id && it.details_loaded
+                }) {
+                    hydrate_memory_cache_from_persisted_item(&item);
+                    let total_bytes: u64 = item.files.iter().map(|f| f.size).sum();
+                    return Some(CloudGameInspectResultDto {
+                        status: "ready".to_string(),
+                        account_id: effective_account,
+                        app_id,
+                        folder_id: Some(item.folder_id),
+                        file_count: item.files.len(),
+                        total_bytes,
+                        total_size_formatted: format_size(total_bytes),
+                        last_sync_ts: item.last_sync_ts,
+                        change_number: item.change_number,
+                        has_manifest: item.has_manifest,
+                        files: item.files,
+                        rate_limited: false,
+                        retry_after_ms: None,
+                        error: None,
+                    });
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(hit) = check_cached() {
+        return hit;
+    }
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_inspect_result_error(
+            "error",
+            effective_account,
+            app_id,
+            folder_id,
+            true,
+            Some(rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
+    // Serialize all GUI Google Drive snapshot inspections (modal vs. background queue)
+    let _inspect_gate = gui_cloud_inspect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Re-check caches & global pause after acquiring gate
+    if let Some(hit) = check_cached() {
+        return hit;
+    }
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_inspect_result_error(
+            "error",
+            effective_account,
+            app_id,
+            folder_id,
+            true,
+            Some(rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
+    let fp_str = fp_clean.unwrap_or("");
+    let snap = match fetch_or_reuse_cloud_snapshot_with_fetcher(
+        fp_str,
+        active_local_account,
+        force_refresh,
+        fetch_snapshot_items,
+    ) {
+        DriveListStatus::Ok(s) => s,
+        DriveListStatus::AuthExpired => {
+            return make_inspect_result_error(
+                "auth_expired",
+                effective_account,
+                app_id,
+                folder_id,
+                false,
+                None,
+                Some("auth_expired".to_string()),
+            );
+        }
+        DriveListStatus::Error(detail) => {
+            let rate_limited =
+                is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some();
+            return make_inspect_result_error(
+                "error",
+                effective_account,
+                app_id,
+                folder_id,
+                rate_limited,
+                if rate_limited {
+                    Some(current_global_rate_limit_ms().unwrap_or(15_000))
+                } else {
+                    None
+                },
+                Some(format_cloud_error_code("drive_inspect_error", &detail)),
+            );
+        }
+    };
+
+    let persisted_items: Vec<PersistedCloudCatalogItem> = if let Some(fp) = fp_clean {
+        let _guard = cloud_catalog_cache_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        upsert_persisted_cloud_snapshot_at_path(cache_path, fp, active_local_account, &snap.tree)
+            .items
+    } else {
+        let now = current_unix_secs();
+        snap.tree
+            .apps
+            .iter()
+            .map(|entry| {
+                let (change_number, files) = snapshot_entry_to_save_dtos(entry, None);
+                PersistedCloudCatalogItem {
+                    account_id: entry.account_id,
+                    app_id: entry.app_id,
+                    folder_id: entry.folder_id.clone(),
+                    details_loaded: true,
+                    change_number,
+                    has_manifest: entry.has_manifest,
+                    manifest_md5: entry.manifest_md5.clone(),
+                    last_sync_ts: entry.last_sync_ts,
+                    files,
+                    inspected_at_ts: Some(now),
+                }
+            })
+            .collect()
+    };
+
+    for item in &persisted_items {
+        hydrate_memory_cache_from_persisted_item(item);
+    }
+
+    if let Some(target) = persisted_items
+        .into_iter()
+        .find(|it| it.account_id == effective_account && it.app_id == app_id)
+    {
+        let total_bytes: u64 = target.files.iter().map(|f| f.size).sum();
+        CloudGameInspectResultDto {
+            status: "ready".to_string(),
+            account_id: effective_account,
+            app_id,
+            folder_id: Some(target.folder_id),
+            file_count: target.files.len(),
+            total_bytes,
+            total_size_formatted: format_size(total_bytes),
+            last_sync_ts: target.last_sync_ts,
+            change_number: target.change_number,
+            has_manifest: target.has_manifest,
+            files: target.files,
+            rate_limited: false,
+            retry_after_ms: None,
+            error: None,
+        }
+    } else {
+        make_inspect_result_error(
+            "no_cloud_backup",
+            effective_account,
+            app_id,
+            None,
+            false,
+            None,
+            None,
+        )
     }
 }
 
@@ -2554,11 +3354,9 @@ fn inspect_cloud_game_item_impl(
             };
         }
         if let Some(cache) = fp.as_deref().and_then(load_persisted_cloud_cache) {
-            if let Some(item) = cache
-                .items
-                .into_iter()
-                .find(|it| it.account_id == effective_account && it.app_id == app_id && it.details_loaded)
-            {
+            if let Some(item) = cache.items.into_iter().find(|it| {
+                it.account_id == effective_account && it.app_id == app_id && it.details_loaded
+            }) {
                 hydrate_memory_cache_from_persisted_item(&item);
                 let total_bytes: u64 = item.files.iter().map(|f| f.size).sum();
                 return CloudGameInspectResultDto {
@@ -2579,6 +3377,18 @@ fn inspect_cloud_game_item_impl(
                 };
             }
         }
+    }
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_inspect_result_error(
+            "error",
+            effective_account,
+            app_id,
+            folder_id,
+            true,
+            Some(rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
     }
 
     let token = match get_access_token_checked_with_options(&token_path, UI_DRIVE_OPTS) {
@@ -2618,172 +3428,17 @@ fn inspect_cloud_game_item_impl(
         }
     };
 
-    let cached_folder_id = fp
-        .as_deref()
-        .and_then(load_persisted_cloud_cache)
-        .and_then(|c| {
-            c.items
-                .into_iter()
-                .find(|it| it.account_id == effective_account && it.app_id == app_id)
-                .map(|it| it.folder_id)
-        })
-        .filter(|id| !id.trim().is_empty());
-
-    let provided_folder_id = folder_id.filter(|id| !id.trim().is_empty());
-    let mut used_cached_or_provided_id = false;
-    let resolved_folder_id = if let Some(fid) = provided_folder_id.or(cached_folder_id) {
-        used_cached_or_provided_id = true;
-        fid
-    } else {
-        match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-            DriveListStatus::Ok(Some(fid)) => fid,
-            DriveListStatus::Ok(None) => {
-                return make_inspect_result_error(
-                    "no_cloud_backup",
-                    effective_account,
-                    app_id,
-                    None,
-                    false,
-                    None,
-                    None,
-                );
-            }
-            DriveListStatus::AuthExpired => {
-                return make_inspect_result_error(
-                    "auth_expired",
-                    effective_account,
-                    app_id,
-                    None,
-                    false,
-                    None,
-                    Some("auth_expired".to_string()),
-                );
-            }
-            DriveListStatus::Error(detail) => {
-                let rate_limited = is_rate_limited_diagnostic(&detail);
-                return make_inspect_result_error(
-                    "error",
-                    effective_account,
-                    app_id,
-                    None,
-                    rate_limited,
-                    if rate_limited { Some(2_000) } else { None },
-                    Some(format_cloud_error_code("drive_lookup_error", &detail)),
-                );
-            }
-        }
-    };
-
-    let mut inspect_res =
-        inspect_cloud_app_folder(&token, effective_account, app_id, &resolved_folder_id);
-    let mut final_folder_id = resolved_folder_id;
-
-    // If a passed/cached folder_id became stale (404), re-resolve once from Drive
-    if let DriveListStatus::Error(ref detail) = inspect_res {
-        if used_cached_or_provided_id && detail.contains("http=404") {
-            clear_folder_cache();
-            match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-                DriveListStatus::Ok(Some(fresh_id)) => {
-                    final_folder_id = fresh_id;
-                    inspect_res = inspect_cloud_app_folder(
-                        &token,
-                        effective_account,
-                        app_id,
-                        &final_folder_id,
-                    );
-                }
-                DriveListStatus::Ok(None) => {
-                    return make_inspect_result_error(
-                        "no_cloud_backup",
-                        effective_account,
-                        app_id,
-                        None,
-                        false,
-                        None,
-                        None,
-                    );
-                }
-                DriveListStatus::AuthExpired => {
-                    return make_inspect_result_error(
-                        "auth_expired",
-                        effective_account,
-                        app_id,
-                        None,
-                        false,
-                        None,
-                        Some("auth_expired".to_string()),
-                    );
-                }
-                DriveListStatus::Error(lookup_detail) => {
-                    let rate_limited = is_rate_limited_diagnostic(&lookup_detail);
-                    return make_inspect_result_error(
-                        "error",
-                        effective_account,
-                        app_id,
-                        Some(final_folder_id),
-                        rate_limited,
-                        if rate_limited { Some(2_000) } else { None },
-                        Some(format_cloud_error_code("drive_lookup_error", &lookup_detail)),
-                    );
-                }
-            }
-        }
-    }
-
-    match inspect_res {
-        DriveListStatus::Ok(app) => {
-            let total_bytes: u64 = app.files.iter().map(|f| f.size).sum();
-            let file_count = app.files.len();
-            let last_sync_ts = app.last_sync_ts;
-            let change_number = app.change_number;
-            let has_manifest = app.has_manifest;
-            let files = app.files.clone();
-            let out_folder_id = app.app_folder_id.clone();
-
-            cache_put_cloud_app(app.clone());
-            if let Some(ref fingerprint) = fp {
-                upsert_persisted_cloud_item_details(fingerprint, active_local_account, &app);
-            }
-
-            CloudGameInspectResultDto {
-                status: "ready".to_string(),
-                account_id: effective_account,
-                app_id,
-                folder_id: Some(out_folder_id),
-                file_count,
-                total_bytes,
-                total_size_formatted: format_size(total_bytes),
-                last_sync_ts,
-                change_number,
-                has_manifest,
-                files,
-                rate_limited: false,
-                retry_after_ms: None,
-                error: None,
-            }
-        }
-        DriveListStatus::AuthExpired => make_inspect_result_error(
-            "auth_expired",
-            effective_account,
-            app_id,
-            Some(final_folder_id),
-            false,
-            None,
-            Some("auth_expired".to_string()),
-        ),
-        DriveListStatus::Error(detail) => {
-            let rate_limited = is_rate_limited_diagnostic(&detail);
-            make_inspect_result_error(
-                "error",
-                effective_account,
-                app_id,
-                Some(final_folder_id),
-                rate_limited,
-                if rate_limited { Some(2_000) } else { None },
-                Some(format_cloud_error_code("drive_inspect_error", &detail)),
-            )
-        }
-    }
+    let cache_path = get_cloud_catalog_cache_path();
+    inspect_cloud_game_item_with_snapshot(
+        app_id,
+        effective_account,
+        active_local_account,
+        folder_id,
+        &cache_path,
+        fp.as_deref(),
+        force_refresh,
+        || list_all_drive_items_status_with_options(&token, UI_DRIVE_OPTS),
+    )
 }
 
 fn empty_discovery_result(
@@ -2874,6 +3529,30 @@ fn discover_cloud_games_uncached(
     active_local_account: u32,
     is_pt: bool,
 ) -> CloudDiscoveryResultDto {
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return empty_discovery_result(
+            "error",
+            "none",
+            active_local_account,
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some(rate_limit_cooldown_diagnostic(rem_ms)),
+        );
+    }
+
+    let _inspect_gate = gui_cloud_inspect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return empty_discovery_result(
+            "error",
+            "none",
+            active_local_account,
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some(rate_limit_cooldown_diagnostic(rem_ms)),
+        );
+    }
+
     let token = match get_access_token_checked_with_options(token_path, UI_DRIVE_OPTS) {
         DriveTokenStatus::Valid(tok) => tok,
         DriveTokenStatus::NotConfigured => {
@@ -2917,60 +3596,16 @@ fn discover_cloud_games_uncached(
         }
     };
 
-    let root_folder_id =
-        match find_drive_folder_status_with_options(&token, "ChronoKeep", None, UI_DRIVE_OPTS) {
-            DriveListStatus::Ok(Some(id)) => id,
-            DriveListStatus::Ok(None) => {
-                return empty_discovery_result(
-                    "empty",
-                    "none",
-                    active_local_account,
-                    if is_pt {
-                        "Nenhum jogo ou save encontrado no Google Drive.".to_string()
-                    } else {
-                        "No games or saves found on Google Drive.".to_string()
-                    },
-                    None,
-                );
-            }
-            DriveListStatus::AuthExpired => {
-                return empty_discovery_result(
-                    "auth_expired",
-                    "none",
-                    active_local_account,
-                    if is_pt {
-                        "Sessão do Google Drive expirada. Reconecte sua conta para consultar seus backups.".to_string()
-                    } else {
-                        "Google Drive session expired. Reconnect your account to inspect your backups.".to_string()
-                    },
-                    Some("auth_expired".to_string()),
-                );
-            }
-            DriveListStatus::Error(detail) => {
-                return empty_discovery_result(
-                    "error",
-                    "none",
-                    active_local_account,
-                    if is_pt {
-                        "Falha ao consultar a pasta do ChronoKeep no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Failed to query the ChronoKeep folder on Google Drive. Please try again.".to_string()
-                    },
-                    Some(format_cloud_error_code("drive_root_lookup_error", &detail)),
-                );
-            }
-        };
-
-    let resolution = match resolve_account_app_folders(
+    let fp = compute_account_fingerprint(token_path);
+    let snap = match fetch_or_reuse_cloud_snapshot(
+        &token,
+        fp.as_deref(),
         active_local_account,
-        &root_folder_id,
-        |parent_id, name| {
-            find_drive_folder_status_with_options(&token, name, Some(parent_id), UI_DRIVE_OPTS)
-        },
-        |parent_id| list_drive_folders_status_with_options(&token, parent_id, UI_DRIVE_OPTS),
+        false,
+        UI_DRIVE_OPTS,
     ) {
-        Ok(res) => res,
-        Err(AccountFolderResolutionError::AuthExpired) => {
+        DriveListStatus::Ok(s) => s,
+        DriveListStatus::AuthExpired => {
             return empty_discovery_result(
                 "auth_expired",
                 "none",
@@ -2983,43 +3618,61 @@ fn discover_cloud_games_uncached(
                 Some("auth_expired".to_string()),
             );
         }
-        Err(AccountFolderResolutionError::Failed { code, detail }) => {
-            let message = match code {
-                "drive_accounts_list_error" => {
-                    if is_pt {
-                        "Falha ao listar contas de backup no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Failed to list backup accounts on Google Drive. Please try again.".to_string()
-                    }
-                }
-                "drive_active_account_lookup_error" | "drive_active_account_list_error" => {
-                    if is_pt {
-                        "Erro ao consultar os backups da sua conta Steam no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Error querying your Steam account backups on Google Drive. Please try again.".to_string()
-                    }
-                }
-                _ => {
-                    if is_pt {
-                        "Erro ao consultar os jogos salvos no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Error querying saved games on Google Drive. Please try again.".to_string()
-                    }
-                }
+        DriveListStatus::Error(detail) => {
+            let msg = if is_rate_limited_diagnostic(&detail) {
+                rate_limit_pause_message(is_pt, current_global_rate_limit_ms().unwrap_or(15_000))
+            } else if is_pt {
+                "Erro ao consultar os jogos salvos no Google Drive. Tente novamente.".to_string()
+            } else {
+                "Error querying saved games on Google Drive. Please try again.".to_string()
             };
             return empty_discovery_result(
                 "error",
                 "none",
                 active_local_account,
-                message,
-                Some(format_cloud_error_code(code, &detail)),
+                msg,
+                Some(format_cloud_error_code("drive_snapshot_list_error", &detail)),
             );
         }
     };
 
-    let app_folders_by_account = resolution.app_folders_by_account;
-    let account_apps_pairs = resolution.account_apps_pairs;
+    let persisted_items: Vec<PersistedCloudCatalogItem> = if let Some(ref fingerprint) = fp {
+        upsert_persisted_cloud_snapshot(fingerprint, active_local_account, &snap.tree)
+            .map(|c| c.items)
+            .unwrap_or_default()
+    } else {
+        let now = current_unix_secs();
+        snap.tree
+            .apps
+            .iter()
+            .map(|entry| {
+                let (change_number, files) = snapshot_entry_to_save_dtos(entry, None);
+                PersistedCloudCatalogItem {
+                    account_id: entry.account_id,
+                    app_id: entry.app_id,
+                    folder_id: entry.folder_id.clone(),
+                    details_loaded: true,
+                    change_number,
+                    has_manifest: entry.has_manifest,
+                    manifest_md5: entry.manifest_md5.clone(),
+                    last_sync_ts: entry.last_sync_ts,
+                    files,
+                    inspected_at_ts: Some(now),
+                }
+            })
+            .collect()
+    };
 
+    let mut apps_by_account: HashMap<u32, Vec<u32>> = HashMap::new();
+    for item in &persisted_items {
+        if item.account_id > 0 && !is_system_app_id(item.app_id) {
+            apps_by_account
+                .entry(item.account_id)
+                .or_default()
+                .push(item.app_id);
+        }
+    }
+    let account_apps_pairs: Vec<(u32, Vec<u32>)> = apps_by_account.into_iter().collect();
     let (selected_accounts, account_mode) =
         select_target_cloud_accounts(active_local_account, &account_apps_pairs);
 
@@ -3037,166 +3690,65 @@ fn discover_cloud_games_uncached(
         );
     }
 
-    let mut jobs: Vec<(u32, u32, String)> = Vec::new();
-    for &acct_id in &selected_accounts {
-        if let Some(apps) = app_folders_by_account.get(&acct_id) {
-            for (app_id, folder_id) in apps {
-                if !is_system_app_id(*app_id) {
-                    jobs.push((acct_id, *app_id, folder_id.clone()));
-                }
-            }
-        }
-    }
-
-    if jobs.is_empty() {
-        return empty_discovery_result(
-            "empty",
-            account_mode,
-            active_local_account,
-            if is_pt {
-                "Nenhum jogo ou save encontrado no Google Drive.".to_string()
-            } else {
-                "No games or saves found on Google Drive.".to_string()
-            },
-            None,
-        );
-    }
-
-    // Parallel inspection bounded to MAX_CLOUD_DISCOVERY_WORKERS (4)
-    let next_idx = AtomicUsize::new(0);
-    let auth_expired_flag = AtomicBool::new(false);
-    let inspected_results: Mutex<Vec<CachedCloudApp>> = Mutex::new(Vec::with_capacity(jobs.len()));
-    let first_inspect_error: Mutex<Option<String>> = Mutex::new(None);
-    let worker_count = jobs.len().min(MAX_CLOUD_DISCOVERY_WORKERS);
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let jobs_ref = &jobs;
-            let token_ref = token.as_str();
-            let next_ref = &next_idx;
-            let auth_flag_ref = &auth_expired_flag;
-            let out_ref = &inspected_results;
-            let err_ref = &first_inspect_error;
-
-            scope.spawn(move || loop {
-                if auth_flag_ref.load(Ordering::Relaxed) {
-                    break;
-                }
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= jobs_ref.len() {
-                    break;
-                }
-                let (acct_id, app_id, ref folder_id) = jobs_ref[idx];
-                match inspect_cloud_app_folder(token_ref, acct_id, app_id, folder_id) {
-                    DriveListStatus::Ok(app) => {
-                        if let Ok(mut guard) = out_ref.lock() {
-                            guard.push(app);
-                        }
-                    }
-                    DriveListStatus::AuthExpired => {
-                        auth_flag_ref.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    DriveListStatus::Error(detail) => {
-                        if let Ok(mut guard) = err_ref.lock() {
-                            if guard.is_none() {
-                                *guard = Some(detail);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    if auth_expired_flag.load(Ordering::Relaxed) {
-        return empty_discovery_result(
-            "auth_expired",
-            "none",
-            active_local_account,
-            if is_pt {
-                "Sessão do Google Drive expirada. Reconecte sua conta para consultar seus backups.".to_string()
-            } else {
-                "Google Drive session expired. Reconnect your account to inspect your backups.".to_string()
-            },
-            Some("auth_expired".to_string()),
-        );
-    }
-
-    let inspected = inspected_results.into_inner().unwrap_or_default();
-    let inspect_err_detail = first_inspect_error.into_inner().ok().flatten();
-    if inspected.is_empty() {
-        if let Some(detail) = inspect_err_detail {
-            return empty_discovery_result(
-                "error",
-                "none",
-                active_local_account,
-                if is_pt {
-                    "Erro ao inspecionar os saves dos jogos no Google Drive. Tente novamente.".to_string()
-                } else {
-                    "Error inspecting game saves on Google Drive. Please try again.".to_string()
-                },
-                Some(format_cloud_error_code("drive_inspect_error", &detail)),
-            );
-        }
-    }
+    let selected_set: HashSet<u32> = selected_accounts.into_iter().collect();
     let acf_names = build_local_acf_names_map(steam_path);
     let cached_names = load_app_names_cache();
 
-    let mut games: Vec<CloudDiscoveredGameDto> = Vec::with_capacity(inspected.len());
+    let mut games: Vec<CloudDiscoveredGameDto> = Vec::new();
     let mut total_saves: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut accounts_with_games: Vec<u32> = Vec::new();
 
-    for app in inspected {
-        let file_count = app.files.len();
-        let app_bytes: u64 = app.files.iter().map(|f| f.size).sum();
+    for item in persisted_items {
+        hydrate_memory_cache_from_persisted_item(&item);
+        if !selected_set.contains(&item.account_id) || is_system_app_id(item.app_id) {
+            continue;
+        }
+        let file_count = item.files.len();
+        let app_bytes: u64 = item.files.iter().map(|f| f.size).sum();
         total_saves = total_saves.saturating_add(file_count);
         total_bytes = total_bytes.saturating_add(app_bytes);
 
-        if !accounts_with_games.contains(&app.account_id) {
-            accounts_with_games.push(app.account_id);
+        if !accounts_with_games.contains(&item.account_id) {
+            accounts_with_games.push(item.account_id);
         }
 
         let resolved_name = acf_names
-            .get(&app.app_id)
+            .get(&item.app_id)
             .cloned()
             .or_else(|| {
                 cached_names
-                    .get(&app.app_id)
-                    .filter(|n| !is_placeholder_app_name(app.app_id, n))
+                    .get(&item.app_id)
+                    .filter(|n| !is_placeholder_app_name(item.app_id, n))
                     .cloned()
             })
-            .unwrap_or_else(|| format!("AppID {}", app.app_id));
-        let name_resolved = !is_placeholder_app_name(app.app_id, &resolved_name);
+            .unwrap_or_else(|| format!("AppID {}", item.app_id));
+        let name_resolved = !is_placeholder_app_name(item.app_id, &resolved_name);
 
-        let dto = CloudDiscoveredGameDto {
-            account_id: app.account_id,
-            app_id: app.app_id,
+        games.push(CloudDiscoveredGameDto {
+            account_id: item.account_id,
+            app_id: item.app_id,
             name: resolved_name,
             name_resolved,
             file_count,
             total_bytes: app_bytes,
             total_size_formatted: format_size(app_bytes),
-            last_sync_ts: app.last_sync_ts,
-            change_number: app.change_number,
-            has_manifest: app.has_manifest,
+            last_sync_ts: item.last_sync_ts,
+            change_number: item.change_number,
+            has_manifest: item.has_manifest,
             cover_url: format!(
                 "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_600x900.jpg",
-                app.app_id
+                item.app_id
             ),
             hero_url: format!(
                 "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/library_hero.jpg",
-                app.app_id
+                item.app_id
             ),
             header_url: format!(
                 "https://cdn.cloudflare.steamstatic.com/steam/apps/{}/header.jpg",
-                app.app_id
+                item.app_id
             ),
-        };
-
-        cache_put_cloud_app(app);
-        games.push(dto);
+        });
     }
 
     accounts_with_games.sort_unstable();
@@ -3261,6 +3813,7 @@ fn get_game_save_details_impl(
     steam_path: &Path,
     vault_path: &Path,
     force_refresh: bool,
+    skip_cloud_lookup: bool,
 ) -> GameSaveDetailsDto {
     let effective_account = if account_id > 0 {
         account_id
@@ -3333,19 +3886,24 @@ fn get_game_save_details_impl(
                 .find(|it| it.account_id == effective_account && it.app_id == app_id)
         });
 
-    // Fast path from discovery cache (memory or persisted disk) when not forcing refresh
+    // Fast path from discovery cache (memory or persisted disk) when not forcing refresh.
+    // Note: if the game has a cloud manifest.tsv but change_number == 0 (populated from snapshot
+    // metadata only), we fall through to download manifest.tsv once (at most 1 HTTP call) so the
+    // modal shows exact CN & SHA-1 for R03 restore eligibility.
     if !force_refresh {
         if let Some(cached) = cache_get_cloud_app(effective_account, app_id) {
-            return make_dto(
-                "ready",
-                None,
-                cached.change_number,
-                cached.last_sync_ts,
-                cached.files,
-            );
+            if !cached.has_manifest || cached.change_number > 0 {
+                return make_dto(
+                    "ready",
+                    None,
+                    cached.change_number,
+                    cached.last_sync_ts,
+                    cached.files,
+                );
+            }
         }
         if let Some(ref item) = persisted_item {
-            if item.details_loaded {
+            if item.details_loaded && (!item.has_manifest || item.change_number > 0) {
                 hydrate_memory_cache_from_persisted_item(item);
                 return make_dto(
                     "ready",
@@ -3356,6 +3914,69 @@ fn get_game_save_details_impl(
                 );
             }
         }
+        if skip_cloud_lookup {
+            return make_dto("no_cloud_backup", None, 0, None, Vec::new());
+        }
+    }
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_dto(
+            "rate_limited",
+            Some(rate_limit_cooldown_diagnostic(rem_ms)),
+            0,
+            None,
+            Vec::new(),
+        );
+    }
+
+    // Serialize network inspection with background inspect_cloud_game_item queue
+    let _inspect_gate = gui_cloud_inspect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Re-check caches and global rate-limit after acquiring gate
+    if !force_refresh {
+        if let Some(cached) = cache_get_cloud_app(effective_account, app_id) {
+            if !cached.has_manifest || cached.change_number > 0 {
+                return make_dto(
+                    "ready",
+                    None,
+                    cached.change_number,
+                    cached.last_sync_ts,
+                    cached.files,
+                );
+            }
+        }
+        let fresh_persisted = fp
+            .as_deref()
+            .and_then(load_persisted_cloud_cache)
+            .and_then(|c| {
+                c.items
+                    .into_iter()
+                    .find(|it| it.account_id == effective_account && it.app_id == app_id)
+            });
+        if let Some(ref item) = fresh_persisted {
+            if item.details_loaded && (!item.has_manifest || item.change_number > 0) {
+                hydrate_memory_cache_from_persisted_item(item);
+                return make_dto(
+                    "ready",
+                    None,
+                    item.change_number,
+                    item.last_sync_ts,
+                    item.files.clone(),
+                );
+            }
+        }
+    }
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_dto(
+            "rate_limited",
+            Some(rate_limit_cooldown_diagnostic(rem_ms)),
+            0,
+            None,
+            Vec::new(),
+        );
     }
 
     let token = match get_access_token_checked_with_options(&token_path, UI_DRIVE_OPTS) {
@@ -3383,57 +4004,124 @@ fn get_game_save_details_impl(
         }
     };
 
-    if force_refresh {
-        clear_folder_cache();
-    }
-
-    let cached_folder_id = persisted_item
-        .as_ref()
-        .map(|it| it.folder_id.clone())
-        .filter(|id| !id.trim().is_empty());
-
-    let mut used_cached_folder_id = false;
-    let mut app_folder_id = if let Some(fid) = cached_folder_id {
-        used_cached_folder_id = true;
-        fid
-    } else {
-        match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-            DriveListStatus::Ok(Some(id)) => id,
-            DriveListStatus::Ok(None) => return make_dto("no_cloud_backup", None, 0, None, Vec::new()),
-            DriveListStatus::AuthExpired => {
+    let snap = match fetch_or_reuse_cloud_snapshot(
+        &token,
+        fp.as_deref(),
+        active_local_account,
+        force_refresh,
+        UI_DRIVE_OPTS,
+    ) {
+        DriveListStatus::Ok(s) => s,
+        DriveListStatus::AuthExpired => {
+            return make_dto(
+                "auth_expired",
+                Some("auth_expired".to_string()),
+                0,
+                None,
+                Vec::new(),
+            );
+        }
+        DriveListStatus::Error(detail) => {
+            if is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some() {
+                let rem_ms = current_global_rate_limit_ms().unwrap_or(15_000);
                 return make_dto(
-                    "auth_expired",
-                    Some("auth_expired".to_string()),
+                    "rate_limited",
+                    Some(rate_limit_cooldown_diagnostic(rem_ms)),
                     0,
                     None,
                     Vec::new(),
                 );
             }
-            DriveListStatus::Error(detail) => {
-                return make_dto(
-                    "error",
-                    Some(format_cloud_error_code("drive_lookup_error", &detail)),
-                    0,
-                    None,
-                    Vec::new(),
-                );
-            }
+            return make_dto(
+                "error",
+                Some(format_cloud_error_code("drive_snapshot_list_error", &detail)),
+                0,
+                None,
+                Vec::new(),
+            );
         }
     };
 
-    let mut inspect_res =
-        inspect_cloud_app_folder(&token, effective_account, app_id, &app_folder_id);
-    if let DriveListStatus::Error(ref detail) = inspect_res {
-        if used_cached_folder_id && detail.contains("http=404") {
-            clear_folder_cache();
-            match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-                DriveListStatus::Ok(Some(fresh_id)) => {
-                    app_folder_id = fresh_id;
-                    inspect_res =
-                        inspect_cloud_app_folder(&token, effective_account, app_id, &app_folder_id);
-                }
-                DriveListStatus::Ok(None) => {
-                    return make_dto("no_cloud_backup", None, 0, None, Vec::new());
+    let persisted_cache_opt = fp
+        .as_deref()
+        .and_then(|f| upsert_persisted_cloud_snapshot(f, active_local_account, &snap.tree));
+
+    if let Some(ref persisted_cache) = persisted_cache_opt {
+        for item in &persisted_cache.items {
+            hydrate_memory_cache_from_persisted_item(item);
+        }
+    }
+
+    let Some(entry) = snap
+        .tree
+        .apps
+        .iter()
+        .find(|e| e.account_id == effective_account && e.app_id == app_id)
+    else {
+        return make_dto("no_cloud_backup", None, 0, None, Vec::new());
+    };
+
+    let existing_persisted = persisted_cache_opt
+        .as_ref()
+        .and_then(|c| {
+            c.items
+                .iter()
+                .find(|it| it.account_id == effective_account && it.app_id == app_id)
+        });
+
+    let (mut cn, mut files) = if let Some(it) = existing_persisted {
+        (it.change_number, it.files.clone())
+    } else {
+        snapshot_entry_to_save_dtos(entry, persisted_item.as_ref())
+    };
+    let mut last_sync_ts = entry.last_sync_ts;
+
+    // If the app has a manifest.tsv and CN is not yet populated (0), perform at most 1 single
+    // manifest.tsv download to get authoritative CN & SHA-1 — never recursively listing subfolders!
+    if entry.has_manifest && cn == 0 {
+        if let Some(ref manifest_file_id) = entry.manifest_file_id {
+            if let Some(rem_ms) = current_global_rate_limit_ms() {
+                return make_dto(
+                    "rate_limited",
+                    Some(rate_limit_cooldown_diagnostic(rem_ms)),
+                    0,
+                    None,
+                    Vec::new(),
+                );
+            }
+            match download_drive_file_status_with_options(&token, manifest_file_id, UI_DRIVE_OPTS) {
+                DriveListStatus::Ok(bytes) => {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        let manifest = parse_manifest(&text);
+                        let (m_files, m_last_ts) =
+                            manifest_to_cloud_save_dtos(&manifest, entry.manifest_modified_ts);
+                        cn = manifest.change_number;
+                        if !m_files.is_empty() {
+                            files = m_files;
+                        }
+                        if m_last_ts.is_some() {
+                            last_sync_ts = m_last_ts;
+                        }
+                        let updated_app = CachedCloudApp {
+                            account_id: effective_account,
+                            app_id,
+                            app_folder_id: entry.folder_id.clone(),
+                            change_number: cn,
+                            has_manifest: true,
+                            last_sync_ts,
+                            files: files.clone(),
+                            manifest_opt: Some(manifest),
+                            cached_at: Instant::now(),
+                        };
+                        cache_put_cloud_app(updated_app.clone());
+                        if let Some(ref fingerprint) = fp {
+                            upsert_persisted_cloud_item_details(
+                                fingerprint,
+                                active_local_account,
+                                &updated_app,
+                            );
+                        }
+                    }
                 }
                 DriveListStatus::AuthExpired => {
                     return make_dto(
@@ -3444,10 +4132,22 @@ fn get_game_save_details_impl(
                         Vec::new(),
                     );
                 }
-                DriveListStatus::Error(lookup_detail) => {
+                DriveListStatus::Error(detail) => {
+                    if is_rate_limited_diagnostic(&detail)
+                        || current_global_rate_limit_ms().is_some()
+                    {
+                        let rem_ms = current_global_rate_limit_ms().unwrap_or(15_000);
+                        return make_dto(
+                            "rate_limited",
+                            Some(rate_limit_cooldown_diagnostic(rem_ms)),
+                            0,
+                            None,
+                            Vec::new(),
+                        );
+                    }
                     return make_dto(
                         "error",
-                        Some(format_cloud_error_code("drive_lookup_error", &lookup_detail)),
+                        Some(format_cloud_error_code("drive_manifest_error", &detail)),
                         0,
                         None,
                         Vec::new(),
@@ -3455,34 +4155,21 @@ fn get_game_save_details_impl(
                 }
             }
         }
+    } else if persisted_cache_opt.is_none() {
+        cache_put_cloud_app(CachedCloudApp {
+            account_id: effective_account,
+            app_id,
+            app_folder_id: entry.folder_id.clone(),
+            change_number: cn,
+            has_manifest: entry.has_manifest,
+            last_sync_ts,
+            files: files.clone(),
+            manifest_opt: None,
+            cached_at: Instant::now(),
+        });
     }
 
-    match inspect_res {
-        DriveListStatus::Ok(app) => {
-            let cn = app.change_number;
-            let ts = app.last_sync_ts;
-            let files = app.files.clone();
-            cache_put_cloud_app(app.clone());
-            if let Some(ref fingerprint) = fp {
-                upsert_persisted_cloud_item_details(fingerprint, active_local_account, &app);
-            }
-            make_dto("ready", None, cn, ts, files)
-        }
-        DriveListStatus::AuthExpired => make_dto(
-            "auth_expired",
-            Some("auth_expired".to_string()),
-            0,
-            None,
-            Vec::new(),
-        ),
-        DriveListStatus::Error(detail) => make_dto(
-            "error",
-            Some(format_cloud_error_code("drive_inspect_error", &detail)),
-            0,
-            None,
-            Vec::new(),
-        ),
-    }
+    make_dto("ready", None, cn, last_sync_ts, files)
 }
 
 fn make_download_result(
@@ -3569,6 +4256,47 @@ fn download_cloud_game_saves_impl(
         );
     };
 
+    let Some(_xproc_lease) = cr_common::gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+        effective_account,
+        app_id,
+        "download",
+        "gui",
+    ) else {
+        return make_download_result(
+            false,
+            "already_in_progress",
+            effective_account,
+            app_id,
+            0,
+            0,
+            0,
+            0,
+            None,
+            if is_pt {
+                "A sincronização deste jogo já está em andamento em segundo plano.".to_string()
+            } else {
+                "Sync for this game is already in progress in the background.".to_string()
+            },
+            None,
+        );
+    };
+
+    if let Some(rem_ms) = current_global_rate_limit_ms() {
+        return make_download_result(
+            false,
+            "error",
+            effective_account,
+            app_id,
+            0,
+            0,
+            0,
+            0,
+            None,
+            rate_limit_pause_message(is_pt, rem_ms),
+            Some("rate_limit_cooldown".to_string()),
+        );
+    }
+
     let Some(token_path) = crate::orphans::find_or_create_gdrive_token_file(steam_path) else {
         return make_download_result(
             false,
@@ -3650,146 +4378,95 @@ fn download_cloud_game_saves_impl(
         }
     };
 
-    let cached_folder_id = cache_get_cloud_app(effective_account, app_id)
-        .map(|c| c.app_folder_id)
-        .filter(|id| !id.trim().is_empty())
-        .or_else(|| {
-            compute_account_fingerprint(&token_path)
-                .as_deref()
-                .and_then(load_persisted_cloud_cache)
-                .and_then(|c| {
-                    c.items
-                        .into_iter()
-                        .find(|it| it.account_id == effective_account && it.app_id == app_id)
-                        .map(|it| it.folder_id)
-                })
-                .filter(|id| !id.trim().is_empty())
-        });
+    let active_local_account = resolve_target_steam_account(steam_path, vault_path, None);
+    let fp = compute_account_fingerprint(&token_path);
+    let download_list_opts = DriveRequestOptions::background(30_000);
 
-    let mut used_cached_folder_id = false;
-    let mut app_folder_id = if let Some(fid) = cached_folder_id {
-        used_cached_folder_id = true;
-        fid
-    } else {
-        match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-            DriveListStatus::Ok(Some(id)) => id,
-            DriveListStatus::Ok(None) => {
-                return make_download_result(
-                    false,
-                    "empty",
-                    effective_account,
-                    app_id,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    if is_pt {
-                        "Nenhum arquivo de save encontrado na nuvem para este jogo.".to_string()
-                    } else {
-                        "No save files found in the cloud for this game.".to_string()
-                    },
-                    None,
-                );
-            }
-            DriveListStatus::AuthExpired => {
-                return make_download_result(
-                    false,
-                    "auth_expired",
-                    effective_account,
-                    app_id,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    if is_pt {
-                        "Sessão do Google Drive expirada. Reconecte sua conta.".to_string()
-                    } else {
-                        "Google Drive session expired. Please reconnect your account.".to_string()
-                    },
-                    Some("auth_expired".to_string()),
-                );
-            }
-            DriveListStatus::Error(detail) => {
-                return make_download_result(
-                    false,
-                    "error",
-                    effective_account,
-                    app_id,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    if is_pt {
-                        "Erro ao localizar a pasta do jogo no Google Drive. Tente novamente."
-                            .to_string()
-                    } else {
-                        "Error locating game folder on Google Drive. Please try again.".to_string()
-                    },
-                    Some(format_cloud_error_code("drive_lookup_error", &detail)),
-                );
-            }
+    let snap = match fetch_or_reuse_cloud_snapshot(
+        &token,
+        fp.as_deref(),
+        active_local_account,
+        true,
+        download_list_opts,
+    ) {
+        DriveListStatus::Ok(s) => s,
+        DriveListStatus::AuthExpired => {
+            return make_download_result(
+                false,
+                "auth_expired",
+                effective_account,
+                app_id,
+                0,
+                0,
+                0,
+                0,
+                None,
+                if is_pt {
+                    "Sessão do Google Drive expirada. Reconecte sua conta.".to_string()
+                } else {
+                    "Google Drive session expired. Please reconnect your account.".to_string()
+                },
+                Some("auth_expired".to_string()),
+            );
+        }
+        DriveListStatus::Error(detail) => {
+            let msg = if is_rate_limited_diagnostic(&detail) {
+                rate_limit_pause_message(is_pt, current_global_rate_limit_ms().unwrap_or(15_000))
+            } else if is_pt {
+                "Erro ao listar arquivos de save no Google Drive. Tente novamente.".to_string()
+            } else {
+                "Error listing save files on Google Drive. Please try again.".to_string()
+            };
+            return make_download_result(
+                false,
+                "error",
+                effective_account,
+                app_id,
+                0,
+                0,
+                0,
+                0,
+                None,
+                msg,
+                Some(format_cloud_error_code("drive_snapshot_list_error", &detail)),
+            );
         }
     };
 
-    let download_list_opts = DriveRequestOptions::background(30_000);
-    let mut list_res =
-        list_drive_files_status_with_options(&token, &app_folder_id, download_list_opts, false);
-    if let DriveListStatus::Error(ref detail) = list_res {
-        if used_cached_folder_id && detail.contains("http=404") {
-            clear_folder_cache();
-            match lookup_app_folder_id_in_drive(&token, effective_account, app_id) {
-                DriveListStatus::Ok(Some(fresh_id)) => {
-                    app_folder_id = fresh_id;
-                    list_res = list_drive_files_status_with_options(
-                        &token,
-                        &app_folder_id,
-                        download_list_opts,
-                        false,
-                    );
-                }
-                DriveListStatus::Ok(None) => {
-                    return make_download_result(
-                        false,
-                        "empty",
-                        effective_account,
-                        app_id,
-                        0,
-                        0,
-                        0,
-                        0,
-                        None,
-                        if is_pt {
-                            "Nenhum arquivo de save encontrado na nuvem para este jogo.".to_string()
-                        } else {
-                            "No save files found in the cloud for this game.".to_string()
-                        },
-                        None,
-                    );
-                }
-                DriveListStatus::AuthExpired => {
-                    return make_download_result(
-                        false,
-                        "auth_expired",
-                        effective_account,
-                        app_id,
-                        0,
-                        0,
-                        0,
-                        0,
-                        None,
-                        if is_pt {
-                            "Sessão do Google Drive expirada. Reconecte sua conta.".to_string()
-                        } else {
-                            "Google Drive session expired. Please reconnect your account."
-                                .to_string()
-                        },
-                        Some("auth_expired".to_string()),
-                    );
-                }
-                DriveListStatus::Error(lookup_detail) => {
+    let Some(entry) = snap
+        .tree
+        .apps
+        .iter()
+        .find(|e| e.account_id == effective_account && e.app_id == app_id)
+    else {
+        return make_download_result(
+            false,
+            "empty",
+            effective_account,
+            app_id,
+            0,
+            0,
+            0,
+            0,
+            None,
+            if is_pt {
+                "Nenhum arquivo de save encontrado na nuvem para este jogo.".to_string()
+            } else {
+                "No save files found in the cloud for this game.".to_string()
+            },
+            None,
+        );
+    };
+
+    let app_folder_id = entry.folder_id.clone();
+
+    // Parse authoritative cloud manifest.tsv if present (R03 CN monotonicity & AC-13 SHA-1)
+    let cloud_manifest = if let Some(ref manifest_file_id) = entry.manifest_file_id {
+        match download_drive_file_status_with_options(&token, manifest_file_id, download_list_opts)
+        {
+            DriveListStatus::Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => parse_manifest(&text),
+                Err(_) => {
                     return make_download_result(
                         false,
                         "error",
@@ -3801,24 +4478,14 @@ fn download_cloud_game_saves_impl(
                         0,
                         None,
                         if is_pt {
-                            "Erro ao localizar a pasta do jogo no Google Drive. Tente novamente."
-                                .to_string()
+                            "Índice manifest.tsv inválido na nuvem. Seus arquivos locais foram mantidos intactos.".to_string()
                         } else {
-                            "Error locating game folder on Google Drive. Please try again."
-                                .to_string()
+                            "Invalid cloud manifest.tsv encoding. Your local files remain untouched.".to_string()
                         },
-                        Some(format_cloud_error_code(
-                            "drive_lookup_error",
-                            &lookup_detail,
-                        )),
+                        Some("manifest_download_failed".to_string()),
                     );
                 }
-            }
-        }
-    }
-
-    let root_items = match list_res {
-            DriveListStatus::Ok(items) => items,
+            },
             DriveListStatus::AuthExpired => {
                 return make_download_result(
                     false,
@@ -3839,37 +4506,22 @@ fn download_cloud_game_saves_impl(
                 );
             }
             DriveListStatus::Error(detail) => {
-                return make_download_result(
-                    false,
-                    "error",
-                    effective_account,
-                    app_id,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    if is_pt {
-                        "Erro ao listar arquivos de save no Google Drive. Tente novamente.".to_string()
-                    } else {
-                        "Error listing save files on Google Drive. Please try again.".to_string()
-                    },
-                    Some(format_cloud_error_code("drive_list_error", &detail)),
-                );
-            }
-        };
-
-    // Parse cloud manifest if present
-    let manifest_item = root_items
-        .iter()
-        .find(|it| it.mime_type != DRIVE_FOLDER_MIME && it.name.eq_ignore_ascii_case("manifest.tsv"))
-        .cloned();
-    let cloud_manifest = if let Some(ref m_item) = manifest_item {
-        match download_drive_file(&token, &m_item.id)
-            .and_then(|b| String::from_utf8(b).ok())
-        {
-            Some(text) => parse_manifest(&text),
-            None => {
+                if is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some() {
+                    let rem_ms = current_global_rate_limit_ms().unwrap_or(15_000);
+                    return make_download_result(
+                        false,
+                        "error",
+                        effective_account,
+                        app_id,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        rate_limit_pause_message(is_pt, rem_ms),
+                        Some("rate_limit_cooldown".to_string()),
+                    );
+                }
                 return make_download_result(
                     false,
                     "error",
@@ -3893,61 +4545,10 @@ fn download_cloud_game_saves_impl(
         ManifestData::default()
     };
 
-    let mut remote_files: Vec<RemoteDriveFile> = Vec::new();
-    match collect_drive_files_recursive_from_items(
-        &token,
-        root_items,
-        "",
-        "",
-        0,
-        download_list_opts,
-        &mut remote_files,
-    ) {
-        DriveListStatus::Ok(()) => {}
-        DriveListStatus::AuthExpired => {
-            return make_download_result(
-                false,
-                "auth_expired",
-                effective_account,
-                app_id,
-                0,
-                0,
-                cloud_manifest.change_number,
-                0,
-                None,
-                if is_pt {
-                    "Sessão do Google Drive expirada. Reconecte sua conta.".to_string()
-                } else {
-                    "Google Drive session expired. Please reconnect your account.".to_string()
-                },
-                Some("auth_expired".to_string()),
-            );
-        }
-        DriveListStatus::Error(detail) => {
-            return make_download_result(
-                false,
-                "error",
-                effective_account,
-                app_id,
-                0,
-                0,
-                cloud_manifest.change_number,
-                0,
-                None,
-                if is_pt {
-                    "Erro ao listar subpastas de save no Google Drive. Tente novamente.".to_string()
-                } else {
-                    "Error listing save subfolders on Google Drive. Please try again.".to_string()
-                },
-                Some(format_cloud_error_code("drive_recurse_error", &detail)),
-            );
-        }
-    };
-
     let files_to_download = match reconcile_remote_files_with_manifest(
-        manifest_item.is_some(),
+        entry.manifest_file_id.is_some(),
         &cloud_manifest,
-        &remote_files,
+        &entry.remote_files,
     ) {
         Ok(items) => items,
         Err(missing) => {
@@ -4106,31 +4707,74 @@ fn download_cloud_game_saves_impl(
 
     let mut staged_files: Vec<StagedSaveFile> = Vec::with_capacity(files_to_download.len());
     for item in &files_to_download {
-        let Some(bytes) = download_drive_file(&token, &item.remote_file.file_id) else {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return make_download_result(
-                false,
-                "error",
-                effective_account,
-                app_id,
-                0,
-                0,
-                cloud_manifest.change_number,
-                local_snap.change_number,
-                cloud_max_ts,
-                if is_pt {
-                    format!(
-                        "Falha ao baixar '{}' do Google Drive. Seus arquivos locais foram preservados intactos.",
-                        item.manifest_rel_path
-                    )
-                } else {
-                    format!(
-                        "Failed to download '{}' from Google Drive. Your local files were preserved untouched.",
-                        item.manifest_rel_path
-                    )
-                },
-                Some("file_download_failed".to_string()),
-            );
+        let bytes = match download_drive_file_status_with_options(
+            &token,
+            &item.remote_file.file_id,
+            UI_DRIVE_OPTS,
+        ) {
+            DriveListStatus::Ok(b) => b,
+            DriveListStatus::AuthExpired => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return make_download_result(
+                    false,
+                    "error",
+                    effective_account,
+                    app_id,
+                    0,
+                    0,
+                    cloud_manifest.change_number,
+                    local_snap.change_number,
+                    cloud_max_ts,
+                    if is_pt {
+                        "Sessão do Google Drive expirada. Reconecte sua conta.".to_string()
+                    } else {
+                        "Google Drive session expired. Please reconnect your account.".to_string()
+                    },
+                    Some("auth_expired".to_string()),
+                );
+            }
+            DriveListStatus::Error(detail) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                if is_rate_limited_diagnostic(&detail) || current_global_rate_limit_ms().is_some() {
+                    let rem_ms = current_global_rate_limit_ms().unwrap_or(15_000);
+                    return make_download_result(
+                        false,
+                        "error",
+                        effective_account,
+                        app_id,
+                        0,
+                        0,
+                        cloud_manifest.change_number,
+                        local_snap.change_number,
+                        cloud_max_ts,
+                        rate_limit_pause_message(is_pt, rem_ms),
+                        Some("rate_limit_cooldown".to_string()),
+                    );
+                }
+                return make_download_result(
+                    false,
+                    "error",
+                    effective_account,
+                    app_id,
+                    0,
+                    0,
+                    cloud_manifest.change_number,
+                    local_snap.change_number,
+                    cloud_max_ts,
+                    if is_pt {
+                        format!(
+                            "Falha ao baixar '{}' do Google Drive. Seus arquivos locais foram preservados intactos.",
+                            item.manifest_rel_path
+                        )
+                    } else {
+                        format!(
+                            "Failed to download '{}' from Google Drive. Your local files were preserved untouched.",
+                            item.manifest_rel_path
+                        )
+                    },
+                    Some("file_download_failed".to_string()),
+                );
+            }
         };
 
         let staged_path = staging_dir.join(&item.manifest_rel_path);
@@ -4415,6 +5059,7 @@ pub async fn get_game_save_details(
     steam_dir: Option<String>,
     vault_dir: Option<String>,
     force_refresh: Option<bool>,
+    skip_cloud_lookup: Option<bool>,
 ) -> GameSaveDetailsDto {
     tauri::async_runtime::spawn_blocking(move || {
         let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
@@ -4426,6 +5071,7 @@ pub async fn get_game_save_details(
             Path::new(&s_dir),
             Path::new(&v_dir),
             force_refresh.unwrap_or(false),
+            skip_cloud_lookup.unwrap_or(false),
         )
     })
     .await
@@ -5236,6 +5882,11 @@ mod tests {
             "games.cloud_details_error_short",
             "games.cloud_rate_limit_wait",
             "games.cloud_rate_limit_title",
+            "games.cloud_rate_limit_desc_time",
+            "games.cloud_rate_limit_pending_suffix",
+            "games.cloud_rate_limit_empty_hint",
+            "games.btn_refresh_cloud_waiting",
+            "games.btn_retry_waiting",
             "games.cloud_cached_hint",
             "games.detail_saves_error_title",
             "games.detail_saves_rate_limited",
@@ -5465,6 +6116,7 @@ mod tests {
                     details_loaded: true,
                     change_number: 4,
                     has_manifest: true,
+                    manifest_md5: Some("md5_4348910".to_string()),
                     last_sync_ts: Some(1_766_759_500),
                     files: vec![CloudSaveFileDto {
                         filename: "save01.sav".to_string(),
@@ -5484,6 +6136,7 @@ mod tests {
                     details_loaded: true,
                     change_number: 1,
                     has_manifest: true,
+                    manifest_md5: None,
                     last_sync_ts: None,
                     files: Vec::new(),
                     inspected_at_ts: None,
@@ -5775,5 +6428,670 @@ mod tests {
             .expect("standard file must be collected");
         assert_eq!(std_file.root_token, "");
         assert_eq!(std_file.rel_path, "profile.sav");
+    }
+
+    #[test]
+    fn test_s18_cloud_discovery_prechecks_global_pause_and_xproc_lease() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ck_cloud_disc_s18_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let steam_dir = root.join("steam");
+        let vault_dir = root.join("vault");
+        fs::create_dir_all(&steam_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(
+            steam_dir.join("chronokeep_gdrive.json"),
+            r#"{"refresh_token":"s18_mock_refresh"}"#,
+        )
+        .unwrap();
+
+        let rl_path = root.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        let acct = 182447275u32;
+        let app = 457140u32;
+
+        // 1) Activate global pause -> discover_cloud_game_folders_impl & inspect_cloud_game_item_impl short-circuit with rate_limited=true and retry_after_ms >= 1000
+        let _ = cr_common::gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(35),
+            "daemon",
+        );
+
+        let folders_res = discover_cloud_game_folders_impl(&steam_dir, &vault_dir, Some(acct), true);
+        assert_eq!(folders_res.status, "error");
+        assert!(folders_res.rate_limited);
+        assert!(
+            folders_res.retry_after_ms.unwrap_or(0) >= 1_000,
+            "expected real retry_after_ms >= 1000, got {:?}",
+            folders_res.retry_after_ms
+        );
+
+        let inspect_res =
+            inspect_cloud_game_item_impl(app, acct, None, &steam_dir, &vault_dir, true);
+        assert_eq!(inspect_res.status, "error");
+        assert!(inspect_res.rate_limited);
+        assert!(
+            inspect_res.retry_after_ms.unwrap_or(0) >= 1_000,
+            "expected real retry_after_ms >= 1000, got {:?}",
+            inspect_res.retry_after_ms
+        );
+
+        // 2) Clear pause; daemon holds cross-process transfer lease -> download_cloud_game_saves_impl returns already_in_progress (AC-09)
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        let daemon_lease = cr_common::gdrive_rate_limit::try_acquire_cross_process_transfer_lease(
+            acct, app, "upload", "daemon",
+        )
+        .expect("daemon lease");
+
+        let dl_res = download_cloud_game_saves_impl(app, acct, &steam_dir, &vault_dir);
+        assert!(!dl_res.success);
+        assert_eq!(dl_res.status, "already_in_progress");
+        drop(daemon_lease);
+
+        // 3) get_game_save_details_impl under global pause returns cloud_fetch_status == "rate_limited" (preserving local_files, 0 HTTP)
+        let local_save_path = vault_dir
+            .join(acct.to_string())
+            .join(app.to_string())
+            .join("files")
+            .join("local_slot.sav");
+        fs::create_dir_all(local_save_path.parent().unwrap()).unwrap();
+        fs::write(&local_save_path, b"LOCAL_SAVE_INTACT").unwrap();
+
+        let _ = cr_common::gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(40),
+            "gui",
+        );
+        let details_paused =
+            get_game_save_details_impl(app, acct, &steam_dir, &vault_dir, false, false);
+        assert_eq!(details_paused.cloud_fetch_status, "rate_limited");
+        assert!(
+            details_paused
+                .cloud_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("rate_limit_cooldown"),
+            "expected rate_limit_cooldown diagnostic, got {:?}",
+            details_paused.cloud_error
+        );
+        assert_eq!(
+            details_paused.local_file_count, 1,
+            "local files must remain intact while cloud is rate-limited"
+        );
+
+        // 4) skip_cloud_lookup = true returns "no_cloud_backup" immediately with 0 Drive calls even when not paused
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        let details_skipped =
+            get_game_save_details_impl(app, acct, &steam_dir, &vault_dir, false, true);
+        assert_eq!(details_skipped.cloud_fetch_status, "no_cloud_backup");
+        assert_eq!(details_skipped.local_file_count, 1);
+
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_snap_folder(
+        id: &str,
+        name: &str,
+        parents: &[&str],
+        created_time: Option<&str>,
+    ) -> DriveSnapshotItem {
+        DriveSnapshotItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            mime_type: DRIVE_FOLDER_MIME.to_string(),
+            parents: parents.iter().map(|p| (*p).to_string()).collect(),
+            size: 0,
+            md5_checksum: None,
+            modified_time: created_time.map(|s| s.to_string()),
+            created_time: created_time.map(|s| s.to_string()),
+        }
+    }
+
+    fn make_snap_file(
+        id: &str,
+        name: &str,
+        parents: &[&str],
+        size: u64,
+        md5: Option<&str>,
+        modified_time: Option<&str>,
+    ) -> DriveSnapshotItem {
+        DriveSnapshotItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            parents: parents.iter().map(|p| (*p).to_string()).collect(),
+            size,
+            md5_checksum: md5.map(|s| s.to_string()),
+            modified_time: modified_time.map(|s| s.to_string()),
+            created_time: modified_time.map(|s| s.to_string()),
+        }
+    }
+
+    fn build_deep_457140_snapshot_items(
+        parent_app_folder_id: &str,
+        subfolder_count: usize,
+        files_per_subfolder: usize,
+    ) -> Vec<DriveSnapshotItem> {
+        let mut out = Vec::new();
+        // Root saves subfolder + 50 nested colony folders (each with 2+ saves = 100+ saves total)
+        out.push(make_snap_folder(
+            "f_oni_colonies",
+            "cloud_save_files",
+            &[parent_app_folder_id],
+            Some("2026-01-01T00:00:00Z"),
+        ));
+        for i in 0..subfolder_count {
+            let sub_id = format!("f_oni_sub_{:02}", i);
+            let sub_name = format!("Colony_{:02}", i);
+            let parent_id = if i % 5 == 0 {
+                "f_oni_colonies".to_string()
+            } else {
+                // Nest 2 levels deep inside parent group (safe within depth 10)
+                format!("f_oni_sub_{:02}", (i / 5) * 5)
+            };
+            out.push(make_snap_folder(
+                &sub_id,
+                &sub_name,
+                &[&parent_id],
+                Some("2026-01-02T00:00:00Z"),
+            ));
+            for j in 0..files_per_subfolder {
+                let fid = format!("oni_file_{:02}_{:02}", i, j);
+                let fname = format!("cycle_{:03}.sav", j + 1);
+                out.push(make_snap_file(
+                    &fid,
+                    &fname,
+                    &[&sub_id],
+                    4096 + (i as u64 * 100) + j as u64,
+                    None,
+                    Some("2026-12-20T12:00:00Z"),
+                ));
+            }
+        }
+        out
+    }
+
+    // S-29 (D6): build_cloud_tree_from_snapshot handles deep 50-subfolder 457140 (100+ saves),
+    // duplicate ChronoKeep roots merged by createdTime, legacy ChronoKeep/<app_id>, R02 Valve filter,
+    // R04 AutoCloud %Token% preservation, ignored files, and parent cycles without infinite loop.
+    #[test]
+    fn test_s29_build_cloud_tree_from_snapshot_deep_duplicates_legacy_r02_r04_and_cycles() {
+        let mut items: Vec<DriveSnapshotItem> = vec![
+            // Duplicate ChronoKeep roots (root_ck_new listed BEFORE root_ck_old to prove createdTime sort)
+            make_snap_folder(
+                "root_ck_new",
+                "ChronoKeep",
+                &["drive_root_ext"],
+                Some("2026-06-01T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "root_ck_old",
+                "ChronoKeep",
+                &["drive_root_ext"],
+                Some("2025-01-01T00:00:00Z"),
+            ),
+            // Account 111 split across both roots
+            make_snap_folder(
+                "acct_111_old",
+                "111",
+                &["root_ck_old"],
+                Some("2025-01-02T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "acct_111_new",
+                "111",
+                &["root_ck_new"],
+                Some("2026-06-02T00:00:00Z"),
+            ),
+            // Second account 222
+            make_snap_folder(
+                "acct_222",
+                "222",
+                &["root_ck_old"],
+                Some("2025-02-01T00:00:00Z"),
+            ),
+            // (a) Deep game 457140 without manifest.tsv under account 111
+            make_snap_folder(
+                "app_457140_old",
+                "457140",
+                &["acct_111_old"],
+                Some("2025-03-01T00:00:00Z"),
+            ),
+            // Duplicate 457140 folder in newer root with an extra save + ignored files
+            make_snap_folder(
+                "app_457140_new",
+                "457140",
+                &["acct_111_new"],
+                Some("2026-06-03T00:00:00Z"),
+            ),
+            make_snap_file(
+                "oni_extra_save",
+                "global_settings.sav",
+                &["app_457140_new"],
+                2048,
+                None,
+                Some("2026-12-25T10:00:00Z"),
+            ),
+            make_snap_file(
+                "oni_ignored_stats",
+                "stats.json",
+                &["app_457140_old"],
+                128,
+                None,
+                Some("2026-12-25T10:00:00Z"),
+            ),
+            make_snap_file(
+                "oni_ignored_tmp",
+                "partial.tmp",
+                &["app_457140_old"],
+                64,
+                None,
+                Some("2026-12-25T10:00:00Z"),
+            ),
+            // (b)+(e) Game 1245620 under account 222 with manifest.tsv and AutoCloud %WinMyDocuments% subfolder (R04)
+            make_snap_folder(
+                "app_1245620",
+                "1245620",
+                &["acct_222"],
+                Some("2025-04-01T00:00:00Z"),
+            ),
+            make_snap_file(
+                "m_1245620_old",
+                "manifest.tsv",
+                &["app_1245620"],
+                300,
+                Some("md5_old"),
+                Some("2026-10-01T00:00:00Z"),
+            ),
+            make_snap_file(
+                "m_1245620_new",
+                "manifest.tsv",
+                &["app_1245620"],
+                320,
+                Some("md5_new"),
+                Some("2026-12-01T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "tok_docs",
+                "%WinMyDocuments%",
+                &["app_1245620"],
+                Some("2025-04-02T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "tok_docs_game",
+                "EldenRing",
+                &["tok_docs"],
+                Some("2025-04-03T00:00:00Z"),
+            ),
+            make_snap_file(
+                "er_slot1",
+                "ER0000.sl2",
+                &["tok_docs_game"],
+                65536,
+                None,
+                Some("2026-12-01T00:05:00Z"),
+            ),
+            // (c) Legacy layout: ChronoKeep/292030/manifest.tsv + save (mapped to active_local_account 111)
+            make_snap_folder(
+                "legacy_292030",
+                "292030",
+                &["root_ck_old"],
+                Some("2024-01-01T00:00:00Z"),
+            ),
+            make_snap_file(
+                "legacy_manifest",
+                "manifest.tsv",
+                &["legacy_292030"],
+                250,
+                Some("md5_legacy"),
+                Some("2025-05-01T00:00:00Z"),
+            ),
+            make_snap_file(
+                "legacy_save",
+                "witcher3.sav",
+                &["legacy_292030"],
+                12345,
+                None,
+                Some("2025-05-01T00:01:00Z"),
+            ),
+            // (d) Valve system AppIDs that MUST be filtered out (R02)
+            make_snap_folder("sys_0", "0", &["acct_111_old"], Some("2025-01-03T00:00:00Z")),
+            make_snap_folder("sys_7", "7", &["acct_111_old"], Some("2025-01-03T00:00:00Z")),
+            make_snap_folder("sys_760", "760", &["acct_111_old"], Some("2025-01-03T00:00:00Z")),
+            make_snap_folder(
+                "sys_241100",
+                "241100",
+                &["acct_111_old"],
+                Some("2025-01-03T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "sys_241300",
+                "241300",
+                &["acct_111_old"],
+                Some("2025-01-03T00:00:00Z"),
+            ),
+            // (f) Cycle in parents inside app_457140_old: cyc_a <-> cyc_b
+            make_snap_folder(
+                "cyc_a",
+                "CycleA",
+                &["app_457140_old", "cyc_b"],
+                Some("2026-01-05T00:00:00Z"),
+            ),
+            make_snap_folder(
+                "cyc_b",
+                "CycleB",
+                &["cyc_a"],
+                Some("2026-01-06T00:00:00Z"),
+            ),
+            make_snap_file(
+                "cyc_file",
+                "safe_in_cycle.sav",
+                &["cyc_b"],
+                512,
+                None,
+                Some("2026-01-07T00:00:00Z"),
+            ),
+        ];
+
+        // Add 50 nested subfolders * 2 files = 100 saves under app_457140_old
+        items.extend(build_deep_457140_snapshot_items("app_457140_old", 50, 2));
+
+        let tree = build_cloud_tree_from_snapshot(&items, 111);
+        assert_eq!(tree.accounts_found, vec![111, 222]);
+        assert_eq!(tree.apps.len(), 3, "expected 457140, 292030 (legacy) and 1245620");
+
+        // R02: No Valve system AppIDs anywhere
+        for app in &tree.apps {
+            assert!(!is_system_app_id(app.app_id));
+        }
+
+        // Verify 457140 merged oldest folder_id, 102 files (100 nested + 1 extra in dup + 1 in cycle), no manifest, no ignored files
+        let oni = tree
+            .apps
+            .iter()
+            .find(|a| a.account_id == 111 && a.app_id == 457140)
+            .expect("457140 must be reconstructed");
+        assert_eq!(oni.folder_id, "app_457140_old");
+        assert!(!oni.has_manifest);
+        assert!(oni.manifest_file_id.is_none());
+        assert_eq!(oni.remote_files.len(), 102);
+        assert!(!oni.remote_files.iter().any(|f| f.rel_path.contains("stats.json")));
+        assert!(!oni.remote_files.iter().any(|f| f.rel_path.ends_with(".tmp")));
+        assert!(oni
+            .remote_files
+            .iter()
+            .any(|f| f.rel_path == "global_settings.sav"));
+        assert!(oni
+            .remote_files
+            .iter()
+            .any(|f| f.rel_path.ends_with("safe_in_cycle.sav")));
+
+        // Verify 1245620 picked newest manifest.tsv and preserved AutoCloud %WinMyDocuments% without token duplication (R04)
+        let er = tree
+            .apps
+            .iter()
+            .find(|a| a.account_id == 222 && a.app_id == 1245620)
+            .expect("1245620 must be reconstructed");
+        assert!(er.has_manifest);
+        assert_eq!(er.manifest_file_id.as_deref(), Some("m_1245620_new"));
+        assert_eq!(er.manifest_md5.as_deref(), Some("md5_new"));
+        assert_eq!(er.remote_files.len(), 1);
+        assert_eq!(er.remote_files[0].root_token, "%WinMyDocuments%");
+        assert_eq!(er.remote_files[0].rel_path, "EldenRing/ER0000.sl2");
+        assert!(!er.remote_files[0].rel_path.contains("%WinMyDocuments%"));
+
+        // Verify legacy ChronoKeep/292030 mapped to active_local_account 111
+        let w3 = tree
+            .apps
+            .iter()
+            .find(|a| a.account_id == 111 && a.app_id == 292030)
+            .expect("legacy 292030 must be mapped to active_local_account");
+        assert_eq!(w3.folder_id, "legacy_292030");
+        assert!(w3.has_manifest);
+        assert_eq!(w3.manifest_md5.as_deref(), Some("md5_legacy"));
+        assert_eq!(w3.remote_files.len(), 1);
+        assert_eq!(w3.remote_files[0].rel_path, "witcher3.sav");
+    }
+
+    // S-30 (D6): discover_cloud_game_folders_with_snapshot resolves deep 457140 (50 subfolders, no manifest)
+    // + normal game with manifest.tsv in EXACTLY 1 snapshot call, returns ready_count=2, pending_count=0,
+    // persists details_loaded=true, and preserves cached change_number when manifest_md5 is unchanged.
+    #[test]
+    fn test_s30_discover_cloud_game_folders_with_snapshot_single_call_ready_and_md5_preservation() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("d6_s30");
+        let steam_dir = dir.join("steam");
+        fs::create_dir_all(&steam_dir).unwrap();
+        let cache_path = dir.join("cloud_catalog_cache.json");
+        let rl_path = dir.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        clear_cloud_discovery_cache();
+
+        let fp = "s30_fp_1234567890";
+        let acct = 182447275u32;
+
+        // Pre-seed disk cache for game 1245620 with change_number = 9 and manifest_md5 = "md5_er_v9"
+        let preseeded = PersistedCloudCatalogCache {
+            schema_version: CLOUD_CATALOG_CACHE_SCHEMA_VERSION,
+            account_fingerprint: fp.to_string(),
+            updated_at_ts: 1_766_000_000,
+            active_local_account: acct,
+            accounts_found: vec![acct],
+            multiple_accounts: false,
+            items: vec![PersistedCloudCatalogItem {
+                account_id: acct,
+                app_id: 1245620,
+                folder_id: "f_1245620".to_string(),
+                details_loaded: true,
+                change_number: 9,
+                has_manifest: true,
+                manifest_md5: Some("md5_er_v9".to_string()),
+                last_sync_ts: Some(1_766_000_000),
+                files: vec![CloudSaveFileDto {
+                    filename: "slot1.sl2".to_string(),
+                    root_token: String::new(),
+                    size: 1024,
+                    size_formatted: format_size(1024),
+                    timestamp: Some(1_766_000_000),
+                    sha1_hex: Some("deadbeef00112233".to_string()),
+                }],
+                inspected_at_ts: Some(1_766_000_000),
+            }],
+        };
+        save_persisted_cloud_cache_to_path(&cache_path, &preseeded);
+
+        let mut snapshot_items = vec![
+            make_snap_folder("root_ck", "ChronoKeep", &[], Some("2025-01-01T00:00:00Z")),
+            make_snap_folder("f_acct", &acct.to_string(), &["root_ck"], Some("2025-01-02T00:00:00Z")),
+            make_snap_folder("f_457140", "457140", &["f_acct"], Some("2025-02-01T00:00:00Z")),
+            make_snap_folder("f_1245620", "1245620", &["f_acct"], Some("2025-02-02T00:00:00Z")),
+            make_snap_file(
+                "m_1245620",
+                "manifest.tsv",
+                &["f_1245620"],
+                256,
+                Some("md5_er_v9"),
+                Some("2026-12-20T12:00:00Z"),
+            ),
+            make_snap_file(
+                "f_er_slot1",
+                "slot1.sl2",
+                &["f_1245620"],
+                1024,
+                None,
+                Some("2026-12-20T12:00:00Z"),
+            ),
+        ];
+        snapshot_items.extend(build_deep_457140_snapshot_items("f_457140", 50, 2));
+
+        let mut snapshot_calls = 0usize;
+        let res = discover_cloud_game_folders_with_snapshot(
+            &steam_dir,
+            &cache_path,
+            Some(fp),
+            acct,
+            true,
+            false,
+            || {
+                snapshot_calls += 1;
+                DriveListStatus::Ok(snapshot_items.clone())
+            },
+        );
+
+        assert_eq!(snapshot_calls, 1, "must perform exactly 1 snapshot call");
+        assert_eq!(res.status, "found");
+        assert_eq!(res.games_count, 2);
+        assert_eq!(res.ready_count, 2);
+        assert_eq!(res.pending_count, 0);
+        assert!(res.games.iter().all(|g| g.details_state == "ready"));
+
+        let g_oni = res.games.iter().find(|g| g.app_id == 457140).unwrap();
+        assert_eq!(g_oni.file_count, 100);
+        assert!(!g_oni.has_manifest);
+
+        let g_er = res.games.iter().find(|g| g.app_id == 1245620).unwrap();
+        assert_eq!(g_er.file_count, 1);
+        assert!(g_er.has_manifest);
+        assert_eq!(
+            g_er.change_number, 9,
+            "change_number must be preserved when manifest_md5 is unchanged"
+        );
+
+        // Verify disk persistence has details_loaded: true and preserved sha1_hex
+        let persisted = load_persisted_cloud_cache_from_path(&cache_path, fp)
+            .expect("persisted cache must exist");
+        assert_eq!(persisted.items.len(), 2);
+        assert!(persisted.items.iter().all(|it| it.details_loaded));
+        let persisted_er = persisted.items.iter().find(|it| it.app_id == 1245620).unwrap();
+        assert_eq!(persisted_er.change_number, 9);
+        assert_eq!(
+            persisted_er.files[0].sha1_hex.as_deref(),
+            Some("deadbeef00112233")
+        );
+
+        clear_cloud_discovery_cache();
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // S-31 (D6): inspect_cloud_game_item_with_snapshot resolves legacy pending (details_loaded: false)
+    // 457140 (50 subfolders) in 1 single snapshot call, updates disk cache to details_loaded: true,
+    // and a 2nd subsequent call within TTL returns in 0 calls.
+    #[test]
+    fn test_s31_inspect_cloud_game_item_with_snapshot_resolves_legacy_pending_in_one_call_and_caches() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("d6_s31");
+        let cache_path = dir.join("cloud_catalog_cache.json");
+        let rl_path = dir.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        clear_cloud_discovery_cache();
+
+        let fp = "s31_fp_abcdef0123";
+        let acct = 182447275u32;
+
+        // Seed old cloud_catalog_cache.json where 457140 is stuck at details_loaded: false
+        let old_cache = PersistedCloudCatalogCache {
+            schema_version: CLOUD_CATALOG_CACHE_SCHEMA_VERSION,
+            account_fingerprint: fp.to_string(),
+            updated_at_ts: 1_766_000_000,
+            active_local_account: acct,
+            accounts_found: vec![acct],
+            multiple_accounts: false,
+            items: vec![PersistedCloudCatalogItem {
+                account_id: acct,
+                app_id: 457140,
+                folder_id: "f_457140".to_string(),
+                details_loaded: false,
+                change_number: 0,
+                has_manifest: false,
+                manifest_md5: None,
+                last_sync_ts: None,
+                files: Vec::new(),
+                inspected_at_ts: None,
+            }],
+        };
+        save_persisted_cloud_cache_to_path(&cache_path, &old_cache);
+
+        let mut snapshot_items = vec![
+            make_snap_folder("root_ck", "ChronoKeep", &[], Some("2025-01-01T00:00:00Z")),
+            make_snap_folder("f_acct", &acct.to_string(), &["root_ck"], Some("2025-01-02T00:00:00Z")),
+            make_snap_folder("f_457140", "457140", &["f_acct"], Some("2025-02-01T00:00:00Z")),
+        ];
+        snapshot_items.extend(build_deep_457140_snapshot_items("f_457140", 50, 2));
+
+        let mut snapshot_calls = 0usize;
+        let first = inspect_cloud_game_item_with_snapshot(
+            457140,
+            acct,
+            acct,
+            Some("f_457140".to_string()),
+            &cache_path,
+            Some(fp),
+            false,
+            || {
+                snapshot_calls += 1;
+                DriveListStatus::Ok(snapshot_items.clone())
+            },
+        );
+
+        assert_eq!(snapshot_calls, 1, "must resolve 50 subfolders in 1 single snapshot call");
+        assert_eq!(first.status, "ready");
+        assert_eq!(first.file_count, 100);
+        assert_eq!(first.files.len(), 100);
+        assert!(!first.rate_limited);
+
+        // Disk cache must now be updated to details_loaded: true
+        let persisted = load_persisted_cloud_cache_from_path(&cache_path, fp)
+            .expect("updated cache must be persisted");
+        let item_457140 = persisted
+            .items
+            .iter()
+            .find(|it| it.app_id == 457140)
+            .expect("457140 must remain in disk cache");
+        assert!(item_457140.details_loaded);
+        assert_eq!(item_457140.files.len(), 100);
+
+        // 2nd subsequent call within TTL must hit cache with 0 snapshot calls
+        let second = inspect_cloud_game_item_with_snapshot(
+            457140,
+            acct,
+            acct,
+            Some("f_457140".to_string()),
+            &cache_path,
+            Some(fp),
+            false,
+            || {
+                snapshot_calls += 1;
+                DriveListStatus::Ok(snapshot_items.clone())
+            },
+        );
+        assert_eq!(snapshot_calls, 1, "2nd call within TTL must make 0 HTTP calls");
+        assert_eq!(second.status, "ready");
+        assert_eq!(second.file_count, 100);
+
+        clear_cloud_discovery_cache();
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@ use crate::service_mgr::{
     stop_service_from_gui,
 };
 use cr_common::config::{
-    check_daemon_health, detect_default_steam_dir, detect_default_vault_dir, is_gdrive_connected,
+    check_daemon_health, detect_default_steam_dir, is_gdrive_connected,
     load_all_local_playtime, load_steam_api_key, resolve_service_port, save_steam_api_key,
     DEFAULT_SERVICE_PORT,
 };
@@ -25,6 +25,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) use cr_common::config::detect_default_vault_dir;
 pub use crate::embedded::{get_embedded_bridge, get_embedded_daemon};
 
 pub fn is_system_app_id(app_id: u32) -> bool {
@@ -2280,34 +2281,76 @@ pub async fn sync_game_stats(
         }
 
         let token_path = crate::orphans::find_or_create_gdrive_token_file(steam_path);
+        if token_path.is_some() {
+            let rl = cr_common::gdrive_rate_limit::current_rate_limit_status(false);
+            if rl.paused {
+                let secs = rl.remaining_secs.max(1);
+                return OperationResult {
+                    success: false,
+                    message: if lang.is_pt() {
+                        format!(
+                            "O Google Drive solicitou uma pausa temporária por limite de taxa. Aguarde {}s antes de sincronizar conquistas e estatísticas.",
+                            secs
+                        )
+                    } else {
+                        format!(
+                            "Google Drive requested a temporary rate-limit pause. Please wait {}s before syncing achievements and stats.",
+                            secs
+                        )
+                    },
+                };
+            }
+        }
         let token = token_path.as_deref().and_then(cr_common::gdrive::refresh_access_token);
 
-        let ok = crate::orphans::sync_game_stats_single(
+        match crate::orphans::sync_game_stats_single_detailed(
             steam_path,
             vault_path,
             app_id,
             acct_id,
             token.as_deref(),
-        );
-
-        if ok {
-            OperationResult {
+            lang,
+        ) {
+            Ok(crate::orphans::StatsManualSyncResult::Uploaded)
+            | Ok(crate::orphans::StatsManualSyncResult::Unchanged) => OperationResult {
                 success: true,
                 message: if lang.is_pt() {
                     format!("Conquistas e tempo de jogo do AppID {} sincronizados com sucesso!", app_id)
                 } else {
                     format!("Achievements and playtime for AppID {} synchronized successfully!", app_id)
                 },
+            },
+            Ok(crate::orphans::StatsManualSyncResult::DeferredRateLimited) => {
+                let secs = cr_common::gdrive_rate_limit::current_rate_limit_status(false)
+                    .remaining_secs
+                    .max(1);
+                OperationResult {
+                    success: false,
+                    message: if lang.is_pt() {
+                        format!(
+                            "O Google Drive solicitou uma pausa temporária por limite de taxa. Aguarde {}s antes de tentar novamente.",
+                            secs
+                        )
+                    } else {
+                        format!(
+                            "Google Drive requested a temporary rate-limit pause. Please wait {}s before retrying.",
+                            secs
+                        )
+                    },
+                }
             }
-        } else {
-            OperationResult {
+            Ok(crate::orphans::StatsManualSyncResult::NoLocalData) => OperationResult {
                 success: false,
                 message: if lang.is_pt() {
                     format!("Nenhum dado de conquistas ou tempo de jogo encontrado para o AppID {}.", app_id)
                 } else {
                     format!("No achievements or playtime data found for AppID {}.", app_id)
                 },
-            }
+            },
+            Err(err_msg) => OperationResult {
+                success: false,
+                message: err_msg,
+            },
         }
     })
     .await
@@ -2319,6 +2362,161 @@ pub async fn sync_game_stats(
             format!("Internal error running sync task: {}", e)
         },
     })
+}
+
+pub(crate) fn count_local_vault_pending_items(vault_path: &Path) -> usize {
+    let Ok(acct_entries) = fs::read_dir(vault_path) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for acct_ent in acct_entries.flatten() {
+        let Ok(ft) = acct_ent.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(acct_id) = acct_ent
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if acct_id <= 1 {
+            continue;
+        }
+        let Ok(app_entries) = fs::read_dir(acct_ent.path()) else {
+            continue;
+        };
+        for app_ent in app_entries.flatten() {
+            let Ok(aft) = app_ent.file_type() else {
+                continue;
+            };
+            if !aft.is_dir() {
+                continue;
+            }
+            let Some(app_id) = app_ent
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if is_system_app_id(app_id) {
+                continue;
+            }
+            let app_dir = app_ent.path();
+            if app_dir.join("pending_manifest.tsv").is_file() {
+                total += 1;
+            }
+            if app_dir.join("pending_upload.json").is_file() {
+                total += 1;
+            }
+            if app_dir.join("pending_stats.flag").is_file() {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
+pub(crate) fn query_daemon_gdrive_status_http(
+    port: u16,
+) -> Option<cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    if port == 0 {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_millis(400);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "GET /v1/gdrive-status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).ok()?;
+    let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let status_line = String::from_utf8_lossy(&resp[..hdr_end]);
+    if !status_line.contains("200 OK") {
+        return None;
+    }
+    serde_json::from_slice::<cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto>(
+        &resp[hdr_end..],
+    )
+    .ok()
+}
+
+pub(crate) fn get_gdrive_rate_limit_status_impl(
+    steam_path: &Path,
+    vault_path: &Path,
+) -> cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto {
+    // Edge Case 7: Never report rate-limit pause or pending cloud items when Google Drive is disconnected
+    if !cr_common::config::is_gdrive_connected(steam_path) {
+        return cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto::default();
+    }
+
+    let port = resolve_service_port(&steam_path.to_string_lossy());
+    let daemon_opt = query_daemon_gdrive_status_http(port);
+    let daemon_online = daemon_opt.is_some();
+
+    let mut merged = cr_common::gdrive_rate_limit::current_rate_limit_status(daemon_online);
+    let local_vault_pending = count_local_vault_pending_items(vault_path);
+
+    if let Some(daemon) = daemon_opt {
+        if daemon.remaining_ms > merged.remaining_ms {
+            merged.paused = daemon.paused;
+            merged.resume_at_unix = daemon.resume_at_unix;
+            merged.remaining_secs = daemon.remaining_secs;
+            merged.remaining_ms = daemon.remaining_ms;
+            if !daemon.reason.is_empty() {
+                merged.reason = daemon.reason;
+            }
+            if !daemon.source.is_empty() {
+                merged.source = daemon.source;
+            }
+        } else if daemon.paused && !merged.paused {
+            merged.paused = true;
+            merged.resume_at_unix = daemon.resume_at_unix;
+            merged.remaining_secs = daemon.remaining_secs;
+            merged.remaining_ms = daemon.remaining_ms;
+        }
+        merged.streak = merged.streak.max(daemon.streak);
+        merged.pending_count = merged
+            .pending_count
+            .max(daemon.pending_count)
+            .max(local_vault_pending);
+        merged.daemon_online = true;
+    } else {
+        merged.pending_count = merged.pending_count.max(local_vault_pending);
+        merged.daemon_online = false;
+    }
+
+    merged
+}
+
+#[tauri::command]
+pub async fn get_gdrive_rate_limit_status(
+    steam_dir: Option<String>,
+    vault_dir: Option<String>,
+) -> cr_common::gdrive_rate_limit::GdriveRateLimitStatusDto {
+    tauri::async_runtime::spawn_blocking(move || {
+        let s_dir = steam_dir.unwrap_or_else(load_preferred_steam_dir);
+        let v_dir = vault_dir
+            .unwrap_or_else(|| detect_default_vault_dir(None).to_string_lossy().into_owned());
+        get_gdrive_rate_limit_status_impl(Path::new(&s_dir), Path::new(&v_dir))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(crate) fn get_app_names_cache_path() -> PathBuf {
@@ -3348,30 +3546,30 @@ pub async fn get_games_catalog(
 
 #[allow(dead_code, non_snake_case)]
 #[derive(Deserialize, Debug, Clone)]
-struct LocalCacheAchEntry {
-    strID: String,
+pub(crate) struct LocalCacheAchEntry {
+    pub(crate) strID: String,
     #[serde(default)]
-    strName: Option<String>,
+    pub(crate) strName: Option<String>,
     #[serde(default)]
-    strDescription: Option<String>,
+    pub(crate) strDescription: Option<String>,
     #[serde(default)]
-    bAchieved: Option<bool>,
+    pub(crate) bAchieved: Option<bool>,
     #[serde(default)]
-    rtUnlocked: Option<u64>,
+    pub(crate) rtUnlocked: Option<u64>,
     #[serde(default)]
-    strImage: Option<String>,
+    pub(crate) strImage: Option<String>,
     #[serde(default)]
-    strImageGray: Option<String>,
+    pub(crate) strImageGray: Option<String>,
     #[serde(default)]
-    strIcon: Option<String>,
+    pub(crate) strIcon: Option<String>,
     #[serde(default)]
-    strIconGray: Option<String>,
+    pub(crate) strIconGray: Option<String>,
     #[serde(default)]
-    bHidden: Option<bool>,
+    pub(crate) bHidden: Option<bool>,
 }
 
 impl LocalCacheAchEntry {
-    fn get_icon_raw(&self) -> Option<String> {
+    pub(crate) fn get_icon_raw(&self) -> Option<String> {
         self.strImage
             .as_ref()
             .or(self.strIcon.as_ref())
@@ -3379,7 +3577,7 @@ impl LocalCacheAchEntry {
             .cloned()
     }
 
-    fn get_icon_gray_raw(&self) -> Option<String> {
+    pub(crate) fn get_icon_gray_raw(&self) -> Option<String> {
         self.strImageGray
             .as_ref()
             .or(self.strIconGray.as_ref())
@@ -3411,7 +3609,7 @@ struct LocalCacheSection {
     data: Option<LocalCacheAchData>,
 }
 
-fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bool, Option<u64>, bool)>, Vec<LocalCacheAchEntry>) {
+pub(crate) fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bool, Option<u64>, bool)>, Vec<LocalCacheAchEntry>) {
     let mut player_map = HashMap::new();
     let mut all_entries = Vec::new();
     let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
@@ -3464,115 +3662,7 @@ fn parse_local_librarycache_achievements(json_str: &str) -> (HashMap<String, (bo
     (player_map, all_entries)
 }
 
-#[derive(Default, Debug, Clone)]
-struct Kv1Node {
-    name: String,
-    str_val: Option<String>,
-    children: Vec<Kv1Node>,
-}
-
-fn read_null_term_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let start = *pos;
-    while *pos < bytes.len() && bytes[*pos] != 0 {
-        *pos += 1;
-    }
-    if *pos >= bytes.len() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&bytes[start..*pos]).to_string();
-    *pos += 1; // skip null byte
-    Some(s)
-}
-
-fn read_kv1_node(bytes: &[u8], pos: &mut usize) -> Option<Kv1Node> {
-    if *pos >= bytes.len() {
-        return None;
-    }
-    let type_byte = bytes[*pos];
-    *pos += 1;
-    if type_byte == 0x08 { // End of table
-        return None;
-    }
-    let name = read_null_term_str(bytes, pos)?;
-    let mut node = Kv1Node {
-        name,
-        str_val: None,
-        children: Vec::new(),
-    };
-    match type_byte {
-        0x00 => { // Subobject / Table
-            while *pos < bytes.len() {
-                if bytes[*pos] == 0x08 {
-                    *pos += 1;
-                    break;
-                }
-                if let Some(child) = read_kv1_node(bytes, pos) {
-                    node.children.push(child);
-                } else {
-                    break;
-                }
-            }
-        }
-        0x01 => { // String
-            let val = read_null_term_str(bytes, pos)?;
-            node.str_val = Some(val);
-        }
-        0x02 | 0x03 | 0x04 | 0x06 => {
-            if *pos + 4 <= bytes.len() {
-                *pos += 4;
-            } else {
-                return None;
-            }
-        }
-        0x05 => { // WString
-            while *pos + 1 < bytes.len() {
-                if bytes[*pos] == 0 && bytes[*pos + 1] == 0 {
-                    *pos += 2;
-                    break;
-                }
-                *pos += 2;
-            }
-        }
-        0x07 => { // UInt64
-            if *pos + 8 <= bytes.len() {
-                *pos += 8;
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    Some(node)
-}
-
-fn get_node_str_localized(node: &Kv1Node, lang: &str) -> Option<String> {
-    if let Some(ref s) = node.str_val {
-        if !s.trim().is_empty() {
-            return Some(s.clone());
-        }
-    }
-    for child in &node.children {
-        if child.name.eq_ignore_ascii_case(lang) {
-            if let Some(ref s) = child.str_val {
-                if !s.trim().is_empty() {
-                    return Some(s.clone());
-                }
-            }
-        }
-    }
-    for child in &node.children {
-        if child.name.eq_ignore_ascii_case("english") {
-            if let Some(ref s) = child.str_val {
-                if !s.trim().is_empty() {
-                    return Some(s.clone());
-                }
-            }
-        }
-    }
-    node.children.iter().find_map(|c| c.str_val.as_ref().filter(|s| !s.trim().is_empty()).cloned())
-}
-
-fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
+pub(crate) fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
         return String::new();
@@ -3604,94 +3694,27 @@ fn canonicalize_steam_icon_url(app_id: u32, raw: &str) -> String {
     format!("https://cdn.steamstatic.com/steamcommunity/public/images/apps/{}/{}", app_id, filename)
 }
 
-fn extract_kv1_achievement(
-    ach: &Kv1Node,
-    lang: &str,
-    map: &mut HashMap<String, (String, String, Option<String>, Option<String>)>,
-) {
-    let mut id = None;
-    let mut display_name = None;
-    let mut desc = None;
-    let mut icon = None;
-    let mut icon_gray = None;
-
-    for c in &ach.children {
-        if c.name.eq_ignore_ascii_case("name") {
-            id = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("icon") {
-            icon = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("icon_gray") || c.name.eq_ignore_ascii_case("icongray") {
-            icon_gray = c.str_val.clone();
-        } else if c.name.eq_ignore_ascii_case("display") {
-            for dc in &c.children {
-                if dc.name.eq_ignore_ascii_case("name") {
-                    display_name = get_node_str_localized(dc, lang);
-                } else if dc.name.eq_ignore_ascii_case("desc") {
-                    desc = get_node_str_localized(dc, lang);
-                } else if dc.name.eq_ignore_ascii_case("icon") {
-                    icon = dc.str_val.clone().or_else(|| get_node_str_localized(dc, lang));
-                } else if dc.name.eq_ignore_ascii_case("icon_gray") || dc.name.eq_ignore_ascii_case("icongray") {
-                    icon_gray = dc.str_val.clone().or_else(|| get_node_str_localized(dc, lang));
-                }
-            }
-        }
-    }
-
-    if let Some(ach_id) = id {
-        if display_name.is_some() || desc.is_some() || icon.is_some() || icon_gray.is_some() {
-            map.insert(
-                ach_id,
-                (
-                    display_name.unwrap_or_default(),
-                    desc.unwrap_or_default(),
-                    icon,
-                    icon_gray,
-                ),
-            );
-        }
-    }
-}
-
 fn parse_kv1_achievements_schema(
     bytes: &[u8],
     lang: &str,
 ) -> HashMap<String, (String, String, Option<String>, Option<String>)> {
     let mut map = HashMap::new();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if let Some(root) = read_kv1_node(bytes, &mut pos) {
-            let mut stats_node = None;
-            if root.name.eq_ignore_ascii_case("stats") {
-                stats_node = Some(&root);
+    if let Ok(schema) = cr_common::stats::parse_user_game_stats_schema(bytes, lang) {
+        for ach in schema.achievements {
+            let icon = if ach.icon.trim().is_empty() {
+                None
             } else {
-                for c in &root.children {
-                    if c.name.eq_ignore_ascii_case("stats") {
-                        stats_node = Some(c);
-                        break;
-                    }
-                }
-            }
-            if let Some(stats) = stats_node {
-                for stat in &stats.children {
-                    let mut bits_candidates = Vec::new();
-                    for c in &stat.children {
-                        if c.name.eq_ignore_ascii_case("bits") {
-                            bits_candidates.push(c);
-                        }
-                    }
-                    if !bits_candidates.is_empty() {
-                        for bits in bits_candidates {
-                            for ach in &bits.children {
-                                extract_kv1_achievement(ach, lang, &mut map);
-                            }
-                        }
-                    } else {
-                        extract_kv1_achievement(stat, lang, &mut map);
-                    }
-                }
-            }
-        } else {
-            break;
+                Some(ach.icon)
+            };
+            let icon_gray = if ach.icon_gray.trim().is_empty() {
+                None
+            } else {
+                Some(ach.icon_gray)
+            };
+            map.insert(
+                ach.api_name,
+                (ach.display_name, ach.description, icon, icon_gray),
+            );
         }
     }
     map
@@ -4570,6 +4593,72 @@ mod tests {
             }
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_s19_get_gdrive_rate_limit_status_disconnected_and_offline_daemon_fallback() {
+        let _rl_lock = cr_common::gdrive_rate_limit::RATE_LIMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_steam_dir("s19_gdrive_rl_status");
+        let steam_dir = dir.join("steam");
+        let vault_dir = dir.join("vault");
+        fs::create_dir_all(&steam_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        // Point port to an unused ephemeral port so daemon is deterministically offline
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        fs::write(
+            steam_dir.join("chronokeep.ini"),
+            format!("port={}\r\n", closed_port),
+        )
+        .unwrap();
+
+        let rl_path = dir.join("gdrive_rate_limit.json");
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(Some(rl_path));
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+
+        // Seed active pause + 2 pending_manifest.tsv in Vault
+        let _ = cr_common::gdrive_rate_limit::record_rate_limit_hit(
+            Some("rateLimitExceeded"),
+            Some(50),
+            "daemon",
+        );
+        for app_id in [457140u32, 570940u32] {
+            let app_dir = vault_dir.join("182447275").join(app_id.to_string());
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::write(app_dir.join("pending_manifest.tsv"), "META\t1\t0\t\n").unwrap();
+        }
+        // Valve system AppID must be ignored in pending count (R02)
+        let sys_dir = vault_dir.join("182447275").join("241100");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(sys_dir.join("pending_manifest.tsv"), "META\t1\t0\t\n").unwrap();
+
+        // 1) When Google Drive is NOT connected -> always paused=false, pending_count=0 (Edge Case 7)
+        let disconn = get_gdrive_rate_limit_status_impl(&steam_dir, &vault_dir);
+        assert!(!disconn.paused);
+        assert_eq!(disconn.remaining_secs, 0);
+        assert_eq!(disconn.pending_count, 0);
+
+        // 2) Connect Google Drive (chronokeep_gdrive.json) with daemon offline -> reads shared file + 2 pending manifests
+        fs::write(
+            steam_dir.join("chronokeep_gdrive.json"),
+            r#"{"refresh_token":"s19_tok"}"#,
+        )
+        .unwrap();
+
+        let status = get_gdrive_rate_limit_status_impl(&steam_dir, &vault_dir);
+        assert!(status.paused);
+        assert!(status.remaining_secs > 0);
+        assert_eq!(status.pending_count, 2);
+        assert!(!status.daemon_online);
+        assert_eq!(status.reason, "rateLimitExceeded");
+
+        cr_common::gdrive_rate_limit::reset_rate_limit_state_for_tests();
+        cr_common::gdrive_rate_limit::set_shared_state_path_override(None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+#[cfg(target_os = "windows")]
 #[repr(C)]
 #[allow(non_snake_case)]
 struct SYSTEMTIME {
@@ -101,13 +102,23 @@ pub fn ensure_parent_watcher(pid: u32, log_path: Arc<PathBuf>) {
                 CloseHandle(handle);
             }
 
-            log_msg(
-                &log_path,
-                &format!(
-                    "[INFO] [Lifecycle] Processo Steam (PID={}) encerrou. Drenando uploads pendentes antes de finalizar chrono-daemon.exe...",
-                    pid
-                ),
-            );
+            if cr_common::gdrive_rate_limit::is_rate_limited_now() {
+                log_msg(
+                    &log_path,
+                    &format!(
+                        "[INFO] [Lifecycle] Processo Steam (PID={}) encerrou durante pausa de rate limit do Google Drive. Usando drenagem rapida (<= 5s) e preservando pendencias no Cofre Local.",
+                        pid
+                    ),
+                );
+            } else {
+                log_msg(
+                    &log_path,
+                    &format!(
+                        "[INFO] [Lifecycle] Processo Steam (PID={}) encerrou. Drenando uploads pendentes antes de finalizar chrono-daemon.exe...",
+                        pid
+                    ),
+                );
+            }
 
             crate::gdrive::wait_for_all_uploads(
                 std::time::Duration::from_secs(25),
