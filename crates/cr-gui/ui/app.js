@@ -9329,7 +9329,7 @@ function renderAchievementsPageGamesList() {
           <div class="ach-page-game-info">
             <span class="ach-page-game-name">${escapeHtml(g.name || `AppID ${g.app_id}`)}</span>
             <div class="ach-page-game-meta">
-              <span>AppID ${g.app_id}</span>
+              <span class="ach-page-game-appid">AppID ${g.app_id}</span>
               <span class="ach-badge-origin ${badgeCls}">${escapeHtml(badgeText)}</span>
               ${notInstalledHtml}
             </div>
